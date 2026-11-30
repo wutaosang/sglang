@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Optional, Union
 
 import torch
@@ -56,6 +57,11 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.state_indices_list_gdn = []
+        if os.environ.get("SGLANG_NPU_USE_ACLNN_FLASH_ATTN", "0").lower() in (
+            "1",
+            "true",
+        ):
+            self.needs_cpu_seq_lens = False
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         assert max_num_tokens % max_bs == 0, (

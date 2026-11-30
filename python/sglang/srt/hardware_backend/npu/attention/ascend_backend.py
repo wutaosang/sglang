@@ -342,6 +342,8 @@ def _cp_allgather_and_save_kv_npu(
     )
 
 
+
+
 class AscendAttnBackend(AttentionBackend):
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
@@ -495,6 +497,28 @@ class AscendAttnBackend(AttentionBackend):
             )
 
             self.paged_mtp_attention_decode = paged_mtp_attention_decode
+        self.use_aclnn_flash_attn = (
+            get_bool_env_var("SGLANG_NPU_USE_ACLNN_FLASH_ATTN", "False")
+            and not self.use_mla
+            and not self.use_quant_flash_attn
+            and not model_runner.is_hybrid_swa
+        )
+        if self.use_aclnn_flash_attn:
+            from cann_ops_transformer.ops.flash_attn import (
+                flash_attn as _aclnn_flash_attn,
+                flash_attn_metadata as _aclnn_flash_attn_metadata,
+            )
+
+            self.aclnn_flash_attn = _aclnn_flash_attn
+            self.aclnn_flash_attn_metadata = _aclnn_flash_attn_metadata
+            self.fa_num_heads = model_runner.model_config.get_num_attention_heads(
+                get_parallel().attn_tp_size
+            )
+            self.fa_num_kv_heads = model_runner.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size
+            )
+            self.fa_head_dim = model_runner.model_config.head_dim
+            self.needs_cpu_seq_lens = False
         self.enable_torch_compile = get_flags().capture.enable_torch_compile
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         if (
@@ -517,6 +541,8 @@ class AscendAttnBackend(AttentionBackend):
         )
         if self.use_flash_mla:
             self.flash_mla_mask = self.mtp_mask.to(torch.int8)
+        if self.use_aclnn_flash_attn:
+            self.aclnn_mtp_mask = self.mtp_mask.to(torch.int8)
         self.is_hybrid_swa = model_runner.is_hybrid_swa
         if self.is_hybrid_swa:
             self.full_to_swa_index_mapping = (
@@ -735,7 +761,7 @@ class AscendAttnBackend(AttentionBackend):
                 ]
                 // self.page_size
             )
-        if self.use_quant_flash_attn:
+        if self.use_quant_flash_attn or self.use_aclnn_flash_attn:
             metadata = self.forward_metadata
             # Match QFA's query extent before DP padding; skip FIA's host metadata.
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
@@ -747,13 +773,22 @@ class AscendAttnBackend(AttentionBackend):
                     forward_batch.spec_info.draft_token_num
                 )
             self.graph_mode = False
-            self._prepare_quant_flash_attn_metadata(
-                metadata,
-                seq_lens,
-                forward_batch.forward_mode,
-                spec_info=forward_batch.spec_info,
-                extend_seq_lens=forward_batch.extend_seq_lens,
-            )
+            if self.use_quant_flash_attn:
+                self._prepare_quant_flash_attn_metadata(
+                    metadata,
+                    seq_lens,
+                    forward_batch.forward_mode,
+                    spec_info=forward_batch.spec_info,
+                    extend_seq_lens=forward_batch.extend_seq_lens,
+                )
+            else:
+                self._prepare_aclnn_flash_attn_metadata(
+                    metadata,
+                    seq_lens,
+                    forward_batch.forward_mode,
+                    spec_info=forward_batch.spec_info,
+                    extend_seq_lens=forward_batch.extend_seq_lens,
+                )
             return
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
@@ -985,6 +1020,71 @@ class AscendAttnBackend(AttentionBackend):
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
 
+    def _prepare_aclnn_flash_attn_metadata(
+        self,
+        metadata: ForwardMetadata,
+        seq_lens: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        spec_info: Optional[SpecInput] = None,
+        extend_seq_lens: Optional[torch.Tensor] = None,
+    ):
+        """Device-metadata preparation for the non-quantized aclnnFlashAttn path."""
+        bs = seq_lens.shape[0]
+        if metadata.seq_lens is None:
+            metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
+        query_len = metadata.uniform_query_len
+        if metadata.cu_seqlens_q is None:
+            if query_len is None:
+                metadata.cu_seqlens_q = torch.zeros(
+                    bs + 1, dtype=torch.int32, device=self.device
+                )
+            else:
+                metadata.cu_seqlens_q = torch.arange(
+                    0,
+                    (bs + 1) * query_len,
+                    query_len,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+        if bs == 0:
+            return
+        offset = 0
+        if forward_mode.is_target_verify():
+            offset = query_len
+        elif forward_mode.is_decode_or_idle() and spec_info is not None:
+            offset = self.speculative_step_id + 1
+        torch.add(seq_lens, offset, out=metadata.seq_lens)
+        if self.graph_mode:
+            # The PA kernel hangs on zero-length rows; padding outputs are dropped.
+            metadata.seq_lens.clamp_min_(1)
+        if query_len is None:
+            torch.cumsum(
+                extend_seq_lens[:bs],
+                dim=0,
+                dtype=torch.int32,
+                out=metadata.cu_seqlens_q[1:],
+            )
+        schedule = self.aclnn_flash_attn_metadata(
+            self.fa_num_heads,
+            self.fa_num_kv_heads,
+            self.fa_head_dim,
+            cu_seqlens_q=metadata.cu_seqlens_q,
+            seqused_kv=metadata.seq_lens,
+            batch_size=bs,
+            max_seqlen_q=query_len or -1,
+            max_seqlen_kv=-1,
+            mask_mode=0 if forward_mode.is_decode_or_idle() else 3,
+            win_left=-1,
+            win_right=-1,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            layout_out="TND",
+        )
+        if metadata.fa_metadata is None:
+            metadata.fa_metadata = torch.empty_like(schedule)
+        metadata.fa_metadata.copy_(schedule)
+
     def _prepare_quant_flash_attn_metadata(
         self,
         metadata: ForwardMetadata,
@@ -1196,7 +1296,7 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
             metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:num_tokens]
-        if self.use_quant_flash_attn:
+        if self.use_quant_flash_attn or self.use_aclnn_flash_attn:
             # Fix the query width from capture, not the live replay token count.
             if forward_mode.is_draft_extend_v2():
                 metadata.uniform_query_len = out_cache_loc.shape[0] // bs
@@ -1206,7 +1306,12 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.uniform_query_len = 1
         if self.needs_cpu_seq_lens and not self.dense_mla_dcp_target:
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
-        if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
+        if (
+            self.use_flash_mla
+            or self.use_paged_mtp
+            or self.use_quant_flash_attn
+            or self.use_aclnn_flash_attn
+        ):
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
         else:
             metadata.seq_lens = seq_lens
@@ -1450,10 +1555,19 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.dcp_block_tables[:bs, dcp_pages:].fill_(0)
         metadata.block_tables[bs:, :].fill_(0)
 
-        if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
+        if (
+            self.use_flash_mla
+            or self.use_paged_mtp
+            or self.use_quant_flash_attn
+            or self.use_aclnn_flash_attn
+        ):
             self.graph_mode = True
             if self.use_quant_flash_attn:
                 self._prepare_quant_flash_attn_metadata(
+                    metadata, seq_lens[:bs], forward_mode, spec_info=spec_info
+                )
+            elif self.use_aclnn_flash_attn:
+                self._prepare_aclnn_flash_attn_metadata(
                     metadata, seq_lens[:bs], forward_mode, spec_info=spec_info
                 )
             elif self.use_flash_mla:
@@ -2583,6 +2697,65 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
+            if self.use_aclnn_flash_attn:
+                num_token_padding = q.shape[0]
+                query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                query = query[: forward_batch.global_num_token_non_padded_cpu]
+                if query.shape[0] == 0:
+                    attn_output = query.new_empty(
+                        (0, layer.tp_q_head_num, layer.v_head_dim),
+                        dtype=torch.bfloat16,
+                    )
+                else:
+                    attn_output, _ = self.aclnn_flash_attn(
+                        query,
+                        k_cache.view(
+                            -1,
+                            self.page_size,
+                            layer.tp_k_head_num,
+                            layer.qk_head_dim,
+                        ),
+                        v_cache.view(
+                            -1,
+                            self.page_size,
+                            layer.tp_v_head_num,
+                            layer.v_head_dim,
+                        ),
+                        self.forward_metadata.block_tables,
+                        self.forward_metadata.cu_seqlens_q,
+                        None,
+                        None,
+                        self.forward_metadata.seq_lens,
+                        None,
+                        self.mix_mask,
+                        self.forward_metadata.fa_metadata,
+                        layer.scaling,
+                        3,
+                        -1,
+                        -1,
+                        self.forward_metadata.uniform_query_len or -1,
+                        -1,
+                        "TND",
+                        "PA_BBND",
+                        "TND",
+                        False,
+                    )
+                attn_output = attn_output.view(
+                    -1, layer.tp_q_head_num * layer.v_head_dim
+                )
+                if attn_output.shape[0] != num_token_padding:
+                    attn_output = torch.cat(
+                        [
+                            attn_output,
+                            attn_output.new_zeros(
+                                num_token_padding - attn_output.shape[0],
+                                *attn_output.shape[1:],
+                            ),
+                        ],
+                        dim=0,
+                    )
+                return attn_output
+
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
@@ -3516,6 +3689,64 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
+            if (
+                self.use_aclnn_flash_attn
+                and not self._is_swa_layer(layer)
+                and layer.attn_type != AttentionType.ENCODER_ONLY
+            ):
+                num_token_padding = q.shape[0]
+                query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                if not self.graph_mode:
+                    query = query[: forward_batch.global_num_token_non_padded_cpu]
+                if query.shape[0] == 0:
+                    attn_output = query.new_empty(
+                        (0, layer.tp_q_head_num, layer.v_head_dim),
+                        dtype=torch.bfloat16,
+                    )
+                else:
+                    attn_output, _ = self.aclnn_flash_attn(
+                        query,
+                        self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
+                            -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
+                        ),
+                        self.token_to_kv_pool.get_value_buffer(layer.layer_id).view(
+                            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
+                        ),
+                        self.forward_metadata.block_tables,
+                        self.forward_metadata.cu_seqlens_q,
+                        None,
+                        None,
+                        self.forward_metadata.seq_lens,
+                        None,
+                        self.aclnn_mtp_mask,
+                        self.forward_metadata.fa_metadata,
+                        layer.scaling,
+                        3,
+                        -1,
+                        -1,
+                        self.forward_metadata.uniform_query_len or -1,
+                        -1,
+                        "TND",
+                        "PA_BBND",
+                        "TND",
+                        False,
+                    )
+                attn_output = attn_output.view(
+                    -1, layer.tp_q_head_num * layer.v_head_dim
+                )
+                if attn_output.shape[0] != num_token_padding:
+                    attn_output = torch.cat(
+                        [
+                            attn_output,
+                            attn_output.new_zeros(
+                                num_token_padding - attn_output.shape[0],
+                                *attn_output.shape[1:],
+                            ),
+                        ],
+                        dim=0,
+                    )
+                return attn_output
+
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
                 -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
             )
@@ -4049,6 +4280,39 @@ class AscendAttnBackend(AttentionBackend):
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             return attn_output
 
+        if self.use_aclnn_flash_attn and not self._is_swa_layer(layer):
+            query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+            k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+            v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            attn_output, _ = self.aclnn_flash_attn(
+                query,
+                k_cache.view(
+                    -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
+                ),
+                v_cache.view(
+                    -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
+                ),
+                self.forward_metadata.block_tables,
+                self.forward_metadata.cu_seqlens_q,
+                None,
+                None,
+                self.forward_metadata.seq_lens,
+                None,
+                None,
+                self.forward_metadata.fa_metadata,
+                layer.scaling,
+                0,
+                -1,
+                -1,
+                1,
+                -1,
+                "TND",
+                "PA_BBND",
+                "TND",
+                False,
+            )
+            return attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
         if sinks is not None or self.is_hybrid_swa:
             # Use SWA block tables if hybrid SWA is enabled for this layer
             if self._is_swa_layer(layer):
@@ -4459,6 +4723,65 @@ class AscendAttnBackend(AttentionBackend):
                         layout_q_descale=self.forward_metadata.fa_layout_q_descale,
                         layout_kv="PA_BBND",
                         layout_out="TND",
+                    )
+                attn_output = attn_output.view(
+                    -1, layer.tp_q_head_num * layer.v_head_dim
+                )
+                if attn_output.shape[0] != num_token_padding:
+                    attn_output = torch.cat(
+                        [
+                            attn_output,
+                            attn_output.new_zeros(
+                                num_token_padding - attn_output.shape[0],
+                                *attn_output.shape[1:],
+                            ),
+                        ],
+                        dim=0,
+                    )
+                return attn_output
+
+            if self.use_aclnn_flash_attn:
+                num_token_padding = q.shape[0]
+                query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                query = query[: self.forward_metadata.block_tables.shape[0]]
+                if query.shape[0] == 0:
+                    attn_output = query.new_empty(
+                        (0, layer.tp_q_head_num, layer.v_head_dim),
+                        dtype=torch.bfloat16,
+                    )
+                else:
+                    attn_output, _ = self.aclnn_flash_attn(
+                        query,
+                        k_cache.view(
+                            -1,
+                            self.page_size,
+                            layer.tp_k_head_num,
+                            layer.qk_head_dim,
+                        ),
+                        v_cache.view(
+                            -1,
+                            self.page_size,
+                            layer.tp_v_head_num,
+                            layer.v_head_dim,
+                        ),
+                        self.forward_metadata.block_tables,
+                        self.forward_metadata.cu_seqlens_q,
+                        None,
+                        None,
+                        self.forward_metadata.seq_lens,
+                        None,
+                        None,
+                        self.forward_metadata.fa_metadata,
+                        layer.scaling,
+                        0,
+                        -1,
+                        -1,
+                        1,
+                        -1,
+                        "TND",
+                        "PA_BBND",
+                        "TND",
+                        False,
                     )
                 attn_output = attn_output.view(
                     -1, layer.tp_q_head_num * layer.v_head_dim
