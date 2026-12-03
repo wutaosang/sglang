@@ -2,14 +2,11 @@ from typing import Optional, Tuple, Union
 
 import torch
 from sgl_kernel_npu.operators.attention.gdn import (
-    chunk_gated_delta_rule,
     fused_gdn_gating,
     fused_gdn_gating_without_sigmoid,
     recurrent_gated_delta_rule,
 )
-from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indices
 from sgl_kernel_npu.operators.mamba import causal_conv1d
-from sgl_kernel_npu.operators.norm import l2norm_fwd
 
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
@@ -21,6 +18,21 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+
+
+def _canonical_chunk_indices(cu_seqlens, chunk_size: int):
+    """Flattened (seq_id, local_chunk_id) pairs in canonical sequence-major order.
+
+    This is the layout the FLA chunk kernels expect for ``chunk_indices``: one
+    pair per chunk, sequences in order and chunks ascending inside a sequence.
+    Empty sequences contribute no pairs.
+    """
+
+    indices = []
+    for seq, (begin, end) in enumerate(zip(cu_seqlens, cu_seqlens[1:])):
+        for chunk in range((end - begin + chunk_size - 1) // chunk_size):
+            indices.extend((seq, chunk))
+    return indices
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
@@ -40,6 +52,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         prefill_backend = backends.prefill
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
 
+    def supports_prefill_graph_extend(self) -> bool:
+        # Data-dependent FLA workspace sizes remain outside captured segments.
+        return False
+
     def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
         if self.forward_metadata.has_mamba_track_mask:
             mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
@@ -49,11 +65,43 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 forward_batch.mamba_track_indices[mamba_track_mask_indices]
             )
 
+    @staticmethod
+    def _host_cu_seqlens(forward_batch, query_start_loc):
+        """Host mirror of the varlen table, used only to size ``chunk_indices``.
+
+        ``query_start_loc`` lives on the device and the canonical chunk list has
+        a data-dependent length, so its extent cannot be derived on device
+        without a device-to-host read (and that length sizes the FLA tiling).
+        SGLang already owns the extend lengths on the host, and ``extend_start_loc``
+        is exactly their running sum, so the two representations only need to be
+        reconciled when the layout is known to differ (two-batch overlap) or the
+        CPU lengths are unavailable.
+        """
+
+        lens = (
+            getattr(forward_batch, "extend_seq_lens_cpu", None)
+            if forward_batch is not None
+            else None
+        )
+        tbo_range = (
+            getattr(forward_batch, "tbo_parent_token_range", None)
+            if forward_batch is not None
+            else None
+        )
+        expected = int(query_start_loc.numel()) - 1
+        if lens is not None and len(lens) == expected and tbo_range is None:
+            cu = [0]
+            for length in lens:
+                cu.append(cu[-1] + int(length))
+            return cu
+        return query_start_loc.to("cpu", dtype=torch.int64).tolist()
+
     def prepare_gdn_inputs(
         self,
         bs: int,
         forward_mode: ForwardMode,
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
+        forward_batch: Optional[ForwardBatch] = None,
     ):
         cache_indices = self.forward_metadata.mamba_cache_indices
         self.num_accept_tokens = torch.ones(
@@ -78,6 +126,39 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 self.forward_metadata.query_start_loc
             ).to(torch.int32)
 
+        # The released A3 26.10 stable launcher consumes host int arrays.
+        # Reuse scheduler-owned host lengths once per batch. Passing device
+        # tensors to this wheel would call int() on every element, causing a
+        # D2H synchronization in every layer. The device-table ABI documented
+        # by upstream 846a4bd is not present in this pinned release.
+        self.fla_cu_seqlens = None
+        self.fla_chunk_indices = None
+        self.fla_empty_seq_indices = None
+        self.fla_active_seq_indices = None
+        if forward_mode.is_prefill() and not forward_mode.is_target_verify():
+            host_cu = self._host_cu_seqlens(
+                forward_batch, self.forward_metadata.query_start_loc
+            )
+            empty = [i for i, (a, b) in enumerate(zip(host_cu, host_cu[1:])) if a == b]
+            if empty:
+                self.fla_empty_seq_indices = torch.tensor(
+                    empty, dtype=torch.int64, device=cache_indices.device
+                )
+                # The released A3 Prepare/H/O route rejects empty logical
+                # sequences. Tokens are already packed, so only compact the
+                # state rows and host boundaries, preserving chunk ordering.
+                active = [
+                    i for i, (a, b) in enumerate(zip(host_cu, host_cu[1:])) if b > a
+                ]
+                self.fla_active_seq_indices = torch.tensor(
+                    active, dtype=torch.int64, device=cache_indices.device
+                )
+                host_cu = [0] + [host_cu[i + 1] for i in active]
+            chunks = _canonical_chunk_indices(host_cu, 64)
+            if chunks:
+                self.fla_cu_seqlens = host_cu
+                self.fla_chunk_indices = chunks
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -90,6 +171,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch.batch_size,
             forward_batch.forward_mode,
             forward_batch.spec_info,
+            forward_batch,
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = True
@@ -102,6 +184,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch.batch_size,
             forward_batch.forward_mode,
             forward_batch.spec_info,
+            forward_batch,
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = False
@@ -315,7 +398,13 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
 
             core_attn_out, last_recurrent_state, h = self.chunk_gdn(
-                query, key, value, g, beta, ssm_states[cache_indices], query_start_loc
+                query,
+                key,
+                value,
+                g,
+                beta,
+                ssm_states[cache_indices],
+                return_intermediate_states=forward_metadata.has_mamba_track_mask,
             )
 
             if last_recurrent_state is not None:
@@ -338,35 +427,69 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         g,
         beta,
         initial_state,
-        cu_seqlens,
+        *,
+        return_intermediate_states=True,
     ):
-        q = l2norm_fwd(q)  # [T, Nk, Dk]
-        k = l2norm_fwd(k)  # [T, Nk, Dk]
+        from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
+
+        # The FLA prepare kernel normalizes raw Q/K. Do not normalize them
+        # again here. The released A3 ChunkFwdO does not support use_exp2;
+        # natural exponent arithmetic consumes fused_gdn_gating's log decay.
         g = g.to(torch.float32)  # [T, Nv]
-        scale = k.shape[-1] ** -0.5
-
-        chunk_size = 64
-        chunk_indices = (
-            prepare_chunk_indices(cu_seqlens, chunk_size)
-            if cu_seqlens is not None
-            else None
+        if q.shape[0] == 0:
+            h = (
+                k.new_empty(0, v.shape[-2], v.shape[-1], k.shape[-1])
+                if return_intermediate_states
+                else None
+            )
+            return v.clone(), initial_state.clone(), h
+        active = self.fla_active_seq_indices
+        state_input = (
+            initial_state.index_select(0, active)
+            if active is not None
+            else initial_state
         )
-        h = k.new_empty(
-            len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
-        )  # [NT, NH, DV, Dk]
 
-        core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
-            q,
-            k,
-            v,
-            beta=beta,
-            initial_state=initial_state,
-            actual_seq_lengths=self.actual_seq_lengths,
-            scale=scale,
-            chunk_state=h,
-            g=g,
+        # SGLang packs all variable-length requests along T. BSND with B=1
+        # preserves this layout without transposing the token and head axes.
+        outputs = npu_chunk_gated_delta_rule_fwd(
+            q.unsqueeze(0),
+            k.unsqueeze(0),
+            v.unsqueeze(0),
+            g.unsqueeze(0),
+            beta.unsqueeze(0),
+            initial_state=state_input,
+            output_final_state=True,
+            chunk_size=64,
+            cu_seqlens=self.fla_cu_seqlens,
+            chunk_indices=self.fla_chunk_indices,
+            scale=k.shape[-1] ** -0.5,
+            use_exp2=False,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=False,
+            use_beta_sigmoid_in_kernel=False,
+            allow_neg_eigval=False,
+            # FLA 26.10 keeps fused QK normalization but omits backward-only
+            # g_cumsum/A/QK auxiliary outputs when recomputation is allowed.
+            # Prefix snapshots are controlled independently below.
+            disable_recompute=False,
+            return_intermediate_states=return_intermediate_states,
+            state_v_first=True,
+            layout="BSND",
         )
-        return core_attn_out, last_recurrent_state, h
+        core_attn_out, last_recurrent_state = outputs[:2]
+        if active is not None:
+            # Restore logical row order while empty requests retain their state.
+            full_state = initial_state.clone()
+            full_state.index_copy_(0, active, last_recurrent_state)
+            last_recurrent_state = full_state
+        h = outputs[5]
+        if h is not None:
+            # FLA 26.10: [1, NT, Hv, V, K]; prefix tracking: [NT, Hv, V, K].
+            # FLA stores snapshots in the activation dtype; the existing
+            # tracking code converts selected snapshots to the state dtype.
+            h = h.squeeze(0).contiguous()
+        return core_attn_out.squeeze(0), last_recurrent_state, h
 
     def fused_recurrent_gated_delta_rule_update(
         self,

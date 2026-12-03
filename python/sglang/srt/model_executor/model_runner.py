@@ -943,6 +943,12 @@ class ModelRunner:
         )
 
     def maybe_apply_post_load_model_transforms(self):
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.lm_head_layout import (
+                prepare_lm_head_layout,
+            )
+
+            prepare_lm_head_layout(self.model, is_draft=self.is_draft_worker)
         supports_torch_tp = getattr(self.model, "supports_torch_tp", False)
         if get_parallel().tp_size > 1 and supports_torch_tp:
             self.apply_torch_tp()
