@@ -577,7 +577,6 @@ class Fp8LinearMethod(LinearMethodBase):
             and not getattr(self.quant_config, "is_fp4_experts", False)
             and self.weight_block_size == [128, 128]
             and getattr(self.quant_config, "scale_fmt", None) != "ue8m0"
-            and not envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
         )
         self.w8a8_block_fp8_linear = None
         self.w8a8_mxfp8_linear = None
@@ -638,7 +637,7 @@ class Fp8LinearMethod(LinearMethodBase):
             quant_config.weight_block_size[1],
         )
 
-        if skip_block_quant_check:
+        if skip_block_quant_check or _is_npu:
             print_warning_once(
                 "Skipping block quantization checks for weight partition."
             )
@@ -1945,6 +1944,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             if not (
                 (is_aiter_moe and padding_size == block_n == block_k)
                 or allow_fp8_blockwise_tail
+                or _is_npu
             ):
                 # NOTE(HandH1998): To ensure proper alignment of the block-wise quantization scales, the output_size of the weights for both the gate and up layers must be divisible by block_n.
                 # Required by column parallel or enabling merged weights

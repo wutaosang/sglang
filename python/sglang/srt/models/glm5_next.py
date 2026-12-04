@@ -785,6 +785,7 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_nextn = is_nextn
         self.is_linear_attn = config.is_kda_layer(layer_id)
+        self.is_csa = bool(getattr(config, "is_csa", False))
 
         if self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
@@ -794,6 +795,16 @@ class Glm5NextDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
                 rms_norm_eps=config.rms_norm_eps,
+                reduce_results=False,
+            )
+        elif self.is_csa:
+            from sglang.srt.models.glm_csa_attention import GlmCsaAttention
+
+            self.self_attn = GlmCsaAttention(
+                config=config,
+                layer_id=layer_id,
+                quant_config=quant_config,
+                prefix=add_prefix("self_attn", prefix),
                 reduce_results=False,
             )
         else:
@@ -856,6 +867,9 @@ class Glm5NextDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        self.is_ihc = bool(
+            self.config.mhc and getattr(config, "mhc_identity_res", False)
+        )
         if self.config.mhc:
             hc_mult = config.hc_mult
             mix_hc = (2 + hc_mult) * hc_mult
@@ -885,7 +899,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_post=self.hc_post,
                 hc_ffn_post_pre=(
                     self.hc_ffn_post_pre
-                    if is_cross_layer_mhc_fusion_enabled()
+                    if is_cross_layer_mhc_fusion_enabled() and not self.is_ihc
                     else None
                 ),
                 is_last_layer=terminal,
@@ -897,7 +911,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 self.input_layernorm,
                 {
                     "qkv_latent_func": self.self_attn.prepare_qkv_latent
-                    if not self.is_linear_attn
+                    if not (self.is_linear_attn or self.is_csa)
                     else None,
                 },
             ),
@@ -938,6 +952,10 @@ class Glm5NextDecoderLayer(nn.Module):
     def _hc_pre(
         self, hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
     ):
+        if self.is_ihc:
+            return self._ihc_pre(
+                hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
+            )
         return _hc_pre_fn(
             x=hidden_states,
             hc_fn=hc_fn,
@@ -952,6 +970,38 @@ class Glm5NextDecoderLayer(nn.Module):
             out_norm_weight=out_norm_weight,
             out_norm_eps=out_norm_eps,
         )
+
+    def _ihc_pre(
+        self, hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
+    ):
+        """Identity hyper-connection pre (glm-kernel-ref/iHC)."""
+        hc_mult = self.config.hc_mult
+        hidden_size = self.config.hidden_size
+        num_tokens = hidden_states.shape[0]
+        residual = hidden_states.reshape(num_tokens, hc_mult, hidden_size)
+        flat = residual.reshape(num_tokens, hc_mult * hidden_size).float()
+        rms = torch.rsqrt(
+            flat.square().mean(dim=-1, keepdim=True) + self.config.rms_norm_eps
+        )
+        mixes = F.linear(flat, hc_fn[: 2 * hc_mult]) * rms
+        pre = (
+            torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult])
+            + self.config.hc_eps
+        )
+        post = _MHC_POST_MULT_VALUE * torch.sigmoid(
+            mixes[:, hc_mult : 2 * hc_mult] * hc_scale[1]
+            + hc_base[hc_mult : 2 * hc_mult]
+        )
+        # The reference applies the layer's input norm after ihc_pre; return the
+        # unnormalized mix (norm_fused=False) so MHCState runs out_norm once.
+        layer_input = (pre.unsqueeze(-1) * residual.float()).sum(dim=1)
+        layer_input = layer_input.to(hidden_states.dtype)
+        empty_comb = torch.zeros(
+            (num_tokens, hc_mult * hc_mult),
+            device=hidden_states.device,
+            dtype=torch.float32,
+        )
+        return layer_input, empty_comb, post, False
 
     def hc_attn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
         return self._hc_pre(
@@ -979,6 +1029,8 @@ class Glm5NextDecoderLayer(nn.Module):
         # Fuses hc_post into the pre-norm GEMM; the mhc_pre big-fuse stage
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
+        if self.is_ihc:
+            return None
         num_tokens, hidden_size = hidden_states.shape
         # The fused boundary is used only up to a token count, so in batch-invariant
         # mode a token's kernels would follow its batch size.
@@ -1020,6 +1072,20 @@ class Glm5NextDecoderLayer(nn.Module):
 
     def hc_post(self, hidden_states, residual, h_res, h_post):
         assert self.config.mhc, "hc_post is only valid when config.mhc=True"
+        if self.is_ihc:
+            hc_mult = self.config.hc_mult
+            hidden_size = self.config.hidden_size
+            num_tokens = hidden_states.shape[0]
+            residual = residual.reshape(num_tokens, hc_mult, hidden_size)
+            out = (
+                residual.float()
+                + h_post.reshape(num_tokens, hc_mult, 1)
+                * hidden_states.float().unsqueeze(1)
+            ).to(residual.dtype)
+            limit = getattr(self.config, "layer_soft_clamp_limit", None)
+            if limit is not None:
+                out = (limit * torch.tanh(out.float() / limit)).to(out.dtype)
+            return out.view(num_tokens, hc_mult * hidden_size)
         return _hc_post_fn(
             x=hidden_states,
             residual=residual,
@@ -1132,7 +1198,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
         def attn_on_full_rows(full_rows):
             nonlocal topk_indices
-            if not self.is_linear_attn:
+            if not (self.is_linear_attn or self.is_csa):
                 # MLA reads its QKV latent from the boundary's cached input, which
                 # holds this rank's rows; point it at the gathered rows instead.
                 get_attn_tp_context().set_attn_inputs(

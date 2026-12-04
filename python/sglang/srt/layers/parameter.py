@@ -370,7 +370,35 @@ class BlockQuantScaleParameter(_ColumnvLLMParameter, RowvLLMParameter):
     block-wise quantization. Uses both column and row parallelism.
     """
 
-    pass
+    def load_column_parallel_weight(
+        self,
+        loaded_weight: torch.Tensor,
+        tp_rank: int,
+        use_presharded_weights: bool = False,
+    ):
+        if use_presharded_weights:
+            copy_with_check(self.data, loaded_weight)
+            return
+
+        # Shard output_dim (column-parallel) only when the full size
+        # is larger than the per-rank shard.
+        out_shard = self.data.shape[self.output_dim]
+        out_full = loaded_weight.shape[self.output_dim]
+        if out_full > out_shard:
+            loaded_weight = loaded_weight.narrow(
+                self.output_dim, tp_rank * out_shard, out_shard
+            )
+
+        # Shard input_dim (row-parallel) only when the full size
+        # is larger than the per-rank shard.
+        in_shard = self.data.shape[self.input_dim]
+        in_full = loaded_weight.shape[self.input_dim]
+        if in_full > in_shard:
+            loaded_weight = loaded_weight.narrow(
+                self.input_dim, tp_rank * in_shard, in_shard
+            )
+
+        copy_with_check(self.data, loaded_weight)
 
 
 class PerTensorScaleParameter(BasevLLMParameter):

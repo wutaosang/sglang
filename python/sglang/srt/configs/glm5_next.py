@@ -335,3 +335,31 @@ class Glm5NextConfig(PretrainedConfig):
         for key in _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS:
             if hasattr(self.text_config, key):
                 setattr(self, key, getattr(self.text_config, key))
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        config = super().from_dict(config_dict, **kwargs)
+        # In transformers v5+, ``PretrainedConfig.__init__`` may bypass the
+        # subclass ``__init__``, leaving ``sub_configs`` entries as plain dicts.
+        # Re-process them here so the rest of the runtime sees proper config
+        # objects with normalised field names.
+        sub_configs = getattr(config, "sub_configs", None) or {}
+        for attr_name, sub_cls in sub_configs.items():
+            sub = getattr(config, attr_name, None)
+            if isinstance(sub, dict):
+                top_level = {
+                    key: getattr(config, key)
+                    for key in _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS
+                    if hasattr(config, key) and getattr(config, key) is not None
+                }
+                merged = {**top_level, **sub}
+                setattr(config, attr_name, sub_cls(**merged))
+        tc = getattr(config, "text_config", None)
+        if tc is not None and hasattr(tc, "quantization_config"):
+            if getattr(tc, "quantization_config", None) is not None:
+                config.quantization_config = tc.quantization_config
+        if tc is not None:
+            for key in _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS:
+                if hasattr(tc, key):
+                    setattr(config, key, getattr(tc, key))
+        return config

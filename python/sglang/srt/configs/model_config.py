@@ -1778,6 +1778,7 @@ class ModelConfig:
         elif (
             "SarvamMLAForCausalLM" in self.hf_config.architectures
             or "Glm5NextForConditionalGeneration" in self.hf_config.architectures
+            or "GlmCsaForConditionalGeneration" in self.hf_config.architectures
         ):
             self.head_dim = (
                 self.hf_config.qk_nope_head_dim + self.hf_config.qk_rope_head_dim
@@ -1841,8 +1842,12 @@ class ModelConfig:
             self.num_key_value_heads = self.num_attention_heads
         self.hidden_size = self.hf_text_config.hidden_size
         hc_mult = getattr(self.hf_text_config, "hc_mult", 1)
-        is_glm5_next = getattr(self.hf_config, "model_type", None) == "glm5_next" or (
-            getattr(self.hf_text_config, "model_type", None) == "glm5_next_text"
+        is_glm5_next = getattr(self.hf_config, "model_type", None) in (
+            "glm5_next",
+            "glm_csa",
+        ) or getattr(self.hf_text_config, "model_type", None) in (
+            "glm5_next_text",
+            "glm_csa_text",
         )
         if is_glm5_next and not getattr(self.hf_text_config, "mhc", False):
             hc_mult = 1
@@ -2742,6 +2747,7 @@ multimodal_model_archs = [
     "Glm4vForConditionalGeneration",
     "Glm4vMoeForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmCsaForConditionalGeneration",
     "GlmOcrForConditionalGeneration",
     "GlmAsrForConditionalGeneration",
     "GlmImageForConditionalGeneration",

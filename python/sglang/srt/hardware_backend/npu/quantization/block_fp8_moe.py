@@ -1,14 +1,12 @@
 """Ascend block-FP8 MoE with native G-B or opt-in MXFP8 execution."""
 
-from types import SimpleNamespace
-
 import torch
 
 from sglang.kernels.ops.gemm import npu_w8a8_block_fp8_grouped_matmul
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.standard_dispatch import set_dispatch_dtype
-from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
-    process_npu_arch35_mxfp8_linear_weights,
+from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
+    _dequant_e4m3fn_to_float32,
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
@@ -22,6 +20,12 @@ from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.runtime_context import get_exec
+
+if True:
+    try:
+        from sgl_kernel_npu.operators import quant as npu_quant_ops
+    except ImportError:
+        npu_quant_ops = None
 
 
 class _NPUBlockFp8MoEKernel:
@@ -124,6 +128,7 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
             return
         if self._weights_prepared:
             return
+        block_n, block_k = self.weight_block_size
         for prefix in ("w13", "w2"):
             weight_param = getattr(layer, f"{prefix}_weight")
             scale_param = getattr(layer, f"{prefix}_weight_scale_inv")
@@ -131,26 +136,76 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
             if not weight.is_npu:
                 weight = weight.to(f"npu:{torch.npu.current_device()}")
             scale = scale_param.data.to(weight.device)
-            experts, rows, cols = weight.shape
-            quantized = torch.empty_like(weight)
-            mx_scale = torch.empty(
-                experts, rows, cols // 64, 2, device=weight.device, dtype=torch.uint8
+            experts, n_dim, k_dim = weight.shape
+
+            # Pad K to 64-byte alignment for MXFP8 requant.
+            k_padded = ((k_dim + 63) // 64) * 64
+            pad_k = k_padded - k_dim
+
+            # Pad N (output dim) to 128 alignment for w13 so that
+            # swiglu_group_quant (which requires input dim % 128 == 0)
+            # works.  w2's K (input) must equal w13's N/2 after swiglu.
+            if prefix == "w13":
+                n_padded = ((n_dim + 127) // 128) * 128
+            else:
+                # w2 K should match w13 swiglu output = w13_n_padded / 2
+                w13_n = getattr(layer, "_w13_n_padded", None)
+                if w13_n is not None:
+                    n_padded = n_dim  # w2 N is hidden_size, no pad needed
+                    k_padded = max(k_padded, w13_n // 2)
+                    pad_k = k_padded - k_dim
+                else:
+                    n_padded = n_dim
+            pad_n = n_padded - n_dim
+
+            # Dequant block-FP8 to BF16, then requant to MXFP8 per expert.
+            # MoE w13 scale has a per-shard layout [E, num_shards, ceil(K/128)]
+            # that differs from the standard per-block layout assumed by
+            # _layout_npu_arch35_e4m3_weights, so do it inline here.
+            qw = torch.empty(
+                experts, n_padded, k_padded,
+                dtype=torch.float8_e4m3fn, device=weight.device,
+            )
+            w_scale = torch.empty(
+                experts, n_padded, k_padded // 64, 2,
+                device=weight.device, dtype=torch.uint8,
             )
             for expert in range(experts):
-                expert_layer = SimpleNamespace(
-                    weight=weight[expert], weight_scale_inv=scale[expert]
+                w_e = weight[expert]          # [N, K]
+                s_e = scale[expert]            # [scale_rows, ceil(K/128)]
+                scale_rows = s_e.shape[0]
+
+                # Expand scale to [N, K]: each scale row covers N/scale_rows
+                # weight rows and block_k columns.
+                shard = n_dim // scale_rows if scale_rows > 0 else n_dim
+                s_expanded = s_e.repeat_interleave(shard, dim=0)[:n_dim]
+                s_expanded = s_expanded.repeat_interleave(block_k, dim=1)[:, :k_dim]
+
+                # Pad N and K with zeros (zero weight → zero contribution).
+                if pad_n > 0:
+                    w_e = torch.nn.functional.pad(w_e, (0, 0, 0, pad_n))
+                    s_expanded = torch.nn.functional.pad(s_expanded, (0, 0, 0, pad_n))
+                if pad_k > 0:
+                    w_e = torch.nn.functional.pad(w_e, (0, pad_k))
+                    s_expanded = torch.nn.functional.pad(s_expanded, (0, pad_k))
+
+                bf16 = (_dequant_e4m3fn_to_float32(w_e) * s_expanded).to(torch.bfloat16)
+                qx, sx = npu_quant_ops.dynamic_mx_quant(
+                    bf16, dst_type=torch.float8_e4m3fn
                 )
-                process_npu_arch35_mxfp8_linear_weights(
-                    expert_layer, self.weight_block_size, self.quant_config.scale_fmt
-                )
-                quantized[expert].view(torch.uint8).copy_(
-                    expert_layer.weight.T.view(torch.uint8)
-                )
-                mx_scale[expert].copy_(
-                    expert_layer.weight_scale_inv.transpose(0, 1).view(torch.uint8)
-                )
-            weight_param.data = npu_format_cast(quantized).transpose(1, 2)
-            scale_param.data = mx_scale.transpose(1, 2)
+                qw[expert] = qx
+                if sx.dim() == 2:
+                    sx = sx.reshape(sx.shape[0], sx.shape[1] // 2, 2)
+                w_scale[expert] = sx
+
+            weight_param.data = npu_format_cast(qw).transpose(1, 2)
+            scale_param.data = w_scale.transpose(1, 2)
+            if prefix == "w13":
+                layer._w13_n_padded = n_padded
+                if n_padded != n_dim:
+                    setattr(layer, f"{prefix}_orig_n", n_dim)
+            if k_padded != k_dim:
+                setattr(layer, f"{prefix}_orig_k", k_dim)
         self._weights_prepared = True
 
         layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))

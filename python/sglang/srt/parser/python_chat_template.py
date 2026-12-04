@@ -75,6 +75,7 @@ PYTHON_CHAT_TEMPLATES: Dict[str, PythonChatTemplate] = {
 _GLM53_TEMPLATES_BY_ARCH = {
     "GlmMoeDsaForCausalLM": GLM53,
     "Glm5NextForConditionalGeneration": GLM53_FLASH,
+    "GlmCsaForConditionalGeneration": GLM53_FLASH,
 }
 
 

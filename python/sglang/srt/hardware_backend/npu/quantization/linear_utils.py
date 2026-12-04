@@ -121,11 +121,12 @@ def _layout_npu_arch35_e4m3_weights(
     group_size = _NPU_ARCH35_MXFP8_BLOCK_SIZE
     weight = layer.weight.data
     n_dim, k_dim = weight.shape
+    pad_k = 0
     if k_dim % (2 * group_size) != 0:
-        raise ValueError(
-            "NPU Ascend 950 MXFP8 linear requires K to be divisible by "
-            f"{2 * group_size}, got {k_dim}."
-        )
+        pad_k = (2 * group_size) - (k_dim % (2 * group_size))
+        weight = torch.nn.functional.pad(weight, (0, pad_k))
+        n_dim, k_dim = weight.shape
+        layer._mxfp8_pad_k = pad_k
     device = f"npu:{torch.npu.current_device()}"
     if not weight.is_npu:
         weight = weight.to(device)

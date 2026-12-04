@@ -46,6 +46,8 @@ from sglang.srt.configs.all_configs import (
     GigaChat35Config,
     Glm5NextConfig,
     Glm5NextTextConfig,
+    GlmCsaConfig,
+    GlmCsaTextConfig,
     GraniteMoeHybridConfig,
     HYV4Config,
     HYV4FlashConfig,
@@ -155,6 +157,8 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         KimiK31Config,
         Glm5NextConfig,
         Glm5NextTextConfig,
+        GlmCsaConfig,
+        GlmCsaTextConfig,
         KimiLinearConfig,
         Qwen3NextConfig,
         Qwen4ExpConfig,
@@ -626,6 +630,13 @@ def get_hf_text_config(config: PretrainedConfig):
     elif hasattr(config, "language_config"):
         text_config = config.language_config
     elif hasattr(config, "text_config"):
+        # Some custom configs (e.g. GLM-CSA g123) use ``n_heads`` instead of
+        # ``num_attention_heads``. Normalize before the assertion so the config
+        # is not rejected prematurely. The full field-name normalization happens
+        # later when the config is reloaded from _CONFIG_REGISTRY.
+        tc = config.text_config
+        if not hasattr(tc, "num_attention_heads") and hasattr(tc, "n_heads"):
+            tc.num_attention_heads = tc.n_heads
         # The code operates under the assumption that text_config should have
         # `num_attention_heads` (among others). Assert here to fail early
         # if transformers config doesn't align with this assumption.

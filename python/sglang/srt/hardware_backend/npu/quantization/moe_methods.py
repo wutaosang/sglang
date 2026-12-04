@@ -1304,6 +1304,29 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
             pertoken_scale = pertoken_scale.reshape(
                 hidden_states.shape[0], hidden_states.shape[1] // 64, 2
             )
+        else:
+            # w2: pad activation K to match padded weight K if needed
+            weight_scale = getattr(quant_info, f"{weight_prefix}_weight_scale", None)
+            if weight_scale is not None:
+                weight = getattr(quant_info, f"{weight_prefix}_weight", None)
+                if weight is not None:
+                    target_k = weight.shape[-2]
+                    cur_k = hidden_states.shape[-1]
+                    if target_k > cur_k:
+                        pad_size = target_k - cur_k
+                        hidden_states = torch.nn.functional.pad(
+                            hidden_states, (0, pad_size)
+                        )
+                        if pertoken_scale is not None:
+                            extra_pairs = (target_k - cur_k) // 64
+                            pad_scale = torch.ones(
+                                pertoken_scale.shape[0], extra_pairs, 2,
+                                dtype=pertoken_scale.dtype,
+                                device=pertoken_scale.device,
+                            )
+                            pertoken_scale = torch.cat(
+                                [pertoken_scale, pad_scale], dim=1
+                            )
 
         e8m0_dtype = _require_e8m0_dtype()
         scale_args: Dict[str, Any] = {
@@ -1315,7 +1338,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
             "weight_dtype": None,
         }
         matmul = self.unfused_matmul if weight_prefix == "w13" else self.matmul
-        return matmul.forward(
+        result = matmul.forward(
             quant_info,
             weight_prefix,
             hidden_states,
@@ -1325,3 +1348,9 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
             transposed=True,
             **scale_args,
         )
+        # Trim w2 output if weight N was padded
+        if weight_prefix == "w2":
+            orig_n = getattr(quant_info, "w2_orig_n", None)
+            if orig_n is not None and result.shape[-1] > orig_n:
+                result = result[..., :orig_n]
+        return result
