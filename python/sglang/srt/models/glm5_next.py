@@ -867,9 +867,8 @@ class Glm5NextDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
-        self.is_ihc = bool(
-            self.config.mhc and getattr(config, "mhc_identity_res", False)
-        )
+        self.attn_identity_res = not bool(getattr(config, "mhc", True))
+        self.ffn_identity_res = bool(getattr(config, "mhc_identity_res", False))
         if self.config.mhc:
             hc_mult = config.hc_mult
             mix_hc = (2 + hc_mult) * hc_mult
@@ -899,7 +898,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_post=self.hc_post,
                 hc_ffn_post_pre=(
                     self.hc_ffn_post_pre
-                    if is_cross_layer_mhc_fusion_enabled() and not self.is_ihc
+                    if is_cross_layer_mhc_fusion_enabled() and not self.ffn_identity_res
                     else None
                 ),
                 is_last_layer=terminal,
@@ -950,9 +949,10 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
     def _hc_pre(
-        self, hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
+        self, hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps,
+        identity_res,
     ):
-        if self.is_ihc:
+        if identity_res:
             return self._ihc_pre(
                 hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
             )
@@ -996,12 +996,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # unnormalized mix (norm_fused=False) so MHCState runs out_norm once.
         layer_input = (pre.unsqueeze(-1) * residual.float()).sum(dim=1)
         layer_input = layer_input.to(hidden_states.dtype)
-        empty_comb = torch.zeros(
-            (num_tokens, hc_mult * hc_mult),
-            device=hidden_states.device,
-            dtype=torch.float32,
-        )
-        return layer_input, empty_comb, post, False
+        return layer_input, None, post, False
 
     def hc_attn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
         return self._hc_pre(
@@ -1011,6 +1006,7 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states,
             out_norm_weight,
             out_norm_eps,
+            identity_res=self.attn_identity_res,
         )
 
     def hc_ffn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
@@ -1021,6 +1017,7 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states,
             out_norm_weight,
             out_norm_eps,
+            identity_res=self.ffn_identity_res,
         )
 
     def hc_ffn_post_pre(
@@ -1029,7 +1026,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # Fuses hc_post into the pre-norm GEMM; the mhc_pre big-fuse stage
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
-        if self.is_ihc:
+        if self.ffn_identity_res:
             return None
         num_tokens, hidden_size = hidden_states.shape
         # The fused boundary is used only up to a token count, so in batch-invariant
@@ -1072,7 +1069,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
     def hc_post(self, hidden_states, residual, h_res, h_post):
         assert self.config.mhc, "hc_post is only valid when config.mhc=True"
-        if self.is_ihc:
+        if h_res is None:
             hc_mult = self.config.hc_mult
             hidden_size = self.config.hidden_size
             num_tokens = hidden_states.shape[0]
@@ -1086,13 +1083,17 @@ class Glm5NextDecoderLayer(nn.Module):
             if limit is not None:
                 out = (limit * torch.tanh(out.float() / limit)).to(out.dtype)
             return out.view(num_tokens, hc_mult * hidden_size)
-        return _hc_post_fn(
+        out = _hc_post_fn(
             x=hidden_states,
             residual=residual,
             h_post=h_post,
             h_res=h_res,
             hc_mult=self.config.hc_mult,
         )
+        limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        if limit is not None:
+            out = (limit * torch.tanh(out.float() / limit)).to(out.dtype)
+        return out
 
     @staticmethod
     def _is_layer_sparse(config, layer_id: int, is_nextn: bool) -> bool:
