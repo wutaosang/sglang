@@ -10,8 +10,8 @@ NODE_IPS=(
     '141.61.141.62'
 )
 
-export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
-MODEL_PATH=/mnt/share/z00890001/g123
+export PYTHONPATH=/mnt/share/l01000686/glm/sglang_glm55/sglang/python:$PYTHONPATH
+MODEL_PATH=/mnt/share/l01000686/weights/GLM-5.x
 
 LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
 LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
@@ -33,10 +33,11 @@ do
             --nnodes 8 \
             --dist-init-addr ${NODE_IPS[0]}:5000 \
             --node-rank ${i} \
-            --tp-size 64 \
-            --attn-dp-size 8 \
+            --tp-size 8 \
+            --pp-size 8 \
             --attention-backend ascend \
             --device npu \
+	        --disable-radix-cache \
             --chunked-prefill-size -1 \
             --max-prefill-tokens 8192 \
             --trust-remote-code \
