@@ -550,6 +550,24 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
                 cell_size += indexer_cell_size
+
+            # GLM-CSA keeps its raw and compressed attention state in the same
+            # radix-addressed slot space as the full-KV pool.
+            if (
+                getattr(model_config.hf_config, "model_type", None) == "glm_csa"
+                and num_layers
+            ):
+                from sglang.srt.mem_cache.glm_csa_memory_pool import (
+                    GlmCsaTokenToKVPool,
+                )
+
+                text_config = model_config.hf_config.get_text_config()
+                cell_size += GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
+                    head_dim=model_config.head_dim,
+                    index_head_dim=int(text_config.index_head_dim),
+                    num_layers=num_layers,
+                    element_size=kv_size,
+                )
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 

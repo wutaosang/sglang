@@ -6,8 +6,8 @@ NODE_IPS=(
     '141.61.141.62'
 )
 
-export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
-MODEL_PATH=/mnt/share/z00890001/g123
+export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
+MODEL_PATH=/mnt/share/fy/weights
 
 LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
 LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
@@ -29,8 +29,8 @@ do
             --nnodes 4 \
             --dist-init-addr ${NODE_IPS[0]}:5000 \
             --node-rank ${i} \
-            --tp-size 32 \
-            --attn-dp-size 8 \
+            --tp-size 8 \
+            --pp-size 4 \
             --attention-backend ascend \
             --device npu \
             --chunked-prefill-size -1 \

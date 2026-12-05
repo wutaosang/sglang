@@ -1,19 +1,17 @@
-"""Basic CSA attention for GLM-CSA (g123).
+"""CSA attention for GLM-CSA (g123) on the SGLang runtime.
 
-This is a correctness-first implementation: it follows the PyTorch reference in
-``glm-kernel-ref/csa_ratio2_overlap`` and keeps the raw/compressed KV caches in
-plain per-request tensors.  It deliberately does not use the paged KV pool, CUDA
-graphs, prefix caching, or the sparse indexer top-k.  For contexts whose
-compressed length is <= ``index_topk`` (1024), attending to every causally
-visible compressed entry is equivalent to the indexer's top-k set.
+The full-attention layers of GLM-CSA use a learned ratio-2 compressor plus a
+small raw window.  The KV state is stored in the paged pool
+(:class:`GlmCsaTokenToKVPool`), addressed by the same physical slots the radix
+tree hands out, so a cached prefix carries both its raw tokens and its
+compressed blocks across a prefix-cache hit.
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.distributed.utils import divide
@@ -25,6 +23,11 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
+from sglang.srt.model_executor.forward_context import (
+    get_req_to_token_pool,
+    get_token_to_kv_pool,
+)
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.runtime_context import get_parallel
 
@@ -33,12 +36,6 @@ def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     y = x.float()
     y = y * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + eps)
     return y.to(x.dtype)
-
-
-def _soft_clamp(x: torch.Tensor, limit: Optional[float]) -> torch.Tensor:
-    if limit is None:
-        return x
-    return (limit * torch.tanh(x.float() / limit)).to(x.dtype)
 
 
 class GlmCsaCompressor(nn.Module):
@@ -88,53 +85,51 @@ class GlmCsaCompressor(nn.Module):
         score, _ = self.wgate(x)
         return kv, score
 
-    def compress_block(
+    def compress_blocks(
         self,
-        kv_block: torch.Tensor,
-        score_block: torch.Tensor,
-        positions_in_block: torch.Tensor,
+        kv: torch.Tensor,
+        score: torch.Tensor,
         prev_first_kv: Optional[torch.Tensor],
         prev_first_score: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compress one full block.
+    ) -> torch.Tensor:
+        """Compress ``nb`` complete blocks.
 
-        kv_block / score_block: [ratio, 2 * head_dim]
-        positions_in_block:    [ratio] in [0, ratio)
-        Returns (compressed [head_dim], first_half_kv [ratio, D],
-        first_half_score [ratio, D]).
+        ``kv`` / ``score``: [nb, ratio, 2 * head_dim].  ``prev_first_*`` is the
+        previous block's first half ([ratio, head_dim]) or ``None`` at the
+        sequence start.  Returns [nb, head_dim].
         """
         ratio = self.compress_ratio
         dim = self.head_dim
-        score_block = score_block.float() + self.ape[positions_in_block].float()
+        nb = kv.shape[0]
+        score = score.float() + self.ape.unsqueeze(0)
 
-        first_kv = kv_block[:, :dim]
-        first_score = score_block[:, :dim]
-        second_kv = kv_block[:, dim:]
-        second_score = score_block[:, dim:]
+        # Block 0's leading slots come from the previous block (or the
+        # zero / -inf fill at the sequence start); every later block takes the
+        # first half of the block before it.  This shift must be applied even
+        # when ``prev_first_kv`` is None, otherwise all blocks after the first
+        # lose their overlap contribution on a fresh prefill.
+        first_kv = kv.new_zeros((nb, ratio, dim))
+        first_score = score.new_full((nb, ratio, dim), float("-inf"))
+        if nb > 1:
+            first_kv[1:] = kv[:-1, :, :dim]
+            first_score[1:] = score[:-1, :, :dim]
+        if prev_first_kv is not None:
+            first_kv[0] = prev_first_kv[..., :dim]
+            first_score[0] = prev_first_score[..., :dim] + self.ape[:, :dim]
 
-        if prev_first_kv is None:
-            prev_kv = torch.zeros_like(first_kv)
-            prev_score = torch.full_like(first_score, float("-inf"))
-        else:
-            prev_kv = prev_first_kv
-            prev_score = prev_first_score
+        kv_t = torch.cat([first_kv, kv[..., dim:]], dim=1)  # [nb, 2*ratio, dim]
+        sc_t = torch.cat([first_score, score[..., dim:]], dim=1)
+        comp = (kv_t * sc_t.softmax(dim=1)).sum(dim=1)
+        return self.norm(comp.to(kv.dtype))
 
-        kv_overlap = torch.cat([prev_kv, second_kv], dim=0)
-        score_overlap = torch.cat([prev_score, second_score], dim=0)
-        weights = torch.softmax(score_overlap, dim=0)
-        comp = (kv_overlap * weights).sum(dim=0)
-        comp = comp.to(kv_block.dtype)
-        comp = self.norm(comp.unsqueeze(0)).squeeze(0)
-        return comp, first_kv, first_score
+    def raw_window(self, kv_full: torch.Tensor) -> torch.Tensor:
+        """Normalised second half of ``kv_full`` (the raw-window KV)."""
+        raw = kv_full[..., self.head_dim :]
+        return self.norm(raw.to(kv_full.dtype))
 
 
 class GlmCsaIndexer(nn.Module):
-    """Indexer weights for the sparse stage.
-
-    The basic path attends to all causally visible compressed entries, so the
-    module only exists to load the checkpoint weights.  Its forward is kept for
-    a later sparse-topk implementation.
-    """
+    """Indexer weights for the sparse stage."""
 
     def __init__(
         self,
@@ -181,17 +176,7 @@ class GlmCsaIndexer(nn.Module):
         ratio: int,
         offset: int,
     ) -> torch.Tensor:
-        """Learned top-k indexer matching modeling_glm_csa.py GlmCsaIndexer.forward.
-
-        x:              [L, hidden]
-        qr:             [L, q_lora_rank]
-        kv_compressed:  [T_comp, index_head_dim]  (indexer compressor output)
-        positions:      [L] absolute positions (0-indexed)
-        ratio:          compress ratio (2)
-        offset:         offset into unified KV for compressed entries
-
-        Returns [L, index_topk] indices into the unified KV, -1 padded.
-        """
+        """Learned top-k indexer matching modeling_glm_csa.py GlmCsaIndexer.forward."""
         L = x.shape[0]
         if kv_compressed is None or kv_compressed.shape[0] == 0:
             return torch.full(
@@ -245,9 +230,9 @@ class GlmCsaAttention(nn.Module):
         self.o_groups = config.o_groups
         self.o_lora_rank = config.o_lora_rank
         self.compress_ratio = int(getattr(config, "compress_ratio", 2))
+        self.raw_width = 2 * self.compress_ratio - 1
         self.eps = config.rms_norm_eps
         self.softmax_scale = self.head_dim**-0.5
-        self.layer_soft_clamp_limit = getattr(config, "layer_soft_clamp_limit", None)
 
         parallel = get_parallel()
         self.tp_size = parallel.attn_tp_size
@@ -314,160 +299,25 @@ class GlmCsaAttention(nn.Module):
             prefix=add_prefix("indexer", prefix),
         )
 
-        # Per-request caches.  req_pool_idx -> list/tensor on this rank.
-        self._raw_cache: Dict[int, torch.Tensor] = {}
-        self._comp_cache: Dict[int, torch.Tensor] = {}
-        self._block_kv: Dict[int, List[torch.Tensor]] = {}
-        self._block_score: Dict[int, List[torch.Tensor]] = {}
-        self._block_pos: Dict[int, List[int]] = {}
-        self._prev_first_kv: Dict[int, torch.Tensor] = {}
-        self._prev_first_score: Dict[int, torch.Tensor] = {}
-
-        # Indexer compressor caches (head_dim=index_head_dim, separate from
-        # the attention compressor which uses head_dim).
-        self._idx_comp_cache: Dict[int, torch.Tensor] = {}
-        self._idx_block_kv: Dict[int, List[torch.Tensor]] = {}
-        self._idx_block_score: Dict[int, List[torch.Tensor]] = {}
-        self._idx_block_pos: Dict[int, List[int]] = {}
-        self._idx_prev_first_kv: Dict[int, torch.Tensor] = {}
-        self._idx_prev_first_score: Dict[int, torch.Tensor] = {}
-
     # ------------------------------------------------------------------
     # cache helpers
     # ------------------------------------------------------------------
-    def _reset_request(self, req: int) -> None:
-        self._raw_cache.pop(req, None)
-        self._comp_cache.pop(req, None)
-        self._block_kv.pop(req, None)
-        self._block_score.pop(req, None)
-        self._block_pos.pop(req, None)
-        self._prev_first_kv.pop(req, None)
-        self._prev_first_score.pop(req, None)
-        self._idx_comp_cache.pop(req, None)
-        self._idx_block_kv.pop(req, None)
-        self._idx_block_score.pop(req, None)
-        self._idx_block_pos.pop(req, None)
-        self._idx_prev_first_kv.pop(req, None)
-        self._idx_prev_first_score.pop(req, None)
-
-    def _append_raw(self, req: int, kv_raw: torch.Tensor) -> None:
-        old = self._raw_cache.get(req)
-        self._raw_cache[req] = kv_raw if old is None else torch.cat([old, kv_raw], 0)
-
-    def _append_comp(self, req: int, comp: torch.Tensor) -> None:
-        old = self._comp_cache.get(req)
-        self._comp_cache[req] = comp.unsqueeze(0) if old is None else torch.cat(
-            [old, comp.unsqueeze(0)], 0
-        )
-
-    def _feed_blocks(
-        self,
-        req: int,
-        kv_full: torch.Tensor,
-        score_full: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> None:
+    def _raw_window_indices(
+        self, positions: torch.Tensor, raw_cache_start: int
+    ) -> torch.Tensor:
         ratio = self.compress_ratio
-        block_kv = self._block_kv.setdefault(req, [])
-        block_score = self._block_score.setdefault(req, [])
-        block_pos = self._block_pos.setdefault(req, [])
-
-        for i in range(kv_full.shape[0]):
-            block_kv.append(kv_full[i])
-            block_score.append(score_full[i])
-            block_pos.append(int(positions[i].item()) % ratio)
-            if len(block_kv) == ratio:
-                kv_block = torch.stack(block_kv, 0)
-                score_block = torch.stack(block_score, 0)
-                pos_block = torch.tensor(block_pos, device=kv_full.device, dtype=torch.long)
-                comp, first_kv, first_score = self.compressor.compress_block(
-                    kv_block,
-                    score_block,
-                    pos_block,
-                    self._prev_first_kv.get(req),
-                    self._prev_first_score.get(req),
-                )
-                self._append_comp(req, comp)
-                self._prev_first_kv[req] = first_kv
-                self._prev_first_score[req] = first_score
-                block_kv.clear()
-                block_score.clear()
-                block_pos.clear()
-
-    def _append_idx_comp(self, req: int, comp: torch.Tensor) -> None:
-        old = self._idx_comp_cache.get(req)
-        self._idx_comp_cache[req] = comp.unsqueeze(0) if old is None else torch.cat(
-            [old, comp.unsqueeze(0)], 0
-        )
-
-    def _feed_idx_blocks(
-        self,
-        req: int,
-        kv_full: torch.Tensor,
-        score_full: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> None:
-        """Feed tokens to the indexer compressor (same block logic as _feed_blocks
-        but using the indexer's own compressor with index_head_dim)."""
-        ratio = self.compress_ratio
-        idx_compressor = self.indexer.compressor
-        block_kv = self._idx_block_kv.setdefault(req, [])
-        block_score = self._idx_block_score.setdefault(req, [])
-        block_pos = self._idx_block_pos.setdefault(req, [])
-
-        for i in range(kv_full.shape[0]):
-            block_kv.append(kv_full[i])
-            block_score.append(score_full[i])
-            block_pos.append(int(positions[i].item()) % ratio)
-            if len(block_kv) == ratio:
-                kv_block = torch.stack(block_kv, 0)
-                score_block = torch.stack(block_score, 0)
-                pos_block = torch.tensor(block_pos, device=kv_full.device, dtype=torch.long)
-                comp, first_kv, first_score = idx_compressor.compress_block(
-                    kv_block,
-                    score_block,
-                    pos_block,
-                    self._idx_prev_first_kv.get(req),
-                    self._idx_prev_first_score.get(req),
-                )
-                self._append_idx_comp(req, comp)
-                self._idx_prev_first_kv[req] = first_kv
-                self._idx_prev_first_score[req] = first_score
-                block_kv.clear()
-                block_score.clear()
-                block_pos.clear()
-
-    # ------------------------------------------------------------------
-    # attention
-    # ------------------------------------------------------------------
-    def _raw_window_indices(self, positions: torch.Tensor) -> torch.Tensor:
-        ratio = self.compress_ratio
-        width = 2 * ratio - 1
+        width = self.raw_width
         b_visible = (positions + 1) // ratio
         raw_start = torch.where(
             b_visible == 0,
             torch.zeros_like(positions),
             ratio * (b_visible - 1),
         )
-        raw_count = positions - raw_start + 1
         j = torch.arange(width, device=positions.device)
-        idx = raw_start[:, None] + j[None, :]
-        valid = j[None, :] < raw_count[:, None]
-        return torch.where(valid, idx, torch.full_like(idx, -1)).long()
-
-    def _compressed_indices(
-        self, positions: torch.Tensor, n_comp: int, offset: int
-    ) -> torch.Tensor:
-        ratio = self.compress_ratio
-        if n_comp == 0:
-            return torch.full(
-                (positions.shape[0], 0), -1, device=positions.device, dtype=torch.long
-            )
-        j = torch.arange(n_comp, device=positions.device)
-        visible = (positions + 1) // ratio
-        valid = j[None, :] < visible[:, None]
-        idx = offset + j[None, :]
-        return torch.where(valid, idx, torch.full_like(idx, -1)).long()
+        abs_idx = raw_start[:, None] + j[None, :]
+        valid = abs_idx <= positions[:, None]
+        local = abs_idx - raw_cache_start
+        return torch.where(valid, local, torch.full_like(local, -1)).long()
 
     def _attend(
         self,
@@ -477,7 +327,7 @@ class GlmCsaAttention(nn.Module):
     ) -> torch.Tensor:
         # q: [L, H, D], kv: [N, D], topk: [L, K].  Chunk the query axis so the
         # gathered [L, K, D] KV and [L, H, K] scores stay bounded for long
-        # prefills (this path is correctness-first, not a fused kernel).
+        # prefills.
         num_q = q.shape[0]
         if topk.shape[1] == 0 or kv.shape[0] == 0:
             return q.new_zeros((num_q, q.shape[1], self.head_dim))
@@ -511,6 +361,51 @@ class GlmCsaAttention(nn.Module):
             ).to(q.dtype)
         return out
 
+    # ------------------------------------------------------------------
+    # compressed-block maintenance
+    # ------------------------------------------------------------------
+    def _write_new_blocks(
+        self,
+        pool: GlmCsaTokenToKVPool,
+        slots: torch.Tensor,
+        prefix_len: int,
+        total_len: int,
+    ) -> None:
+        """Compress every block completed by this forward."""
+        ratio = self.compress_ratio
+        b_start = prefix_len // ratio
+        b_end = total_len // ratio
+        if b_end <= b_start:
+            return
+        pos_start = b_start * ratio
+        pos_end = b_end * ratio
+        nb = b_end - b_start
+
+        kv_b, sc_b, idx_kv_b, idx_sc_b = pool.get_csa_token(
+            self.layer_id, slots[pos_start:pos_end]
+        )
+        kv_b = kv_b.view(nb, ratio, -1)
+        sc_b = sc_b.view(nb, ratio, -1)
+        idx_kv_b = idx_kv_b.view(nb, ratio, -1)
+        idx_sc_b = idx_sc_b.view(nb, ratio, -1)
+
+        if b_start > 0:
+            prev_kv, prev_sc, prev_idx_kv, prev_idx_sc = pool.get_csa_token(
+                self.layer_id, slots[pos_start - ratio : pos_start]
+            )
+        else:
+            prev_kv = prev_sc = prev_idx_kv = prev_idx_sc = None
+
+        comp = self.compressor.compress_blocks(kv_b, sc_b, prev_kv, prev_sc)
+        idx_comp = self.indexer.compressor.compress_blocks(
+            idx_kv_b, idx_sc_b, prev_idx_kv, prev_idx_sc
+        )
+        comp_slots = slots[(b_start + 1) * ratio - 1 : b_end * ratio : ratio]
+        pool.set_csa_comp(self.layer_id, comp_slots, comp, idx_comp)
+
+    # ------------------------------------------------------------------
+    # forward
+    # ------------------------------------------------------------------
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -528,12 +423,35 @@ class GlmCsaAttention(nn.Module):
         q_lora = self.q_norm(q_lora)
         q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
+        # Keep the fp32 reduction used by the reference model; a bf16 fused
+        # rms_norm shifts the attention logits enough to change greedy output.
         q = _rms_unit_norm(q, self.eps)
 
         kv_full, score_full = self.compressor.project(x)
         idx_kv_full, idx_score_full = self.indexer.compressor.project(x)
 
+        pool = get_token_to_kv_pool()
+        assert isinstance(pool, GlmCsaTokenToKVPool), (
+            "GLM-CSA requires the GlmCsaTokenToKVPool; got "
+            f"{type(pool).__name__}"
+        )
+        out_loc = forward_batch.out_cache_loc
+        pool.set_csa_token(
+            self.layer_id,
+            out_loc,
+            kv_full,
+            score_full,
+            idx_kv_full,
+            idx_score_full,
+        )
+
         reqs = forward_batch.req_pool_indices.tolist()
+        req_to_token = get_req_to_token_pool().req_to_token
+        seq_lens = forward_batch.seq_lens_cpu
+        if seq_lens is None:
+            seq_lens = forward_batch.seq_lens.tolist()
+        seq_lens = [int(v) for v in seq_lens]
+
         if forward_batch.forward_mode.is_decode():
             lens = [1] * len(reqs)
         else:
@@ -548,43 +466,54 @@ class GlmCsaAttention(nn.Module):
 
         out = torch.empty_like(q)
         offset = 0
-        for req, length in zip(reqs, lens):
+        for rp, total_len, length in zip(reqs, seq_lens, lens):
             if length == 0:
                 continue
             end = offset + length
+            prefix_len = total_len - length
             pos_i = positions[offset:end]
             q_i = q[offset:end]
             q_lora_i = q_lora[offset:end]
             x_i = x[offset:end]
-            kv_full_i = kv_full[offset:end]
-            score_full_i = score_full[offset:end]
-            idx_kv_full_i = idx_kv_full[offset:end]
-            idx_score_full_i = idx_score_full[offset:end]
 
-            if int(pos_i[0].item()) == 0:
-                self._reset_request(req)
+            slots = req_to_token[rp, :total_len].to(torch.long)
+            self._write_new_blocks(pool, slots, prefix_len, total_len)
 
-            kv_raw_i = self.compressor.norm(kv_full_i[..., self.head_dim :])
-            self._append_raw(req, kv_raw_i)
-            self._feed_blocks(req, kv_full_i, score_full_i, pos_i)
-            self._feed_idx_blocks(req, idx_kv_full_i, idx_score_full_i, pos_i)
+            nblk = total_len // self.compress_ratio
+            if nblk > 0:
+                comp_slots = slots[
+                    self.compress_ratio - 1 : nblk * self.compress_ratio : self.compress_ratio
+                ]
+                comp, idx_comp = pool.get_csa_comp(self.layer_id, comp_slots)
+            else:
+                comp = None
+                idx_comp = None
 
-            raw = self._raw_cache[req]
-            comp = self._comp_cache.get(req)
-            idx_comp = self._idx_comp_cache.get(req)
-            kv_all = raw if comp is None else torch.cat([raw, comp], 0)
+            # Raw window: the queries in this request need tokens from the
+            # first query's window start to the end of the sequence.
+            b_visible = (prefix_len + 1) // self.compress_ratio
+            raw_cache_start = (
+                0
+                if b_visible == 0
+                else self.compress_ratio * (b_visible - 1)
+            )
+            raw_kv_full = pool.get_csa_token(
+                self.layer_id, slots[raw_cache_start:total_len]
+            )[0]
+            raw_kv = self.compressor.raw_window(raw_kv_full)
 
-            raw_idx = self._raw_window_indices(pos_i)
+            raw_idx = self._raw_window_indices(pos_i, raw_cache_start)
             comp_idx = self.indexer(
                 x_i,
                 q_lora_i,
                 idx_comp,
                 pos_i,
                 self.compress_ratio,
-                offset=raw.shape[0],
+                offset=raw_kv.shape[0],
             )
             topk = torch.cat([raw_idx, comp_idx], dim=1)
-            out[offset:end] = self._attend(q_i, kv_all, topk)
+            kv_for_attn = raw_kv if comp is None else torch.cat([raw_kv, comp], dim=0)
+            out[offset:end] = self._attend(q_i, kv_for_attn, topk)
             offset = end
 
         out = out.reshape(-1, self.n_local_heads * self.head_dim)

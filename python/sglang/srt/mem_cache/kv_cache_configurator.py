@@ -2982,7 +2982,22 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        if qsa_profile is None:
+        is_glm_csa = (
+            getattr(self.model_config.hf_config, "model_type", None) == "glm_csa"
+        )
+        if qsa_profile is None and is_glm_csa:
+            from sglang.srt.mem_cache.glm_csa_memory_pool import (
+                GlmCsaTokenToKVPool,
+            )
+
+            text_config = self.model_config.hf_config.get_text_config()
+            pool_class = GlmCsaTokenToKVPool
+            extra_args["use_mla"] = self.use_mla_backend
+            extra_args.update(
+                glm_csa_index_head_dim=int(text_config.index_head_dim),
+                glm_csa_ratio=int(getattr(text_config, "compress_ratio", 2)),
+            )
+        elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
         else:
