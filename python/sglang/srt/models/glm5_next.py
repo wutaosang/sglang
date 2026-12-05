@@ -111,6 +111,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
+from sglang.srt.models.glm_ihc_ops import ihc_post_pre, ihc_unavailable_reason
 from sglang.srt.models.glm_ocr import (
     GlmOcrRMSNorm,
     GlmOcrVisionBlock,
@@ -136,7 +137,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import BumpAllocator, LazyValue
-from sglang.srt.utils.log_utils import log_info_on_rank0
+from sglang.srt.utils.log_utils import log_info_on_rank0, print_info_once
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (
@@ -978,6 +979,16 @@ class Glm5NextDecoderLayer(nn.Module):
         hc_mult = self.config.hc_mult
         hidden_size = self.config.hidden_size
         num_tokens = hidden_states.shape[0]
+
+        # The CCE kernel always runs Post then Pre; a zero-weight Post leaves
+        # the residual bit-identical (no clamp), so the same launch computes
+        # this Pre alone.  Returns the same (layer_input, None, post, False).
+        fused = self._ihc_pre_fused(
+            hc_fn, hc_scale, hc_base, hidden_states, num_tokens, hc_mult, hidden_size
+        )
+        if fused is not None:
+            return fused
+
         residual = hidden_states.reshape(num_tokens, hc_mult, hidden_size)
         flat = residual.reshape(num_tokens, hc_mult * hidden_size).float()
         rms = torch.rsqrt(
@@ -996,6 +1007,46 @@ class Glm5NextDecoderLayer(nn.Module):
         # unnormalized mix (norm_fused=False) so MHCState runs out_norm once.
         layer_input = (pre.unsqueeze(-1) * residual.float()).sum(dim=1)
         layer_input = layer_input.to(hidden_states.dtype)
+        return layer_input, None, post, False
+
+    def _ihc_pre_fused(
+        self, hc_fn, hc_scale, hc_base, hidden_states, num_tokens, hc_mult, hidden_size
+    ):
+        """Pre through the CCE kernel, or ``None`` to take the PyTorch path."""
+        if num_tokens == 0:
+            return None
+        reason = ihc_unavailable_reason(
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            dtype=hidden_states.dtype,
+            num_tokens=num_tokens,
+        )
+        if reason is not None:
+            print_info_once(f"GLM iHC pre falls back to PyTorch: {reason}")
+            return None
+        residual = hidden_states.reshape(num_tokens, hc_mult, hidden_size)
+        # A zero Post gate with no clamp is the identity on the residual, so the
+        # kernel's Post step passes the input through untouched.  ``x`` is
+        # multiplied by that zero gate, so its values never reach the result;
+        # it still has to exist as a contiguous [T, H] bf16 operand.
+        x_operand = torch.zeros(
+            num_tokens, hidden_size, dtype=hidden_states.dtype, device=hidden_states.device
+        )
+        post_mix = torch.zeros(
+            num_tokens, hc_mult, dtype=torch.float32, device=hidden_states.device
+        )
+        _, _, post, layer_input, _ = ihc_post_pre(
+            x=x_operand,
+            residual=residual,
+            post_mix=post_mix,
+            fn=hc_fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            rms_eps=self.config.rms_norm_eps,
+            hc_pre_eps=self.config.hc_eps,
+            hc_post_mult_value=_MHC_POST_MULT_VALUE,
+            post_soft_clamp_limit=None,
+        )
         return layer_input, None, post, False
 
     def hc_attn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
