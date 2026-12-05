@@ -34,6 +34,7 @@ from sglang.srt.models.glm_csa_indexer_ops import (
     compressed_block_topk,
     lightning_indexer_unavailable_reason,
 )
+from sglang.srt.models.glm_csa_sfa import run_sfa, sfa_available
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
@@ -646,6 +647,12 @@ class GlmCsaAttention(nn.Module):
             if len(lens) < len(reqs):
                 lens += [1] * (len(reqs) - len(lens))
 
+        use_sfa = sfa_available() and forward_batch.forward_mode.is_decode()
+        sfa_raw_windows = []
+        sfa_block_tables = []
+        sfa_raw_indices = []
+        sfa_comp_indices = []
+        sfa_lens = []
         out = torch.empty_like(q)
         offset = 0
         # The operator's ``PA_BSND`` view of this layer's compressed indexer
@@ -710,10 +717,46 @@ class GlmCsaAttention(nn.Module):
                     else pool.indexer_block_table(comp_slots)
                 ),
             )
-            topk = torch.cat([raw_idx, comp_idx], dim=1)
-            kv_for_attn = raw_kv if comp is None else torch.cat([raw_kv, comp], dim=0)
-            out[offset:end] = self._attend(q_i, kv_for_attn, topk)
+            if use_sfa:
+                # SFA consumes the raw window and the compressed cache
+                # separately; ``comp_idx`` is offset by the raw-window length,
+                # so subtract it to recover the local block id (0..nblk-1).
+                raw_len = raw_kv.shape[0]
+                sfa_raw_windows.append(raw_kv)
+                if nblk > 0:
+                    sfa_block_tables.append(
+                        (comp_slots // self.compress_ratio).to(torch.int32)
+                    )
+                else:
+                    sfa_block_tables.append(
+                        torch.empty(0, dtype=torch.int32, device=x.device)
+                    )
+                sfa_raw_indices.append(raw_idx)
+                sfa_comp_indices.append(
+                    torch.where(comp_idx >= 0, comp_idx - raw_len, comp_idx)
+                )
+                sfa_lens.append(length)
+            else:
+                topk = torch.cat([raw_idx, comp_idx], dim=1)
+                kv_for_attn = (
+                    raw_kv if comp is None else torch.cat([raw_kv, comp], dim=0)
+                )
+                out[offset:end] = self._attend(q_i, kv_for_attn, topk)
             offset = end
+
+        if use_sfa:
+            out = run_sfa(
+                q=q[:offset],
+                raw_windows=sfa_raw_windows,
+                comp_cache=pool.comp_cache_view(self.layer_id),
+                block_tables=sfa_block_tables,
+                raw_indices=sfa_raw_indices,
+                comp_indices=sfa_comp_indices,
+                lens=sfa_lens,
+                softmax_scale=self.softmax_scale,
+                attn_sink=self.attn_sink,
+                decode=True,
+            )
 
         out = out.reshape(-1, self.n_local_heads * self.head_dim)
         out = out.view(-1, self.n_local_groups, self.per_group_dim)

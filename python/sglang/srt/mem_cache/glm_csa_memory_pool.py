@@ -272,6 +272,22 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         block = loc // self.csa_ratio
         return self.csa_comp_kv[i][block], self.csa_idx_comp_kv[i][block]
 
+    def comp_cache_view(self, layer_id: int) -> torch.Tensor:
+        """This layer's compressed KV in the SFA operator's paged layout.
+
+        ``[num_blocks, 1, 1, head_dim]`` over the block-addressed
+        ``csa_comp_kv``.  Each compressed block is one row, so the operator's
+        ``page_size`` is 1 and a block-table entry is the compressed block id
+        (``block_end_slot // ratio``) directly.
+
+        This is a pure view of the kv-pool's buffer, so it follows the pool's
+        block addressing and is independent of the token ``page_size``: a
+        server run with ``--page-size 128`` still has one row per compressed
+        block, and the block table still holds global compressed rows.
+        """
+        i = self._csa_index(layer_id)
+        return self.csa_comp_kv[i].view(-1, 1, 1, self.csa_head_dim)
+
     def get_kv_size_bytes(self):
         base = super().get_kv_size_bytes()
         if not isinstance(base, tuple):
