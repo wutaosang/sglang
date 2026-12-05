@@ -882,6 +882,230 @@ class GlmCsaAttention(nn.Module):
         out, _ = self.wo_b(out)
         return out
 
+    def _forward_verify_graph(
+        self,
+        q: torch.Tensor,           # [T, H, D] projected + rms-normed, T = B * draft_n
+        x: torch.Tensor,           # [T, hidden]
+        q_lora: torch.Tensor,      # [T, lora]
+        positions: torch.Tensor,   # [T]
+        forward_batch,
+        pool: "GlmCsaTokenToKVPool",
+    ) -> torch.Tensor:
+        """Pure-device TARGET_VERIFY (MTP) path for NPU-graph replay.
+
+        Each request contributes ``draft_n`` query rows (the draft window),
+        so ``T = B * draft_n``.  Unlike decode (1 token/req, fixed raw_width),
+        the raw window length here depends on ``seq_len`` and varies per
+        request.  We keep the per-request python loop (``B`` is a fixed
+        capture-time constant, so the loop unrolls into the graph) and use
+        fixed upper bounds + masks for the variable-length gathers, so every
+        tensor shape is static and the whole forward is replayable.
+
+        No SFA here: the MTP path reuses the eager ``_attend`` (pure torch,
+        already graph-safe) instead of the decode-only SFA operator.
+        """
+        B = forward_batch.batch_size
+        device = x.device
+        ratio = self.compress_ratio
+        req_to_token = get_req_to_token_pool().req_to_token
+
+        # draft_n is a python int on the capture ForwardBatch (set from
+        # spec_info at capture_prepare time), so reading it is graph-safe.
+        draft_n = int(forward_batch.spec_info.draft_token_num)
+        assert draft_n > 0, "TARGET_VERIFY graph path needs draft_token_num > 0"
+
+        # Device tensors carried by the graph buffers; replay updates them
+        # in-place, so never sync them to host here.
+        seq_lens = forward_batch.seq_lens.to(torch.int32)          # [B]
+        reqs = forward_batch.req_pool_indices.to(torch.int64)      # [B]
+        # TARGET_VERIFY seq_lens excludes the draft window; the real context
+        # length seen by attention is seq_lens + draft_n.
+        full_lens = seq_lens + draft_n                             # [B]
+
+        # ------------------------------------------------------------------
+        # 1. Compressor (one fused batched call, device-built metadata)
+        # ------------------------------------------------------------------
+        lens = torch.full(
+            (B,), draft_n, dtype=torch.int32, device=device
+        )                                                         # [B]
+        cu_seqlens = torch.zeros(B + 1, dtype=torch.int32, device=device)
+        cu_seqlens[1:] = lens.cumsum(0)                           # [B+1]
+        start_pos = seq_lens                                      # [B]
+        # Upper bound on new compressed blocks a request can complete:
+        # ceil(draft_n / ratio).  Fixed by draft_n, so graph-safe.
+        max_new = (draft_n + ratio - 1) // ratio
+        self._compress_and_scatter(
+            x, pool, req_to_token, reqs, cu_seqlens, lens, start_pos, max_new
+        )
+
+        # Fixed upper bounds for the variable-length gathers.  Both are
+        # capture-time constants, so every per-request tensor shape is static.
+        max_nblk_cap = int(
+            os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")
+        )
+        max_nblk = min(req_to_token.shape[1] // ratio, max_nblk_cap)
+        max_raw_cap = int(
+            os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_RAW", "8192")
+        )
+
+        # Shared indexer key view (pure reshape of the pool buffer).
+        indexer_key_view = (
+            pool.indexer_key_view(self.layer_id)
+            if self.indexer.use_npu_indexer()
+            else None
+        )
+
+        # Output buffer, fixed shape [T, H, D].
+        out = torch.empty_like(q)
+
+        # ------------------------------------------------------------------
+        # 2. Per-request loop (B is a capture-time constant -> unrolls into
+        #    the graph as B identical-shape op sequences).
+        # ------------------------------------------------------------------
+        for i in range(B):
+            # Skip DP-padded ghost requests (seq_len == 0): they carry no
+            # cache and must contribute zero rows.  We avoid .item() (D2H
+            # sync) and instead build the per-request tensors unconditionally,
+            # then zero the output rows via a device mask at the end.
+            off = i * draft_n
+            end = off + draft_n
+            pos_i = positions[off:end]                            # [draft_n]
+            q_i = q[off:end]                                      # [draft_n, H, D]
+            x_i = x[off:end]                                      # [draft_n, hidden]
+            q_lora_i = q_lora[off:end]                            # [draft_n, lora]
+
+            # Paged slot gather for the whole sequence (capped).
+            # Keep per-request scalars as 1-d [1] device tensors and use
+            # broadcasted advanced indexing: indexing req_to_token with a
+            # 0-d device tensor triggers a D2H sync on NPU graph capture,
+            # but [1]-shaped index + expand stays fully on-device.
+            full_len_i = full_lens[i:i + 1]                       # [1] device
+            seq_len_i = seq_lens[i:i + 1]                         # [1] device
+            rp_i = reqs[i:i + 1]                                  # [1] device
+            j_seq = torch.arange(
+                max_raw_cap, device=device
+            )                                                     # [max_raw_cap]
+            seq_valid = j_seq < full_len_i                        # [max_raw_cap]
+            # Broadcasted gather: rp_i [1] x j_seq [max_raw_cap] -> [max_raw_cap]
+            seq_slots = req_to_token[
+                rp_i.expand(max_raw_cap),
+                j_seq.clamp(max=req_to_token.shape[1] - 1),
+            ]                                                     # [max_raw_cap]
+
+            # ---- raw window (variable length -> fixed cap + mask) ----
+            prefix_len_i = seq_len_i                              # [1] device
+            b_visible = (prefix_len_i + 1) // ratio               # [1] device
+            raw_cache_start = torch.where(
+                b_visible <= 0,
+                torch.zeros_like(b_visible),
+                ratio * (b_visible - 1),
+            )                                                     # [1] device
+            raw_len = torch.where(
+                full_len_i > raw_cache_start,
+                full_len_i - raw_cache_start,
+                torch.zeros_like(full_len_i),
+            )                                                     # [1] device
+            raw_len_cap = torch.clamp(raw_len, max=max_raw_cap)   # [1] device
+            # gather raw rows from the capped sequence slots
+            raw_j = torch.arange(max_raw_cap, device=device)      # [max_raw_cap]
+            raw_take = raw_j < raw_len_cap                        # [max_raw_cap]
+            raw_slots_i = seq_slots[raw_j.clamp(max=max_raw_cap - 1)]
+            raw_valid_i = torch.logical_and(raw_take, seq_valid)  # [max_raw_cap]
+            raw_kv_full = pool.get_csa_raw_slots(
+                self.layer_id, raw_slots_i, raw_valid_i
+            )                                                     # [max_raw_cap, 2*coff*D]
+            raw_kv = self.compressor.raw_window(raw_kv_full)      # [max_raw_cap, D]
+
+            # raw_idx: local position inside the window, -1 where invisible.
+            raw_idx = self._raw_window_indices(pos_i, raw_cache_start)
+            # pad raw_idx to max_raw_cap width (queries see at most max_raw_cap)
+            # _raw_window_indices returns [draft_n, raw_width]; we need width
+            # == max_raw_cap to match raw_kv.  Right-pad with -1.
+            cur_w = raw_idx.shape[1]
+            if cur_w < max_raw_cap:
+                pad = torch.full(
+                    (draft_n, max_raw_cap - cur_w),
+                    -1,
+                    dtype=raw_idx.dtype,
+                    device=device,
+                )
+                raw_idx = torch.cat([raw_idx, pad], dim=1)        # [draft_n, max_raw_cap]
+            # mask raw_idx lanes beyond raw_len_cap (invisible rows)
+            raw_idx = torch.where(
+                raw_j[None, :] < raw_len_cap,
+                raw_idx,
+                torch.full_like(raw_idx, -1),
+            )                                                     # [draft_n, max_raw_cap]
+
+            # ---- compressed blocks (fixed max_nblk + mask) ----
+            nblk_i = (full_len_i // ratio).clamp(max=max_nblk)    # [1] device
+            b_idx = torch.arange(max_nblk, device=device)         # [max_nblk]
+            block_end = (b_idx + 1) * ratio - 1                   # [max_nblk]
+            comp_slots = req_to_token[
+                rp_i.expand(max_nblk),
+                block_end.clamp(min=0, max=req_to_token.shape[1] - 1).long(),
+            ]                                                     # [max_nblk]
+            comp, idx_comp = pool.get_csa_comp(self.layer_id, comp_slots)
+            block_table_i = (comp_slots // ratio).to(torch.int32) # [max_nblk]
+
+            # ---- indexer: per-request fused lightning_indexer call ----
+            if indexer_key_view is not None:
+                comp_idx = self.indexer.forward_npu(
+                    x=x_i,
+                    qr=q_lora_i,
+                    positions=pos_i,
+                    key_view=indexer_key_view,
+                    block_table=pool.indexer_block_table(comp_slots),
+                    num_blocks=max_nblk,
+                    ratio=ratio,
+                )                                                 # [draft_n, K]
+            else:
+                # eager scoring fallback (pure torch, graph-safe)
+                kv_compressed = idx_comp
+                scores = self.indexer._project_and_score(
+                    x_i, q_lora_i, kv_compressed, pos_i, ratio
+                )
+                k = min(self.indexer.index_topk, max_nblk)
+                topk_idx = scores.topk(k, dim=-1)[1]
+                visible = torch.isfinite(scores.gather(1, topk_idx))
+                comp_idx = torch.where(
+                    visible,
+                    topk_idx,
+                    torch.full_like(topk_idx, -1),
+                )
+                comp_idx = self.indexer._pad_topk(
+                    comp_idx.to(torch.long), self.indexer.index_topk
+                )
+
+            # ---- assemble topk and KV, run _attend ----
+            topk = torch.cat([raw_idx, comp_idx], dim=1)          # [draft_n, W+K]
+            kv_for_attn = (
+                raw_kv if comp is None else torch.cat([raw_kv, comp], dim=0)
+            )                                                     # [max_raw_cap + max_nblk, D]
+            out_i = self._attend(q_i, kv_for_attn, topk)          # [draft_n, H, D]
+
+            # Zero ghost requests (seq_len == 0) without host sync.
+            is_ghost = seq_len_i == 0                             # [1] device bool
+            out[off:end] = torch.where(
+                is_ghost.expand(draft_n, *out_i.shape[1:]),
+                torch.zeros_like(out_i),
+                out_i,
+            )
+
+        # ------------------------------------------------------------------
+        # 3. Output projection (identical to the eager path)
+        # ------------------------------------------------------------------
+        out = out.reshape(-1, self.n_local_heads * self.head_dim)
+        out = out.view(-1, self.n_local_groups, self.per_group_dim)
+        wo_a = self.wo_a.weight.view(
+            self.n_local_groups, self.o_lora_rank, self.per_group_dim
+        )
+        out = torch.einsum("lgd,grd->lgr", out.float(), wo_a.float())
+        out = out.to(x.dtype)
+        out = out.reshape(-1, self.n_local_groups * self.o_lora_rank)
+        out, _ = self.wo_b(out)
+        return out
+
     # ------------------------------------------------------------------
     # forward
     # ------------------------------------------------------------------
@@ -914,18 +1138,22 @@ class GlmCsaAttention(nn.Module):
             f"{type(pool).__name__}"
         )
 
-        # Graph-safe decode fast path: when the runner captured a decode graph,
-        # take the pure-device batched route so the whole forward is replayable.
+        # Graph-safe fast paths: when the runner captured a decode/verify
+        # graph, take the pure-device route so the whole forward is replayable.
         # The eager path below (host sync + per-request python loop) is
         # graph-breaking and must not run inside capture/replay.
         if (
-            forward_batch.forward_mode.is_decode()
-            and getattr(forward_batch, "can_run_decode_cuda_graph", False)
+            getattr(forward_batch, "can_run_decode_cuda_graph", False)
             and sfa_available()
         ):
-            return self._forward_decode_graph(
-                q, x, q_lora, positions, forward_batch, pool
-            )
+            if forward_batch.forward_mode.is_decode():
+                return self._forward_decode_graph(
+                    q, x, q_lora, positions, forward_batch, pool
+                )
+            if forward_batch.forward_mode.is_target_verify():
+                return self._forward_verify_graph(
+                    q, x, q_lora, positions, forward_batch, pool
+                )
 
         reqs = forward_batch.req_pool_indices.tolist()
         req_to_token = get_req_to_token_pool().req_to_token

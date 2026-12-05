@@ -14,7 +14,6 @@ export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
 
 export SGLANG_ADMIN_API_KEY=123
-# pip install /mnt/share/z00890001/codeagent/opentile/ascend_o_runtime-0.2.1
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
 export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=4096
 
@@ -27,7 +26,6 @@ export HCCL_SOCKET_IFNAME=enp35s0f2
 export GLOO_SOCKET_IFNAME=data0.3001
 
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
-export SGLANG_GLM_CSA_DISABLE_SFA=1
 
 for i in "${!NODE_IPS[@]}";
 do
@@ -45,17 +43,68 @@ do
             --pp-size 8 \
             --attention-backend ascend \
             --device npu \
-            --disable-radix-cache \
-            --chunked-prefill-size -1 \
-            --max-prefill-tokens 8192 \
+            --chunked-prefill-size 8192 \
+            --max-prefill-tokens 160000 \
             --trust-remote-code \
             --mem-fraction-static 0.8 \
             --max-running-requests 16 \
             --disable-prefill-cuda-graph \
             --disable-decode-cuda-graph \
-            --skip-server-warmup 
+            --skip-server-warmup
     fi
 done
 
-# --cuda-graph-max-bs-decode 16 \
-# --cuda-graph-max-bs-decode 16 \
+
+exit 1
+
+# 95% cache
+export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
+python3 -m sglang.benchmark.serving \
+    --backend sglang \
+    --host 141.61.141.22 \
+    --port 8000 \
+    --model /mnt/share/h00990513/models/g123_mxfp8 \
+    --dataset-name generated-shared-prefix \
+    --gsp-num-groups 1 \
+    --gsp-prompts-per-group 1 \
+    --gsp-system-prompt-len 142500 \
+    --gsp-question-len 1 \
+    --gsp-output-len 1 \
+    --cache-report \
+    --warmup-requests 0
+
+# 97% cache
+export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
+python3 -m sglang.benchmark.serving \
+    --backend sglang \
+    --host 141.61.141.22 \
+    --port 8000 \
+    --model /mnt/share/h00990513/models/g123_mxfp8 \
+    --dataset-name generated-shared-prefix \
+    --gsp-num-groups 1 \
+    --gsp-prompts-per-group 1 \
+    --gsp-system-prompt-len 145500 \
+    --gsp-question-len 1 \
+    --gsp-output-len 1 \
+    --cache-report \
+    --warmup-requests 0
+	
+export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
+python3 -m sglang.benchmark.serving \
+    --backend sglang \
+    --host 141.61.141.22 \
+    --port 8000 \
+    --model /mnt/share/h00990513/models/g123_mxfp8 \
+    --dataset-name generated-shared-prefix \
+    --gsp-num-groups 1 \
+    --gsp-prompts-per-group 1 \
+    --gsp-system-prompt-len 150000 \
+    --gsp-question-len 1 \
+    --gsp-output-len 1 \
+    --cache-report \
+    --warmup-requests 0
+
+# flush_cache
+export SGLANG_ADMIN_API_KEY=123
+curl -X POST http://141.61.141.22:8000/flush_cache \
+    -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}"

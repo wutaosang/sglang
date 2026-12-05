@@ -983,6 +983,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # The CCE kernel always runs Post then Pre; a zero-weight Post leaves
         # the residual bit-identical (no clamp), so the same launch computes
         # this Pre alone.  Returns the same (layer_input, None, post, False).
+        # TODO
         fused = self._ihc_pre_fused(
             hc_fn, hc_scale, hc_base, hidden_states, num_tokens, hc_mult, hidden_size
         )

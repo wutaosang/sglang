@@ -18,7 +18,6 @@ export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
 
 export SGLANG_ADMIN_API_KEY=123
-# pip install /mnt/share/z00890001/codeagent/opentile/ascend_o_runtime-0.2.1
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
 export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=4096
 
@@ -51,9 +50,8 @@ for i in "${!NODE_IPS[@]}"; do
             --moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
             --attention-backend ascend \
             --device npu \
-            --disable-radix-cache \
-            --chunked-prefill-size -1 \
-            --max-prefill-tokens 8192 \
+            --chunked-prefill-size 8192 \
+            --max-prefill-tokens 160000 \
             --trust-remote-code \
             --mem-fraction-static 0.8 \
             --max-running-requests 16 \
