@@ -9,6 +9,7 @@ compressed blocks across a prefix-cache hit.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -29,7 +30,12 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
+from sglang.srt.models.glm_csa_indexer_ops import (
+    compressed_block_topk,
+    lightning_indexer_unavailable_reason,
+)
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import print_info_once
 
 
 def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -129,7 +135,18 @@ class GlmCsaCompressor(nn.Module):
 
 
 class GlmCsaIndexer(nn.Module):
-    """Indexer weights for the sparse stage."""
+    """Indexer weights for the sparse stage.
+
+    Two scoring paths share the projections and the visibility rule:
+
+    * :meth:`_project_and_score` -- plain PyTorch (``einsum`` + relu + weighted
+      sum), the reference used off NPU and in numerical-alignment tests.
+    * :meth:`forward_npu` -- the Ascend ``lightning_indexer`` operator, which
+      ranks the same compressed history in one fused pass.
+
+    :meth:`forward` dispatches on operator availability so the eager path stays
+    correct on any platform.
+    """
 
     def __init__(
         self,
@@ -143,6 +160,7 @@ class GlmCsaIndexer(nn.Module):
         self.index_topk = config.index_topk
         self.q_lora_rank = config.q_lora_rank
         self.softmax_scale = self.head_dim**-0.5
+        self._use_npu_indexer: Optional[bool] = None
 
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
@@ -167,6 +185,75 @@ class GlmCsaIndexer(nn.Module):
             prefix=add_prefix("compressor", prefix),
         )
 
+    def use_npu_indexer(self) -> bool:
+        """Whether the fused operator serves this layer (probed once)."""
+        if self._use_npu_indexer is None:
+            reason = lightning_indexer_unavailable_reason(
+                index_head_dim=self.head_dim, dtype=torch.bfloat16
+            )
+            # An escape hatch for A/B-ing the fused path against the eager one
+            # on the same checkpoint, and for unblocking a run if the operator
+            # misbehaves on a given CANN build.
+            if reason is None and os.environ.get(
+                "SGLANG_GLM_CSA_DISABLE_NPU_INDEXER", ""
+            ).strip() not in ("", "0"):
+                reason = "SGLANG_GLM_CSA_DISABLE_NPU_INDEXER is set"
+            self._use_npu_indexer = reason is None
+            if reason is not None:
+                print_info_once(
+                    f"GLM-CSA indexer falls back to the eager top-k: {reason}"
+                )
+        return self._use_npu_indexer
+
+    def _projections(
+        self, x: torch.Tensor, qr: torch.Tensor, *, fused: bool = False
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Query and per-head weights for the indexer score.
+
+        ``fused`` keeps ``weights`` in the query's dtype: the NPU operator
+        requires ``query``/``key``/``weights`` to share one dtype, while the
+        eager reference accumulates in fp32 for accuracy.
+        """
+        q, _ = self.wq_b(qr)
+        q = q.view(x.shape[0], self.n_heads, self.head_dim)
+        weights, _ = self.weights_proj(x)
+        weights = weights.float() * (self.softmax_scale * self.n_heads**-0.5)
+        if fused:
+            weights = weights.to(q.dtype)
+        return q, weights
+
+    def _project_and_score(
+        self,
+        x: torch.Tensor,
+        qr: torch.Tensor,
+        kv_compressed: torch.Tensor,
+        positions: torch.Tensor,
+        ratio: int,
+    ) -> torch.Tensor:
+        """Reference scores ``[L, T_comp]``, ``-inf`` where not yet visible.
+
+        Block ``b`` becomes visible at ``pos + 1 >= ratio * (b + 1)``.
+        """
+        q, weights = self._projections(x, qr)
+        scores = torch.einsum("lhd,td->lht", q.float(), kv_compressed.float())
+        scores = (scores.relu() * weights.unsqueeze(-1)).sum(dim=1)
+        comp_id = torch.arange(kv_compressed.shape[0], device=x.device)
+        valid = (comp_id[None, :] + 1) * ratio <= (positions[:, None] + 1)
+        return scores.masked_fill(~valid, float("-inf"))
+
+    @staticmethod
+    def _pad_topk(topk_idx: torch.Tensor, width: int) -> torch.Tensor:
+        """Right-pad ``[L, k]`` block ids to ``[L, width]`` with -1."""
+        if topk_idx.shape[1] == width:
+            return topk_idx
+        pad = torch.full(
+            (topk_idx.shape[0], width - topk_idx.shape[1]),
+            -1,
+            dtype=topk_idx.dtype,
+            device=topk_idx.device,
+        )
+        return torch.cat([topk_idx, pad], dim=1)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -175,8 +262,20 @@ class GlmCsaIndexer(nn.Module):
         positions: torch.Tensor,
         ratio: int,
         offset: int,
+        key_view: Optional[torch.Tensor] = None,
+        block_table: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Learned top-k indexer matching modeling_glm_csa.py GlmCsaIndexer.forward."""
+        """Top-k over the compressed history, offset into the unified KV.
+
+        Matches ``modeling_glm_csa.py:GlmCsaIndexer.forward``: the result is
+        ``[L, index_topk]`` long indices with ``-1`` for unused lanes.
+
+        ``key_view`` / ``block_table`` are the NPU operator's view of the same
+        compressed rows (see :meth:`GlmCsaTokenToKVPool.indexer_key_view` and
+        :meth:`GlmCsaTokenToKVPool.indexer_block_table`).  When both are given
+        and the operator is available, scoring runs fused; the eager path needs
+        neither and gathers ``kv_compressed`` itself.
+        """
         L = x.shape[0]
         if kv_compressed is None or kv_compressed.shape[0] == 0:
             return torch.full(
@@ -184,31 +283,99 @@ class GlmCsaIndexer(nn.Module):
             )
 
         t_comp = kv_compressed.shape[0]
-
-        q, _ = self.wq_b(qr)
-        q = q.view(L, self.n_heads, self.head_dim)
-        weights, _ = self.weights_proj(x)
-        weights = weights.float() * (self.softmax_scale * self.n_heads**-0.5)
-
-        scores = torch.einsum("lhd,td->lht", q.float(), kv_compressed.float())
-        scores = (scores.relu() * weights.unsqueeze(-1)).sum(dim=1)  # [L, T_comp]
-
-        comp_id = torch.arange(t_comp, device=x.device)
-        valid = (comp_id[None, :] + 1) * ratio <= (positions[:, None] + 1)
-        scores = scores.masked_fill(~valid, float("-inf"))
-
         k = min(self.index_topk, t_comp)
-        topk_idx = scores.topk(k, dim=-1)[1]
-        topk_valid = valid.gather(1, topk_idx)
-        topk_idx = torch.where(
-            topk_valid, topk_idx, torch.full_like(topk_idx, -1)
+        fused = (
+            key_view is not None
+            and block_table is not None
+            and self.use_npu_indexer()
         )
-        if k < self.index_topk:
-            pad = torch.full(
-                (L, self.index_topk - k), -1, dtype=torch.long, device=x.device
+
+        if fused:
+            topk_idx = self.forward_npu(
+                x=x,
+                qr=qr,
+                positions=positions,
+                key_view=key_view,
+                block_table=block_table,
+                num_blocks=t_comp,
+                ratio=ratio,
             )
-            topk_idx = torch.cat([topk_idx, pad], dim=-1)
+        else:
+            scores = self._project_and_score(x, qr, kv_compressed, positions, ratio)
+            topk_idx = scores.topk(k, dim=-1)[1]
+            visible = torch.isfinite(scores.gather(1, topk_idx))
+            topk_idx = torch.where(
+                visible, topk_idx, torch.full_like(topk_idx, -1)
+            )
+            topk_idx = self._pad_topk(topk_idx, self.index_topk)
+
+        topk_idx = topk_idx.to(torch.long)
         return torch.where(topk_idx >= 0, topk_idx + offset, topk_idx)
+
+    def forward_npu(
+        self,
+        x: torch.Tensor,
+        qr: torch.Tensor,
+        positions: torch.Tensor,
+        key_view: torch.Tensor,
+        block_table: torch.Tensor,
+        num_blocks: int,
+        ratio: int,
+    ) -> torch.Tensor:
+        """Fused ranking through ``lightning_indexer``.
+
+        The operator reads the compressed rows straight out of the pool
+        (``key_view`` + ``block_table``), so unlike :meth:`forward` no
+        ``[T_comp, D]`` gather appears on this path.
+
+        ``key_view``:    ``[num_pages, block_size, 1, D]`` indexer key; its
+                         second axis is the operator's ``block_size``
+                         (``page_size // ratio``, see ``indexer_block_size``).
+        ``block_table``: ``[1, num_blocks]`` compressed slots
+                         (``pool.indexer_block_table``).
+        ``positions``:   ``[L]`` absolute position per query.
+
+        Returns ``[L, index_topk]`` compressed slot ids, ``-1`` for unused
+        lanes -- the same *set* as :meth:`forward`, but the lanes are in block
+        order rather than score order.  Every consumer here treats them as a
+        set (``_attend`` gathers and softmaxes over them), so the order is not
+        observable; a consumer that assumed ``topk_idx[:, 0]`` were the best
+        block would be wrong.
+        """
+        L = x.shape[0]
+        width = min(self.index_topk, num_blocks)
+        q, weights = self._projections(x, qr, fused=True)
+
+        # Causal visibility: block b is visible to query t iff
+        # (pos_t + 1) >= ratio * (b + 1), the rule _project_and_score masks with.
+        # One request per query row: the operator ties each key length to one
+        # query span, so every token gets its own batch entry and its own
+        # causal cut -- which is exactly the per-query mask GLM-CSA needs.
+        key_lens = ((positions + 1) // ratio).clamp(max=num_blocks).to(torch.int32)
+        # TND cumulative query lengths, no leading zero: the operator's batch
+        # count is this array's length, so it must be L, one token per entry.
+        cu_seqlens_q = torch.arange(1, L + 1, dtype=torch.int32, device=x.device)
+
+        # One batch entry per query row, so the single request's table repeats.
+        table = block_table.expand(L, num_blocks).contiguous()
+
+        topk_idx = compressed_block_topk(
+            query=q,
+            key_view=key_view,
+            weights=weights,
+            flat_block_table=table,
+            cu_seqlens_q=cu_seqlens_q,
+            key_lens_per_query=key_lens,
+            topk=width,
+        )
+        # Lanes past a token's visible block count are padding and must not
+        # index the KV pool.
+        topk_idx = torch.where(
+            topk_idx < key_lens.unsqueeze(1),
+            topk_idx,
+            torch.full_like(topk_idx, -1),
+        )
+        return self._pad_topk(topk_idx.to(torch.long), self.index_topk)
 
 
 class GlmCsaAttention(nn.Module):
@@ -466,6 +633,13 @@ class GlmCsaAttention(nn.Module):
 
         out = torch.empty_like(q)
         offset = 0
+        # The operator's ``PA_BSND`` view of this layer's compressed indexer
+        # keys; a pure reshape of the pool buffer, shared by every request.
+        indexer_key_view = (
+            pool.indexer_key_view(self.layer_id)
+            if self.indexer.use_npu_indexer()
+            else None
+        )
         for rp, total_len, length in zip(reqs, seq_lens, lens):
             if length == 0:
                 continue
@@ -488,6 +662,7 @@ class GlmCsaAttention(nn.Module):
             else:
                 comp = None
                 idx_comp = None
+                comp_slots = slots[:0]
 
             # Raw window: the queries in this request need tokens from the
             # first query's window start to the end of the sequence.
@@ -510,6 +685,12 @@ class GlmCsaAttention(nn.Module):
                 pos_i,
                 self.compress_ratio,
                 offset=raw_kv.shape[0],
+                key_view=indexer_key_view,
+                block_table=(
+                    None
+                    if indexer_key_view is None
+                    else pool.indexer_block_table(comp_slots)
+                ),
             )
             topk = torch.cat([raw_idx, comp_idx], dim=1)
             kv_for_attn = raw_kv if comp is None else torch.cat([raw_kv, comp], dim=0)
@@ -526,3 +707,4 @@ class GlmCsaAttention(nn.Module):
         out = out.reshape(-1, self.n_local_groups * self.o_lora_rank)
         out, _ = self.wo_b(out)
         return out
+

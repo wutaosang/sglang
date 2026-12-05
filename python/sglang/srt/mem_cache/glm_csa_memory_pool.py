@@ -7,11 +7,12 @@ CSA layers need a token-addressed cache for the learned ratio-2 compressor:
 * ``raw``  -- the per-token ``wkv`` / ``wgate`` projections (both halves of the
   overlap layout), so a cached prefix can be re-compressed and its raw window
   read back after a radix-cache hit.
-* ``comp`` -- the per-block compressed KV, stored at the slot of the block's
-  last token.  That slot is owned by the radix tree, so the compressed entries
-  of a cached prefix travel with the full-KV pages.
+* ``comp`` -- the per-block compressed KV.  It is addressed by the block index
+  ``slot // ratio`` derived from the block's last-token slot, so it still
+  follows the radix slots while needing only ``size / ratio`` rows instead of
+  one row per token.
 
-Every buffer is indexed by the same physical slot ids the radix cache hands
+Every buffer is addressed by the same physical slot ids the radix cache hands
 out, which is what makes prefix caching work: a matched prefix reuses the same
 slots and therefore the same CSA state.
 """
@@ -19,11 +20,48 @@ slots and therefore the same CSA state.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from typing import Optional
 
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
+
+# The NPU ``lightning_indexer`` requires ``block_size`` (the key's second axis,
+# i.e. rows per key page) to be a multiple of 16 and within (0, 1024], and it
+# selects whole pages.  ``block_size`` is therefore derived from the pool's
+# token page size as ``page_size // ratio`` -- the number of compressed blocks
+# one token page holds -- the same relationship DeepSeek-V4.1's index-K pool
+# relies on (it pages at ``page_size // compress_ratio``).
+INDEXER_MIN_BLOCK = 16
+INDEXER_MAX_BLOCK = 1024
+
+
+def indexer_block_size(page_size: int, ratio: int) -> int:
+    """Rows per indexer key page, from the token page size and compress ratio.
+
+    The compressed buffers are block-indexed (``block_end_slot // ratio``), so
+    one token page contributes ``page_size // ratio`` consecutive blocks, which
+    is the natural page width for the operator.  Small page sizes fall below
+    the operator's floor: ``page_size=1`` yields 0, hence the explicit error
+    rather than a silent guess.
+    """
+    blocks_per_page = page_size // ratio
+    if blocks_per_page < INDEXER_MIN_BLOCK:
+        raise ValueError(
+            f"GLM-CSA's NPU indexer needs at least {INDEXER_MIN_BLOCK} compressed "
+            f"blocks per key page; page_size={page_size} with ratio={ratio} gives "
+            f"{blocks_per_page}. Raise --page-size to at least "
+            f"{INDEXER_MIN_BLOCK * ratio}, or set "
+            "SGLANG_GLM_CSA_DISABLE_NPU_INDEXER=1 to use the eager top-k."
+        )
+    if blocks_per_page > INDEXER_MAX_BLOCK:
+        raise ValueError(
+            f"GLM-CSA's NPU indexer supports at most {INDEXER_MAX_BLOCK} rows per "
+            f"key page; page_size={page_size} with ratio={ratio} gives "
+            f"{blocks_per_page}. Lower --page-size."
+        )
+    return blocks_per_page
 
 
 class GlmCsaTokenToKVPool(HybridLinearKVPool):
@@ -36,15 +74,15 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         index_head_dim: int,
         num_layers: int,
         element_size: int,
+        ratio: int = 2,
     ) -> int:
-        """Per-token CSA cost: raw kv+score (2D each) and one compressed row
-        per token (the block-end slot is charged for every token so the buffer
-        stays slot-addressed)."""
+        """Per-token CSA cost: raw kv+score (2D each) plus one compressed row
+        per ``ratio`` tokens (compressed buffers are block-indexed)."""
         per_layer = (
             4 * head_dim  # raw kv (2D) + raw score (2D)
             + 4 * index_head_dim  # indexer raw kv (2D) + raw score (2D)
-            + head_dim  # compressed kv (block-end slot)
-            + index_head_dim  # compressed indexer kv (block-end slot)
+            + (head_dim + ratio - 1) // ratio  # compressed kv
+            + (index_head_dim + ratio - 1) // ratio  # compressed indexer kv
         )
         return per_layer * element_size * num_layers
 
@@ -70,6 +108,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         self.csa_head_dim = int(head_dim)
         self.csa_index_head_dim = int(glm_csa_index_head_dim)
         self.csa_ratio = int(glm_csa_ratio)
+        self._indexer_block_size: Optional[int] = None
+        # Only the NPU operator path needs a page-servable key layout, so the
+        # page size is checked lazily (see ``indexer_block_size``) rather than
+        # here: the eager fallback works at any page size.
+        self.csa_page_size = int(page_size)
         # Placeholders so ``super().__init__`` (which calls the overridden
         # ``get_kv_size_bytes``) can see the buffers before they exist.
         self.csa_kv = []
@@ -113,17 +156,80 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             self.csa_idx_score = [
                 alloc(size, 2 * self.csa_index_head_dim) for _ in range(num_layers)
             ]
-            # Compressed rows are addressed by the block's last-token slot.
+            # Compressed rows are addressed by the block index
+            # ``block_end_slot // ratio``; one row per ``ratio`` tokens.  The
+            # row count is padded up to a whole number of indexer key pages so
+            # ``indexer_key_view`` can reshape the buffer for the operator
+            # without a copy; padding costs at most block_size-1 rows.
+            comp_rows = size // self.csa_ratio + 1
+            try:
+                block = indexer_block_size(self.csa_page_size, self.csa_ratio)
+            except ValueError:
+                # Page size cannot serve the operator (eager path only); no
+                # padding to do.
+                block = 1
+            comp_rows = -(-comp_rows // block) * block
             self.csa_comp_kv = [
-                alloc(size, self.csa_head_dim) for _ in range(num_layers)
+                alloc(comp_rows, self.csa_head_dim) for _ in range(num_layers)
             ]
             self.csa_idx_comp_kv = [
-                alloc(size, self.csa_index_head_dim) for _ in range(num_layers)
+                alloc(comp_rows, self.csa_index_head_dim) for _ in range(num_layers)
             ]
         self.mem_usage = self.get_kv_size_bytes() / (1024**3)
 
     def _csa_index(self, layer_id: int) -> int:
         return self.full_attention_layer_id_mapping[layer_id]
+
+    def indexer_block_size(self) -> int:
+        """Rows per indexer key page, ``page_size // ratio`` (cached).
+
+        Raises when the pool's token page size cannot serve the operator; the
+        message names the flag to change.  Deferred out of ``__init__`` so a
+        small page size still starts on the eager path.
+        """
+        if self._indexer_block_size is None:
+            self._indexer_block_size = indexer_block_size(
+                self.csa_page_size, self.csa_ratio
+            )
+        return self._indexer_block_size
+
+    def indexer_key_view(self, layer_id: int) -> torch.Tensor:
+        """This layer's compressed indexer keys in the operator's ``PA_BSND``
+        layout, ``[num_pages, block_size, 1, index_head_dim]``.
+
+        ``csa_idx_comp_kv`` is already block-indexed (one row per compressed
+        block at ``block_end_slot // ratio``), so it is contiguous by block and
+        serving it to the operator needs only a reshape -- no second copy, and
+        the compressor's writes stay visible.
+
+        ``block_size`` is ``page_size // ratio``: one token page's worth of
+        compressed blocks is one key page.  The operator selects whole pages
+        and requires ``block_size`` to be a multiple of 16, so a block must know
+        its page and its row within it; that pair is exactly
+        ``[block // block_size, block % block_size]``, which
+        :meth:`indexer_block_table` derives from the same block ids the
+        compressor writes to.
+        """
+        i = self._csa_index(layer_id)
+        rows = self.csa_idx_comp_kv[i].shape[0]
+        block = self.indexer_block_size()
+        if rows % block != 0:
+            raise ValueError(
+                f"GLM-CSA indexer key needs {rows} rows to be a multiple of {block}"
+            )
+        return self.csa_idx_comp_kv[i].view(
+            rows // block, block, 1, self.csa_index_head_dim
+        )
+
+    def indexer_block_table(self, block_slots: torch.Tensor) -> torch.Tensor:
+        """A request's compressed blocks as the operator's ``block_table``.
+
+        ``block_slots``: ``[B]`` physical slot of each block's **last token**,
+        from the radix path.  Returns ``[1, B]`` int32 of compressed block ids;
+        the operator derives the page and the row inside it from this number.
+        """
+        block = block_slots // self.csa_ratio
+        return block.to(torch.int32).view(1, block_slots.shape[0])
 
     def set_csa_token(
         self,
@@ -157,12 +263,14 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         idx_comp: torch.Tensor,
     ) -> None:
         i = self._csa_index(layer_id)
-        self.csa_comp_kv[i][loc] = comp
-        self.csa_idx_comp_kv[i][loc] = idx_comp
+        block = loc // self.csa_ratio
+        self.csa_comp_kv[i][block] = comp
+        self.csa_idx_comp_kv[i][block] = idx_comp
 
     def get_csa_comp(self, layer_id: int, loc: torch.Tensor):
         i = self._csa_index(layer_id)
-        return self.csa_comp_kv[i][loc], self.csa_idx_comp_kv[i][loc]
+        block = loc // self.csa_ratio
+        return self.csa_comp_kv[i][block], self.csa_idx_comp_kv[i][block]
 
     def get_kv_size_bytes(self):
         base = super().get_kv_size_bytes()
@@ -173,6 +281,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 index_head_dim=self.csa_index_head_dim,
                 num_layers=len(self.full_attention_layer_id_mapping),
                 element_size=element_size,
+                ratio=self.csa_ratio,
             )
             return base + csa * self.size
         # MHA-style (k, v) tuple: charge the CSA bytes on the k side.
@@ -183,5 +292,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             index_head_dim=self.csa_index_head_dim,
             num_layers=len(self.full_attention_layer_id_mapping),
             element_size=element_size,
+            ratio=self.csa_ratio,
         )
         return k_size + csa * self.size, v_size
+
