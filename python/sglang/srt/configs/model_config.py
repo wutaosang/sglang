@@ -1288,7 +1288,11 @@ class ModelConfig:
 
         if (
             is_draft_model
-            and self.hf_config.architectures[0] == "Glm5NextForConditionalGeneration"
+            and self.hf_config.architectures[0]
+            in (
+                "Glm5NextForConditionalGeneration",
+                "GlmCsaForConditionalGeneration",
+            )
         ):
             self.hf_config.architectures[0] = "Glm5NextForConditionalGenerationNextN"
             self.hf_text_config.architectures = list(self.hf_config.architectures)

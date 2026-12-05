@@ -621,6 +621,12 @@ class GlmCsaAttention(nn.Module):
 
         if forward_batch.forward_mode.is_decode():
             lens = [1] * len(reqs)
+        elif forward_batch.forward_mode.is_target_verify():
+            # NPU target-verify: seq_lens excludes the draft window; each
+            # request contributes spec_info.draft_token_num rows.
+            draft_n = int(forward_batch.spec_info.draft_token_num)
+            lens = [draft_n] * len(reqs)
+            seq_lens = [int(v) + draft_n for v in seq_lens]
         else:
             lens = forward_batch.extend_seq_lens_cpu
             if lens is None:
