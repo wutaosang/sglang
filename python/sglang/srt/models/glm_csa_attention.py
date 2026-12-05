@@ -540,6 +540,13 @@ class GlmCsaAttention(nn.Module):
     ) -> None:
         """Compress every block completed by this forward."""
         ratio = self.compress_ratio
+        # DP padding can hand us a "ghost" request with total_len == 0 but a
+        # non-zero token count, which makes prefix_len negative.  Left
+        # unguarded, b_start becomes -1 and the ``b_end <= b_start`` check
+        # passes, so the slot slice is empty and sc_b.view() yields a zero
+        # last dimension.
+        if total_len <= 0 or prefix_len < 0:
+            return
         b_start = prefix_len // ratio
         b_end = total_len // ratio
         if b_end <= b_start:
@@ -581,7 +588,9 @@ class GlmCsaAttention(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_idle():
-            return hidden_states.new_empty((0, self.hidden_size))
+            return hidden_states.new_empty(
+                (hidden_states.shape[0], self.hidden_size)
+            )
         if hidden_states.shape[0] == 0:
             return hidden_states
 
@@ -647,7 +656,10 @@ class GlmCsaAttention(nn.Module):
             else None
         )
         for rp, total_len, length in zip(reqs, seq_lens, lens):
-            if length == 0:
+            # DP attention pads every rank to the same batch shape, so padded
+            # rows arrive here as ghost requests: seq_len == 0 but a decode
+            # token count of 1.  They carry no cache and must be skipped.
+            if length == 0 or total_len == 0:
                 continue
             end = offset + length
             prefix_len = total_len - length
