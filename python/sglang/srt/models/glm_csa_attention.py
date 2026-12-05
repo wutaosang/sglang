@@ -37,6 +37,14 @@ from sglang.srt.models.glm_csa_indexer_ops import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
+try:  # vendor name used when the wheel is built with --vendor_name=glmcsa
+    from cann_ops_transformer_glmcsa import compressor_v2 as _compressor_v2
+except ImportError:  # default vendor name
+    try:
+        from cann_ops_transformer import compressor_v2 as _compressor_v2
+    except ImportError:  # pragma: no cover - surfaced lazily in forward
+        _compressor_v2 = None
+
 
 def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     y = x.float()
@@ -85,53 +93,95 @@ class GlmCsaCompressor(nn.Module):
             torch.empty(self.compress_ratio, self.coff * head_dim, dtype=torch.float32)
         )
         self.norm = RMSNorm(head_dim, eps=self.eps, weight_dtype=torch.float32)
+        # The fused compressor consumes bf16 weights.  MXFP8 checkpoints are
+        # dequantised once, lazily (before graph capture), instead of keeping a
+        # quantised linear that we never call.
+        self._bf16_ready = False
 
-    def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        kv, _ = self.wkv(x)
-        score, _ = self.wgate(x)
-        return kv, score
+    def _ensure_bf16_weights(self) -> None:
+        if self._bf16_ready:
+            return
+        for lin in (self.wkv, self.wgate):
+            w = lin.weight
+            if w.dtype != torch.float8_e4m3fn:
+                continue
+            scale_inv = getattr(lin, "weight_scale_inv", None)
+            scale_name = "weight_scale_inv"
+            if scale_inv is None:
+                scale_inv = getattr(lin, "weight_scale", None)
+                scale_name = "weight_scale"
+            if scale_inv is None:
+                continue
+            # NPU post-load layouts:
+            #   MXFP8:    weight [in, out], scale [in//64, out, 2] e8m0 (3D) or
+            #             [out, in//32] e8m0 (2D, older builds).
+            #   block-FP8: weight [out, in], scale [out//128, in//128] fp32.
+            transposed = w.shape[0] == self.hidden_size
+            out_dim = w.shape[1] if transposed else w.shape[0]
+            in_dim = w.shape[0] if transposed else w.shape[1]
+            w_oi = (w.t() if transposed else w).float()
+            if scale_inv.dim() == 3:
+                # MXFP8 [in//64, out, 2] (or already [out, in//64, 2]).
+                s = (
+                    scale_inv.permute(1, 0, 2)
+                    if scale_inv.shape[1] == out_dim
+                    else scale_inv
+                )
+                s = s.reshape(out_dim, -1)
+                scale = torch.pow(
+                    torch.tensor(2.0, device=w.device), s.float() - 127.0
+                ).repeat_interleave(32, dim=1)
+                w_bf16 = (w_oi * scale).to(torch.bfloat16)
+            elif scale_inv.dtype == torch.uint8:
+                # MXFP8 2D [out, in//32] e8m0.
+                s = scale_inv.reshape(out_dim, -1)
+                scale = torch.pow(
+                    torch.tensor(2.0, device=w.device), s.float() - 127.0
+                ).repeat_interleave(32, dim=1)
+                w_bf16 = (w_oi * scale).to(torch.bfloat16)
+            else:
+                # Block-FP8: fp32 block scales, [out//bn, in//bk] or its
+                # transpose.
+                if (
+                    out_dim % scale_inv.shape[0] == 0
+                    and in_dim % scale_inv.shape[1] == 0
+                ):
+                    s = scale_inv
+                elif (
+                    out_dim % scale_inv.shape[1] == 0
+                    and in_dim % scale_inv.shape[0] == 0
+                ):
+                    s = scale_inv.t()
+                else:
+                    raise RuntimeError(
+                        "GLM-CSA compressor: unsupported fp8 scale shape "
+                        f"{tuple(scale_inv.shape)} for weight {tuple(w.shape)}"
+                    )
+                bn = out_dim // s.shape[0]
+                bk = in_dim // s.shape[1]
+                s = (
+                    s.float()
+                    .repeat_interleave(bn, dim=0)
+                    .repeat_interleave(bk, dim=1)
+                )
+                w_bf16 = (w_oi * s).to(torch.bfloat16)
+            lin.weight = nn.Parameter(w_bf16, requires_grad=False)
+            delattr(lin, scale_name)
+        self._bf16_ready = True
 
-    def compress_blocks(
-        self,
-        kv: torch.Tensor,
-        score: torch.Tensor,
-        prev_first_kv: Optional[torch.Tensor],
-        prev_first_score: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Compress ``nb`` complete blocks.
-
-        ``kv`` / ``score``: [nb, ratio, 2 * head_dim].  ``prev_first_*`` is the
-        previous block's first half ([ratio, head_dim]) or ``None`` at the
-        sequence start.  Returns [nb, head_dim].
-        """
-        ratio = self.compress_ratio
-        dim = self.head_dim
-        nb = kv.shape[0]
-        score = score.float() + self.ape.unsqueeze(0)
-
-        # Block 0's leading slots come from the previous block (or the
-        # zero / -inf fill at the sequence start); every later block takes the
-        # first half of the block before it.  This shift must be applied even
-        # when ``prev_first_kv`` is None, otherwise all blocks after the first
-        # lose their overlap contribution on a fresh prefill.
-        first_kv = kv.new_zeros((nb, ratio, dim))
-        first_score = score.new_full((nb, ratio, dim), float("-inf"))
-        if nb > 1:
-            first_kv[1:] = kv[:-1, :, :dim]
-            first_score[1:] = score[:-1, :, :dim]
-        if prev_first_kv is not None:
-            first_kv[0] = prev_first_kv[..., :dim]
-            first_score[0] = prev_first_score[..., :dim] + self.ape[:, :dim]
-
-        kv_t = torch.cat([first_kv, kv[..., dim:]], dim=1)  # [nb, 2*ratio, dim]
-        sc_t = torch.cat([first_score, score[..., dim:]], dim=1)
-        comp = (kv_t * sc_t.softmax(dim=1)).sum(dim=1)
-        return self.norm(comp.to(kv.dtype))
+    def op_weights(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """bf16 ``[coff*D, H]`` weights consumed by ``compressor_v2``."""
+        self._ensure_bf16_weights()
+        return self.wkv.weight, self.wgate.weight
 
     def raw_window(self, kv_full: torch.Tensor) -> torch.Tensor:
-        """Normalised second half of ``kv_full`` (the raw-window KV)."""
-        raw = kv_full[..., self.head_dim :]
-        return self.norm(raw.to(kv_full.dtype))
+        """Normalised second half of the ``wkv`` projection (the raw-window KV).
+
+        ``kv_full`` is the fp32 state row ``[kv (coff*D) | score (coff*D)]``;
+        the raw KV is ``kv[D:2D]``.
+        """
+        raw = kv_full[..., self.head_dim : 2 * self.head_dim]
+        return self.norm(raw.to(torch.bfloat16))
 
 
 class GlmCsaIndexer(nn.Module):
@@ -529,53 +579,157 @@ class GlmCsaAttention(nn.Module):
         return out
 
     # ------------------------------------------------------------------
-    # compressed-block maintenance
+    # fused compressor_v2 path
     # ------------------------------------------------------------------
-    def _write_new_blocks(
+    def _compress_and_scatter(
+        self,
+        x: torch.Tensor,
+        pool: GlmCsaTokenToKVPool,
+        req_to_token: torch.Tensor,
+        rp: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        seqused: torch.Tensor,
+        start_pos: torch.Tensor,
+        max_new_blocks: int,
+    ) -> None:
+        """Run the fused compressor for main + indexer and scatter the rows.
+
+        ``state_cache`` is the slot-addressed pool buffer, so the operator also
+        writes the per-token projections used by the raw window and by future
+        prefix-cache hits.
+        """
+        if _compressor_v2 is None:
+            raise RuntimeError(
+                "GLM-CSA needs the ops-transformer compressor_v2 operator; "
+                "build/install cann_ops_transformer_glmcsa first"
+            )
+        ratio = self.compress_ratio
+        C = pool.csa_block_size
+        # DP attention pads every rank to the same batch shape, so padded rows
+        # arrive as ghost requests: seq_len == 0 but one decode token, hence
+        # ``start_pos == -1``.  They own no cache; zero their window so the
+        # operator and the row->slot mapping skip them instead of writing at a
+        # negative position.
+        ghost = start_pos < 0
+        seqused = torch.where(ghost, torch.zeros_like(seqused), seqused)
+        start_pos = torch.where(ghost, torch.zeros_like(start_pos), start_pos)
+        # DSV4/4.1 uses a request-scoped ring (cache_mode=2).  GLM-CSA instead
+        # keeps the state slot-addressed (cache_mode=1): its attention needs the
+        # per-token raw ``wkv`` projection for the raw window, the fused op does
+        # not emit it, and the same buffer therefore has to serve both the
+        # compressor state and the raw window while following radix slots.
+        # cache_mode=1 block table: logical block -> physical page.  Block id 0
+        # is the operator's "unallocated" sentinel, hence the +1.
+        block_table = (req_to_token[rp][:, ::C] // C + 1).to(torch.int32).contiguous()
+
+        wkv, wgate = self.compressor.op_weights()
+        comp = _compressor_v2(
+            x,
+            wkv,
+            wgate,
+            pool.get_csa_state_view(self.layer_id),
+            ratio,
+            ape=self.compressor.ape,
+            state_block_table=block_table,
+            cu_seqlens=cu_seqlens,
+            seqused=seqused,
+            start_pos=start_pos,
+            coff=self.compressor.coff,
+            cache_mode=1,
+        )
+        comp = self.compressor.norm(comp)
+
+        iwkv, iwgate = self.indexer.compressor.op_weights()
+        idx_comp = _compressor_v2(
+            x,
+            iwkv,
+            iwgate,
+            pool.get_csa_idx_state_view(self.layer_id),
+            ratio,
+            ape=self.indexer.compressor.ape,
+            state_block_table=block_table,
+            cu_seqlens=cu_seqlens,
+            seqused=seqused,
+            start_pos=start_pos,
+            coff=self.indexer.compressor.coff,
+            cache_mode=1,
+        )
+        idx_comp = self.indexer.compressor.norm(idx_comp)
+
+        row_to_slot = self._row_to_slot(
+            req_to_token,
+            rp,
+            start_pos,
+            seqused,
+            max_new_blocks,
+            comp.shape[0],
+        )
+        self._scatter_comp(pool, comp, idx_comp, row_to_slot)
+
+    def _row_to_slot(
+        self,
+        req_to_token: torch.Tensor,
+        rp: torch.Tensor,
+        start_pos: torch.Tensor,
+        seqused: torch.Tensor,
+        max_new_blocks: int,
+        num_rows: int,
+    ) -> torch.Tensor:
+        """Map each packed ``compressor_v2`` output row to its block-end slot.
+
+        The TH output packs completed blocks request-major.  Rows that do not
+        complete a block (or the operator's padding rows) map to -1.
+        """
+        ratio = self.compress_ratio
+        b_start = start_pos // ratio
+        nblk = (start_pos + seqused) // ratio - b_start
+        offsets = torch.cumsum(nblk, dim=0) - nblk
+        i = torch.arange(max_new_blocks, device=start_pos.device)
+        row_idx = offsets[:, None] + i[None, :]
+        valid = i[None, :] < nblk[:, None]
+        block_end = (b_start[:, None] + i[None, :] + 1) * ratio - 1
+        slots = req_to_token[
+            rp[:, None],
+            block_end.clamp(min=0, max=req_to_token.shape[1] - 1),
+        ]
+        out = torch.full(
+            (num_rows + 1,), -1, dtype=torch.long, device=start_pos.device
+        )
+        flat_row = torch.where(
+            valid, row_idx, torch.full_like(row_idx, num_rows)
+        ).reshape(-1).long()
+        flat_slot = torch.where(
+            valid, slots, torch.full_like(slots, -1)
+        ).reshape(-1).long()
+        out.scatter_(0, flat_row, flat_slot)
+        return out[:num_rows]
+
+    def _scatter_comp(
         self,
         pool: GlmCsaTokenToKVPool,
-        slots: torch.Tensor,
-        prefix_len: int,
-        total_len: int,
+        comp: torch.Tensor,
+        idx_comp: torch.Tensor,
+        row_to_slot: torch.Tensor,
     ) -> None:
-        """Compress every block completed by this forward."""
         ratio = self.compress_ratio
-        # DP padding can hand us a "ghost" request with total_len == 0 but a
-        # non-zero token count, which makes prefix_len negative.  Left
-        # unguarded, b_start becomes -1 and the ``b_end <= b_start`` check
-        # passes, so the slot slice is empty and sc_b.view() yields a zero
-        # last dimension.
-        if total_len <= 0 or prefix_len < 0:
-            return
-        b_start = prefix_len // ratio
-        b_end = total_len // ratio
-        if b_end <= b_start:
-            return
-        pos_start = b_start * ratio
-        pos_end = b_end * ratio
-        nb = b_end - b_start
-
-        kv_b, sc_b, idx_kv_b, idx_sc_b = pool.get_csa_token(
-            self.layer_id, slots[pos_start:pos_end]
+        i = pool.csa_index(self.layer_id)
+        valid = row_to_slot >= 0
+        block = row_to_slot // ratio
+        dummy = pool.csa_comp_kv[i].shape[0] - 1
+        block = torch.where(valid, block, torch.full_like(block, dummy))
+        # The operator leaves non-completed / padding rows uninitialised, so
+        # mask them explicitly instead of multiplying: ``NaN * 0`` is still NaN.
+        pool.csa_comp_kv[i].index_put_(
+            (block,), torch.where(valid[:, None], comp, torch.zeros_like(comp))
         )
-        kv_b = kv_b.view(nb, ratio, -1)
-        sc_b = sc_b.view(nb, ratio, -1)
-        idx_kv_b = idx_kv_b.view(nb, ratio, -1)
-        idx_sc_b = idx_sc_b.view(nb, ratio, -1)
-
-        if b_start > 0:
-            prev_kv, prev_sc, prev_idx_kv, prev_idx_sc = pool.get_csa_token(
-                self.layer_id, slots[pos_start - ratio : pos_start]
-            )
-        else:
-            prev_kv = prev_sc = prev_idx_kv = prev_idx_sc = None
-
-        comp = self.compressor.compress_blocks(kv_b, sc_b, prev_kv, prev_sc)
-        idx_comp = self.indexer.compressor.compress_blocks(
-            idx_kv_b, idx_sc_b, prev_idx_kv, prev_idx_sc
+        dummy_i = pool.csa_idx_comp_kv[i].shape[0] - 1
+        block_i = torch.where(
+            valid, row_to_slot // ratio, torch.full_like(row_to_slot, dummy_i)
         )
-        comp_slots = slots[(b_start + 1) * ratio - 1 : b_end * ratio : ratio]
-        pool.set_csa_comp(self.layer_id, comp_slots, comp, idx_comp)
+        pool.csa_idx_comp_kv[i].index_put_(
+            (block_i,),
+            torch.where(valid[:, None], idx_comp, torch.zeros_like(idx_comp)),
+        )
 
     # ------------------------------------------------------------------
     # forward
@@ -603,22 +757,10 @@ class GlmCsaAttention(nn.Module):
         # rms_norm shifts the attention logits enough to change greedy output.
         q = _rms_unit_norm(q, self.eps)
 
-        kv_full, score_full = self.compressor.project(x)
-        idx_kv_full, idx_score_full = self.indexer.compressor.project(x)
-
         pool = get_token_to_kv_pool()
         assert isinstance(pool, GlmCsaTokenToKVPool), (
             "GLM-CSA requires the GlmCsaTokenToKVPool; got "
             f"{type(pool).__name__}"
-        )
-        out_loc = forward_batch.out_cache_loc
-        pool.set_csa_token(
-            self.layer_id,
-            out_loc,
-            kv_full,
-            score_full,
-            idx_kv_full,
-            idx_score_full,
         )
 
         reqs = forward_batch.req_pool_indices.tolist()
@@ -646,6 +788,32 @@ class GlmCsaAttention(nn.Module):
             if len(lens) < len(reqs):
                 lens += [1] * (len(reqs) - len(lens))
 
+        # One fused compressor call for the whole batch (TH layout).  It writes
+        # the fp32 state rows that the raw window below and the next forward's
+        # prefix reuse read back.
+        cu_list = [0]
+        for length in lens:
+            cu_list.append(cu_list[-1] + length)
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=x.device)
+        seqused = torch.tensor(lens, dtype=torch.int32, device=x.device)
+        start_pos = torch.tensor(
+            [total - length for total, length in zip(seq_lens, lens)],
+            dtype=torch.int32,
+            device=x.device,
+        )
+        rp_t = torch.tensor(reqs, dtype=torch.int64, device=x.device)
+        max_new = max(
+            (
+                total // self.compress_ratio
+                - (total - length) // self.compress_ratio
+                for total, length in zip(seq_lens, lens)
+            ),
+            default=0,
+        )
+        self._compress_and_scatter(
+            x, pool, req_to_token, rp_t, cu_seqlens, seqused, start_pos, max_new
+        )
+
         out = torch.empty_like(q)
         offset = 0
         # The operator's ``PA_BSND`` view of this layer's compressed indexer
@@ -669,7 +837,6 @@ class GlmCsaAttention(nn.Module):
             x_i = x[offset:end]
 
             slots = req_to_token[rp, :total_len].to(torch.long)
-            self._write_new_blocks(pool, slots, prefix_len, total_len)
 
             nblk = total_len // self.compress_ratio
             if nblk > 0:
@@ -690,9 +857,9 @@ class GlmCsaAttention(nn.Module):
                 if b_visible == 0
                 else self.compress_ratio * (b_visible - 1)
             )
-            raw_kv_full = pool.get_csa_token(
+            raw_kv_full = pool.get_csa_raw(
                 self.layer_id, slots[raw_cache_start:total_len]
-            )[0]
+            )
             raw_kv = self.compressor.raw_window(raw_kv_full)
 
             raw_idx = self._raw_window_indices(pos_i, raw_cache_start)
