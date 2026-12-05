@@ -34,7 +34,7 @@ from sglang.srt.models.glm_csa_indexer_ops import (
     compressed_block_topk,
     lightning_indexer_unavailable_reason,
 )
-from sglang.srt.models.glm_csa_sfa import run_sfa, sfa_available
+from sglang.srt.models.glm_csa_sfa import run_sfa, sfa_available, sfa_decode_op
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
@@ -733,6 +733,156 @@ class GlmCsaAttention(nn.Module):
         )
 
     # ------------------------------------------------------------------
+    # graph-safe decode
+    # ------------------------------------------------------------------
+    def _forward_decode_graph(
+        self,
+        q: torch.Tensor,           # [B, H, D] projected + rms-normed
+        x: torch.Tensor,           # [B, hidden]
+        q_lora: torch.Tensor,      # [B, lora]
+        positions: torch.Tensor,   # [B]
+        forward_batch,
+        pool: "GlmCsaTokenToKVPool",
+    ) -> torch.Tensor:
+        """Pure-device batched decode path for CUDA/NPU-graph replay.
+
+        No ``.tolist()``, no per-request python loop. Every request is exactly
+        one decode token, so ``T = B`` and the batched gather shapes are fixed
+        by constants (``raw_width``, ``index_topk``) or by the page-table width
+        (``max_nblk``). Uses compresser_v2 (batched) + lightning_indexer
+        (batched) + SFA decode (batched).
+        """
+        B = x.shape[0]
+        device = x.device
+        ratio = self.compress_ratio
+        req_to_token = get_req_to_token_pool().req_to_token
+
+        # Device tensors carried by the graph buffers; replay updates them
+        # in-place, so never sync them to host here.
+        seq_lens = forward_batch.seq_lens.to(torch.int32)          # [B]
+        reqs = forward_batch.req_pool_indices.to(torch.int64)      # [B]
+
+        # ------------------------------------------------------------------
+        # 1. Compressor (fused batched call, device-built metadata)
+        # ------------------------------------------------------------------
+        lens = torch.ones(B, dtype=torch.int32, device=device)
+        cu_seqlens = torch.zeros(B + 1, dtype=torch.int32, device=device)
+        cu_seqlens[1:] = lens.cumsum(0)
+        start_pos = seq_lens - lens
+        # decode adds one token per request, so at most one new block completes
+        # (when seq_len is an exact multiple of ratio).  The compressor's
+        # _row_to_slot arange uses this as its upper bound.
+        max_new = 1
+        self._compress_and_scatter(
+            x, pool, req_to_token, reqs, cu_seqlens, lens, start_pos, max_new
+        )
+
+        # ------------------------------------------------------------------
+        # 2. Raw window: batched paged gather (raw_width = 2*ratio-1, fixed)
+        # ------------------------------------------------------------------
+        raw_width = self.raw_width  # 3 for ratio=2
+        # prefix_len = seq_len - 1; b_visible = (prefix+1)//ratio = seq_len//ratio
+        b_visible = seq_lens // ratio                                    # [B]
+        raw_cache_start = torch.where(
+            b_visible <= 0,
+            torch.zeros_like(b_visible),
+            ratio * (b_visible - 1),
+        )                                                               # [B]
+        j_raw = torch.arange(raw_width, device=device)                  # [W]
+        raw_abs = raw_cache_start[:, None] + j_raw[None, :]             # [B, W]
+        raw_valid = raw_abs < seq_lens[:, None]                         # [B, W]
+        raw_slots = req_to_token[
+            reqs[:, None], raw_abs.clamp(min=0).long()
+        ]                                                               # [B, W]
+        raw_kv_full = pool.get_csa_raw_slots(
+            self.layer_id, raw_slots, raw_valid
+        )                                                               # [B, W, 2*coff*D]
+        raw_kv = self.compressor.raw_window(raw_kv_full)                # [B, W, D]
+
+        # raw_idx: local position inside the window, -1 where invisible.
+        raw_idx = torch.where(
+            raw_abs <= positions[:, None],
+            j_raw[None, :].expand(B, raw_width),
+            torch.full((B, raw_width), -1, dtype=torch.long, device=device),
+        )                                                               # [B, W]
+
+        # ------------------------------------------------------------------
+        # 3. Indexer: one fused lightning_indexer call over the whole batch
+        # ------------------------------------------------------------------
+        # Build a batched block table [B, max_nblk] of compressed block ids.
+        # The page-table width (req_to_token.shape[1]) can be huge (full max
+        # context), so cap max_nblk at a fixed graph-friendly upper bound;
+        # rows past a request's key_len are masked by the operator via
+        # key_lens_per_query, and requests longer than the cap fall back to the
+        # eager path (the graph only serves short-enough batches).
+        max_nblk_cap = int(
+            os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")
+        )
+        max_nblk = min(req_to_token.shape[1] // ratio, max_nblk_cap)
+        b_idx = torch.arange(max_nblk, device=device)                   # [N]
+        block_end = (b_idx + 1) * ratio - 1                             # [N]
+        comp_slots_bt = req_to_token[
+            reqs[:, None],
+            block_end.clamp(min=0, max=req_to_token.shape[1] - 1).long(),
+        ]                                                               # [B, N]
+        block_table = (comp_slots_bt // ratio).to(torch.int32)          # [B, N]
+        key_lens = (seq_lens // ratio).clamp(max=max_nblk).to(torch.int32)  # [B]
+
+        q_idx, weights = self.indexer._projections(x, q_lora, fused=True)
+        # one query token per request -> cu_seqlens_q = [1, 2, ..., B]
+        cu_seqlens_q = torch.arange(
+            1, B + 1, dtype=torch.int32, device=device
+        )
+        comp_idx = compressed_block_topk(
+            query=q_idx,
+            key_view=pool.indexer_key_view(self.layer_id),
+            weights=weights,
+            flat_block_table=block_table,
+            cu_seqlens_q=cu_seqlens_q,
+            key_lens_per_query=key_lens,
+            topk=self.indexer.index_topk,
+        ).to(torch.int32)                                               # [B, K]
+
+        # ------------------------------------------------------------------
+        # 4. SFA decode operator (batched, direct call)
+        # ------------------------------------------------------------------
+        op = sfa_decode_op()
+        if op is None:
+            raise RuntimeError(
+                "SFA decode op unavailable on the graph path "
+                "(sfa_available() should have gated entry)"
+            )
+        # decode: one token per request -> req_indices = [0,1,...,B-1]
+        req_indices = torch.arange(B, dtype=torch.int32, device=device)
+        comp_cache = pool.comp_cache_view(self.layer_id)               # [M,1,1,D]
+        out = op(
+            q.contiguous(),                                            # [B,H,D]
+            cu_seqlens,                                                # [B+1]
+            req_indices,                                               # [B]
+            raw_kv.contiguous(),                                       # [B,W,D]
+            comp_cache.contiguous(),                                   # [M,1,1,D]
+            block_table,                                               # [B,N]
+            raw_idx.to(torch.int32),                                   # [B,W]
+            comp_idx,                                                  # [B,K]
+            float(self.softmax_scale),
+            self.attn_sink.to(torch.float32).reshape(-1).contiguous(),
+        )                                                              # [B,H,D]
+
+        # ------------------------------------------------------------------
+        # 5. Output projection (identical to the eager path)
+        # ------------------------------------------------------------------
+        out = out.reshape(-1, self.n_local_heads * self.head_dim)
+        out = out.view(-1, self.n_local_groups, self.per_group_dim)
+        wo_a = self.wo_a.weight.view(
+            self.n_local_groups, self.o_lora_rank, self.per_group_dim
+        )
+        out = torch.einsum("lgd,grd->lgr", out.float(), wo_a.float())
+        out = out.to(x.dtype)
+        out = out.reshape(-1, self.n_local_groups * self.o_lora_rank)
+        out, _ = self.wo_b(out)
+        return out
+
+    # ------------------------------------------------------------------
     # forward
     # ------------------------------------------------------------------
     def forward(
@@ -763,6 +913,19 @@ class GlmCsaAttention(nn.Module):
             "GLM-CSA requires the GlmCsaTokenToKVPool; got "
             f"{type(pool).__name__}"
         )
+
+        # Graph-safe decode fast path: when the runner captured a decode graph,
+        # take the pure-device batched route so the whole forward is replayable.
+        # The eager path below (host sync + per-request python loop) is
+        # graph-breaking and must not run inside capture/replay.
+        if (
+            forward_batch.forward_mode.is_decode()
+            and getattr(forward_batch, "can_run_decode_cuda_graph", False)
+            and sfa_available()
+        ):
+            return self._forward_decode_graph(
+                q, x, q_lora, positions, forward_batch, pool
+            )
 
         reqs = forward_batch.req_pool_indices.tolist()
         req_to_token = get_req_to_token_pool().req_to_token

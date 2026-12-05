@@ -172,4 +172,13 @@ def run_sfa(
     )
 
 
-__all__ = ["sfa_available", "sfa_prefill_available", "run_sfa"]
+__all__ = ["sfa_available", "sfa_prefill_available", "run_sfa", "sfa_decode_op"]
+
+
+def sfa_decode_op():
+    """The raw decode operator callable (``sfa_native``), or ``None``.
+
+    The graph-safe decode path calls this directly with pre-assembled batched
+    tensors, bypassing :func:`run_sfa`'s per-request python padding loop.
+    """
+    return _DECODE

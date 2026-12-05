@@ -14,8 +14,13 @@ NODE_IPS=(
     '141.61.141.62'
 )
 
-export PYTHONPATH=/mnt/share/l00659631/sglang/python:$PYTHONPATH
+export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
+
+export SGLANG_ADMIN_API_KEY=123
+# pip install /mnt/share/z00890001/codeagent/opentile/ascend_o_runtime-0.2.1
+export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
+export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=4096
 
 LOCAL_HOST1=$(hostname -I | awk '{print $1}')
 LOCAL_HOST2=$(hostname -I | awk '{print $2}')
@@ -26,6 +31,8 @@ export HCCL_SOCKET_IFNAME=enp35s0f2
 export GLOO_SOCKET_IFNAME=data0.3001
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=8
 export HCCL_BUFFSIZE=400
+
+source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
 for i in "${!NODE_IPS[@]}"; do
     if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]]; then
@@ -51,8 +58,7 @@ for i in "${!NODE_IPS[@]}"; do
             --mem-fraction-static 0.8 \
             --max-running-requests 16 \
             --disable-prefill-cuda-graph \
-            --disable-decode-cuda-graph \
-            --page-size 1 \
+            --cuda-graph-max-bs-decode 16 \
             --weight-loader-prefetch-checkpoints \
             --weight-loader-prefetch-num-threads 8 \
             --skip-server-warmup

@@ -10,8 +10,13 @@ NODE_IPS=(
     '141.61.141.62'
 )
 
-export PYTHONPATH=/mnt/share/l01000686/glm/sglang_glm55/sglang/python:$PYTHONPATH
-MODEL_PATH=/mnt/share/l01000686/weights/GLM-5.x_mxfp8
+export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
+MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
+
+export SGLANG_ADMIN_API_KEY=123
+# pip install /mnt/share/z00890001/codeagent/opentile/ascend_o_runtime-0.2.1
+export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
+export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=4096
 
 LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
 LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
@@ -20,6 +25,9 @@ echo "${LOCAL_HOST2}"
 
 export HCCL_SOCKET_IFNAME=enp35s0f2
 export GLOO_SOCKET_IFNAME=data0.3001
+
+source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
+export SGLANG_GLM_CSA_DISABLE_SFA=1
 
 for i in "${!NODE_IPS[@]}";
 do
@@ -45,7 +53,9 @@ do
             --max-running-requests 16 \
             --disable-prefill-cuda-graph \
             --disable-decode-cuda-graph \
-            --page-size 1 \
             --skip-server-warmup 
     fi
 done
+
+# --cuda-graph-max-bs-decode 16 \
+# --cuda-graph-max-bs-decode 16 \
