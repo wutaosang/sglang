@@ -4,17 +4,20 @@ GLM-CSA is a hybrid KDA + compressed-attention model.  The KDA layers keep
 their recurrent state in the :class:`MambaPool` (the Kimi-K3 path), while the
 CSA layers need a token-addressed cache for the learned ratio-2 compressor:
 
-* ``raw``  -- the per-token ``wkv`` / ``wgate`` projections (both halves of the
-  overlap layout), so a cached prefix can be re-compressed and its raw window
-  read back after a radix-cache hit.
+* ``state`` -- the per-token ``wkv`` / ``wgate`` projections in the layout the
+  fused ``compressor_v2`` operator consumes: fp32 ``[P, C, 2*coff*D]`` where
+  ``C`` is the pool page size.  Slot ``s`` lives at flat row ``s + C`` and is
+  addressed by block ``s // C + 1`` (block 0 is the operator's "unallocated"
+  sentinel).  Keeping the projections slot-addressed is what makes prefix
+  caching work: a matched prefix reuses the same slots and therefore the same
+  compressor state.
 * ``comp`` -- the per-block compressed KV.  It is addressed by the block index
   ``slot // ratio`` derived from the block's last-token slot, so it still
   follows the radix slots while needing only ``size / ratio`` rows instead of
   one row per token.
 
 Every buffer is addressed by the same physical slot ids the radix cache hands
-out, which is what makes prefix caching work: a matched prefix reuses the same
-slots and therefore the same CSA state.
+out.
 """
 
 from __future__ import annotations
@@ -76,15 +79,18 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         element_size: int,
         ratio: int = 2,
     ) -> int:
-        """Per-token CSA cost: raw kv+score (2D each) plus one compressed row
-        per ``ratio`` tokens (compressed buffers are block-indexed)."""
-        per_layer = (
-            4 * head_dim  # raw kv (2D) + raw score (2D)
-            + 4 * index_head_dim  # indexer raw kv (2D) + raw score (2D)
-            + (head_dim + ratio - 1) // ratio  # compressed kv
-            + (index_head_dim + ratio - 1) // ratio  # compressed indexer kv
-        )
-        return per_layer * element_size * num_layers
+        """Per-token CSA cost in bytes.
+
+        The raw ``wkv`` / ``wgate`` projections are fp32 (the fused compressor
+        requires an fp32 state cache); the compressed rows stay in the pool
+        dtype and are block-indexed.
+        """
+        raw_bytes = (4 * head_dim + 4 * index_head_dim) * 4  # fp32 kv+score
+        comp_bytes = (
+            (head_dim + ratio - 1) // ratio
+            + (index_head_dim + ratio - 1) // ratio
+        ) * element_size
+        return (raw_bytes + comp_bytes) * num_layers
 
     def __init__(
         self,
@@ -113,12 +119,20 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # page size is checked lazily (see ``indexer_block_size``) rather than
         # here: the eager fallback works at any page size.
         self.csa_page_size = int(page_size)
+        # GLM-CSA uses the ratio-2 overlap transform, i.e. coff=2.  The state
+        # row is ``[kv (coff*D) | score (coff*D)]``.
+        self.csa_coff = 2
+        # The compressor state cache must be page-aligned with the radix slots:
+        # a logical block maps to exactly one physical page.  ``page_size`` is
+        # the pool's allocation granularity.
+        self.csa_block_size = max(int(page_size), 1)
+        self.csa_num_state_blocks = (
+            size + self.csa_block_size - 1
+        ) // self.csa_block_size + 1
         # Placeholders so ``super().__init__`` (which calls the overridden
         # ``get_kv_size_bytes``) can see the buffers before they exist.
-        self.csa_kv = []
-        self.csa_score = []
-        self.csa_idx_kv = []
-        self.csa_idx_score = []
+        self.csa_state = []
+        self.csa_idx_state = []
         self.csa_comp_kv = []
         self.csa_idx_comp_kv = []
         super().__init__(
@@ -146,22 +160,31 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 else nullcontext()
             ),
         ):
-            self.csa_kv = [alloc(size, 2 * self.csa_head_dim) for _ in range(num_layers)]
-            self.csa_score = [
-                alloc(size, 2 * self.csa_head_dim) for _ in range(num_layers)
+            # ``state_rows`` >= size + C so that slot ``s`` maps to flat row
+            # ``s + C`` (the first C rows are the sentinel block 0).
+            state_rows = self.csa_num_state_blocks * self.csa_block_size
+            self.csa_state = [
+                torch.empty(
+                    (state_rows, 2 * self.csa_coff * self.csa_head_dim),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                for _ in range(num_layers)
             ]
-            self.csa_idx_kv = [
-                alloc(size, 2 * self.csa_index_head_dim) for _ in range(num_layers)
-            ]
-            self.csa_idx_score = [
-                alloc(size, 2 * self.csa_index_head_dim) for _ in range(num_layers)
+            self.csa_idx_state = [
+                torch.empty(
+                    (state_rows, 2 * self.csa_coff * self.csa_index_head_dim),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                for _ in range(num_layers)
             ]
             # Compressed rows are addressed by the block index
-            # ``block_end_slot // ratio``; one row per ``ratio`` tokens.  The
-            # row count is padded up to a whole number of indexer key pages so
-            # ``indexer_key_view`` can reshape the buffer for the operator
-            # without a copy; padding costs at most block_size-1 rows.
-            comp_rows = size // self.csa_ratio + 1
+            # ``block_end_slot // ratio``; one row per ``ratio`` tokens.  One
+            # extra row is the dummy target for masked scatter writes, and the
+            # count is padded up to a whole number of indexer key pages so
+            # ``indexer_key_view`` can reshape the buffer without a copy.
+            comp_rows = size // self.csa_ratio + 2
             try:
                 block = indexer_block_size(self.csa_page_size, self.csa_ratio)
             except ValueError:
@@ -177,8 +200,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             ]
         self.mem_usage = self.get_kv_size_bytes() / (1024**3)
 
-    def _csa_index(self, layer_id: int) -> int:
+    def csa_index(self, layer_id: int) -> int:
         return self.full_attention_layer_id_mapping[layer_id]
+
+    # Backwards-compatible alias used by the indexer key helpers.
+    _csa_index = csa_index
 
     def indexer_block_size(self) -> int:
         """Rows per indexer key page, ``page_size // ratio`` (cached).
@@ -231,30 +257,42 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         block = block_slots // self.csa_ratio
         return block.to(torch.int32).view(1, block_slots.shape[0])
 
-    def set_csa_token(
-        self,
-        layer_id: int,
-        loc: torch.Tensor,
-        kv: torch.Tensor,
-        score: torch.Tensor,
-        idx_kv: torch.Tensor,
-        idx_score: torch.Tensor,
-    ) -> None:
-        i = self._csa_index(layer_id)
-        self.csa_kv[i][loc] = kv
-        self.csa_score[i][loc] = score
-        self.csa_idx_kv[i][loc] = idx_kv
-        self.csa_idx_score[i][loc] = idx_score
-
-    def get_csa_token(self, layer_id: int, loc: torch.Tensor):
-        i = self._csa_index(layer_id)
-        return (
-            self.csa_kv[i][loc],
-            self.csa_score[i][loc],
-            self.csa_idx_kv[i][loc],
-            self.csa_idx_score[i][loc],
+    # ------------------------------------------------------------------
+    # compressor state (fp32, slot-addressed)
+    # ------------------------------------------------------------------
+    def get_csa_state_view(self, layer_id: int) -> torch.Tensor:
+        """``[P, C, 2*coff*D]`` fp32 view consumed by ``compressor_v2``."""
+        i = self.csa_index(layer_id)
+        return self.csa_state[i].view(
+            self.csa_num_state_blocks, self.csa_block_size, -1
         )
 
+    def get_csa_idx_state_view(self, layer_id: int) -> torch.Tensor:
+        i = self.csa_index(layer_id)
+        return self.csa_idx_state[i].view(
+            self.csa_num_state_blocks, self.csa_block_size, -1
+        )
+
+    def get_csa_raw(self, layer_id: int, loc: torch.Tensor) -> torch.Tensor:
+        """Full ``[n, 2*coff*D]`` fp32 projection for the given slots."""
+        i = self.csa_index(layer_id)
+        return self.csa_state[i][loc.long() + self.csa_block_size]
+
+    def get_csa_raw_slots(
+        self,
+        layer_id: int,
+        slots: torch.Tensor,
+        valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """Gather full projections for ``[..., ]`` slot ids, masking invalid."""
+        i = self.csa_index(layer_id)
+        idx = slots.long().clamp(min=0) + self.csa_block_size
+        raw = self.csa_state[i][idx]
+        return torch.where(valid.unsqueeze(-1), raw, torch.zeros_like(raw))
+
+    # ------------------------------------------------------------------
+    # compressed blocks
+    # ------------------------------------------------------------------
     def set_csa_comp(
         self,
         layer_id: int,
@@ -262,13 +300,13 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         comp: torch.Tensor,
         idx_comp: torch.Tensor,
     ) -> None:
-        i = self._csa_index(layer_id)
+        i = self.csa_index(layer_id)
         block = loc // self.csa_ratio
         self.csa_comp_kv[i][block] = comp
         self.csa_idx_comp_kv[i][block] = idx_comp
 
     def get_csa_comp(self, layer_id: int, loc: torch.Tensor):
-        i = self._csa_index(layer_id)
+        i = self.csa_index(layer_id)
         block = loc // self.csa_ratio
         return self.csa_comp_kv[i][block], self.csa_idx_comp_kv[i][block]
 
@@ -311,4 +349,3 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             ratio=self.csa_ratio,
         )
         return k_size + csa * self.size, v_size
-
