@@ -19,8 +19,11 @@ Layout constraints, all forced by the operator contract:
   and ``block_size`` must be a multiple of 16 in ``(0, 1024]``.  The pool pages
   the indexer key at ``page_size // ratio`` rows -- one token page's worth of
   compressed blocks -- which satisfies both for ``page_size >= 32``.
-* ``block_table`` entries are *compressed slots* (``block_end_slot // ratio``);
-  the operator splits each into ``(slot // block_size, slot % block_size)``.
+* ``block_table`` entries are **key page indices**, one per ``block_size``
+  compressed blocks.  The operator reads ``key[block_table[b, i]]`` as
+  ``block_size`` consecutive rows and truncates to ``actual_seq_lengths_key``;
+  it does not split an entry into ``(page, row)``.  Passing a compressed block
+  id here overruns ``key`` by ``block_size``x (MTE invalid GM address).
 * ``head_dim`` must be 128 (bf16/fp16).  GLM-CSA's ``index_head_dim`` is 128, so
   the gate is exact rather than approximate.
 * ``query``/``key``/``weights`` must share one dtype, and their order is
@@ -92,9 +95,10 @@ def compressed_block_topk(
     ``key_view``:         ``[num_pages, block_size, 1, head_dim]`` -- the pool's
                           indexer key, one row per compressed block.
     ``weights``:          ``[T, index_n_heads]`` in the query's dtype.
-    ``flat_block_table``: ``[B, num_blocks]`` int32 of *compressed slots*
-                          (``block_end_slot // ratio``); the operator derives
-                          the page and the row inside it from each entry.
+    ``flat_block_table``: ``[B, num_pages]`` int32 of **key page indices**.
+                          One entry covers ``block_size`` compressed blocks;
+                          the operator reads whole pages and truncates to
+                          ``key_lens_per_query``.
     ``cu_seqlens_q``:     TND cumulative query lengths **without** a leading
                           zero; its length is the operator's batch count B.
     ``key_lens_per_query``: ``[B]`` compressed blocks visible to each batch
@@ -130,10 +134,10 @@ def compressed_block_topk(
             "indexer_key_view rather than a transposed/expanded view"
         )
     # ``block_size`` is the key's second axis and must be a multiple of 16, so
-    # a page holds several compressed blocks; the operator reads each table
-    # entry as a compressed slot and indexes ``key[slot // block_size,
-    # slot % block_size]``.  Its answer is the position along the table, hence
-    # already the block id the caller needs.
+    # a page holds several compressed blocks.  The table must therefore be
+    # page-indexed: the operator reads ``key[block_table[b, i]]`` as a whole
+    # page.  Its answer is the position along the concatenated key rows, hence
+    # already the compressed block id the caller needs.
     indices, _ = op(
         query.contiguous(),
         key_view,
