@@ -1,7 +1,9 @@
 #!/bin/bash
-# Full GLM-CSA mxfp8, DP8TP8 (8 nodes x 8 cards), attention DP=8.
-# MoE stays at the default ep_size=1, i.e. moe_tp_size = tp_size = 64.
-set -e
+# cpu高性能
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+sysctl -w kernel.sched_migration_cost_ns=50000
 
 NODE_IPS=(
     '141.61.141.22'
@@ -13,9 +15,10 @@ NODE_IPS=(
     '141.61.141.58'
     '141.61.141.62'
 )
-
-export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
+#MODEL_PATH=/mnt/jfs/g123_mxfp8
 
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
@@ -26,10 +29,15 @@ LOCAL_HOST2=$(hostname -I | awk '{print $2}')
 echo "${LOCAL_HOST1}"
 echo "${LOCAL_HOST2}"
 
+DP_SIZE=8
+PER_RANK_BS=4
+VERIFY_TOKENS=6
+ATTN_TP_SIZE=8
+
 export HCCL_SOCKET_IFNAME=enp35s0f2
 export GLOO_SOCKET_IFNAME=data0.3001
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=8
-export HCCL_BUFFSIZE=400
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((PER_RANK_BS * VERIFY_TOKENS))
+export DEEPEP_HCCL_BUFFSIZE=400
 
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
@@ -45,18 +53,20 @@ for i in "${!NODE_IPS[@]}"; do
             --dist-init-addr ${NODE_IPS[0]}:5000 \
             --node-rank ${i} \
             --tp-size 64 \
-            --attn-dp-size 8 \
+            --attn-dp-size ${DP_SIZE} \
             --moe-a2a-backend ascend_ops \
             --moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
             --attention-backend ascend \
             --device npu \
-            --chunked-prefill-size 8192 \
+            --chunked-prefill-size 4096 \
             --max-prefill-tokens 160000 \
             --trust-remote-code \
-            --mem-fraction-static 0.8 \
-            --max-running-requests 16 \
+            --mem-fraction-static 0.9 \
             --disable-prefill-cuda-graph \
-            --cuda-graph-max-bs-decode 16 \
+            --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
+            --cuda-graph-max-bs-decode $((PER_RANK_BS * ATTN_TP_SIZE)) \
+            --speculative-algorithm NEXTN \
+            --speculative-num-steps 4 --speculative-eagle-topk 1 --speculative-num-draft-tokens $((VERIFY_TOKENS - 1)) \
             --weight-loader-prefetch-checkpoints \
             --weight-loader-prefetch-num-threads 8 \
             --skip-server-warmup

@@ -1,4 +1,14 @@
 #!/bin/bash
+# cpu高性能
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+sysctl -w kernel.sched_migration_cost_ns=50000
+
+pkill -9 python
+pkill -9 sglang
+sleep 3
+
 NODE_IPS=(
     '141.61.141.22'
     '141.61.141.66'
@@ -9,8 +19,11 @@ NODE_IPS=(
     '141.61.141.58'
     '141.61.141.62'
 )
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=16
+export DEEPEP_HCCL_BUFFSIZE=600
 
-export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
+export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
 
 export SGLANG_ADMIN_API_KEY=123
@@ -41,15 +54,18 @@ do
             --node-rank ${i} \
             --tp-size 8 \
             --pp-size 8 \
+            --moe-a2a-backend ascend_ops \
+            --moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
             --attention-backend ascend \
             --device npu \
-            --chunked-prefill-size 8192 \
-            --max-prefill-tokens 160000 \
+            --chunked-prefill-size 16384 \
+            --max-prefill-tokens 300000 \
+            --max-total-tokens 300000 \
             --trust-remote-code \
             --mem-fraction-static 0.8 \
             --max-running-requests 16 \
             --disable-prefill-cuda-graph \
-            --disable-decode-cuda-graph \
+            --cuda-graph-max-bs-decode 16 \
             --skip-server-warmup
     fi
 done

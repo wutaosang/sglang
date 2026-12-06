@@ -24,6 +24,8 @@ the radix cache hands out; the raw state buffers (``state``) are addressed by
 
 from __future__ import annotations
 
+import logging
+import os
 from contextlib import nullcontext
 from typing import Optional
 
@@ -32,6 +34,8 @@ import torch
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
 from sglang.srt.runtime_context import get_spec
+
+logger = logging.getLogger(__name__)
 
 # The NPU ``lightning_indexer`` requires ``block_size`` (the key's second axis,
 # i.e. rows per key page) to be a multiple of 16 and within (0, 1024], and it
@@ -86,6 +90,41 @@ def _glm_csa_ring_size(ratio: int, coff: int, num_draft_tokens: int) -> int:
     ring = max(compressor_need, raw_need)
     # Round up to a multiple of ratio so the ring stays block-aligned.
     return -(-ring // ratio) * ratio
+
+
+def _glm_csa_graph_batch_ceiling() -> int:
+    """Largest *request* batch a captured graph can replay with.
+
+    ``compressor_v2`` requires ``state_cache.dim0 >= batchSize`` where dim0 is
+    the per-request bank count, and ``batchSize`` is the request batch of the
+    call.  A captured graph replays with a fixed, padded batch rather than the
+    live request count: ``get_batch_sizes_to_capture`` rounds the request pool
+    up to a multiple of the attention-TP width, so with attn_tp=8 and a pool of
+    4 requests the graph runs batch 8.
+
+    Only the decode/verify capture is relevant.  The prefill capture is
+    token-bucketed (thousands of tokens), and ``--disable-prefill-cuda-graph``
+    or a token bound there says nothing about the request batch this operator
+    sees.  Falls back to 0 (no constraint) when the config is unavailable.
+    """
+    ceiling = 0
+    try:
+        from sglang.srt.runtime_context import get_exec, get_schedule
+
+        cuda_graph_config = getattr(get_exec().graph, "cuda_graph_config", None)
+        cfg = getattr(cuda_graph_config, "decode", None)
+        max_bs = getattr(cfg, "max_bs", None) if cfg is not None else None
+        if max_bs:
+            ceiling = int(max_bs)
+        # The scheduler may admit more concurrent requests than the largest
+        # captured batch; those fall back to eager, but a bank must still
+        # exist for every live request.
+        max_running = getattr(get_schedule(), "max_running_requests", None)
+        if max_running:
+            ceiling = max(ceiling, int(max_running))
+    except Exception:  # noqa: BLE001 - sizing must never break pool init
+        return 0
+    return ceiling
 
 
 class GlmCsaTokenToKVPool(HybridLinearKVPool):
@@ -162,7 +201,35 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         )
         if num_request_slots <= 0:
             num_request_slots = 1
-        self.csa_num_request_slots = int(num_request_slots)
+        # ``compressor_v2`` in RING_BUFFER mode requires
+        # ``state_cache.dim0 >= batchSize``, where dim0 is one bank per
+        # request.  ``num_request_slots`` comes from the request pool, which is
+        # sized for the *real* request count; a captured graph, however,
+        # replays with a batch padded up to the graph's own max batch.  With
+        # attention TP > 1 that padded batch is a multiple of attn_tp and can
+        # exceed the request-pool rows, which the operator rejects at tiling
+        # time ("dim 0 should not be less than batchSize").  Size the banks for
+        # the larger of the two so a replay never asks for a bank that does not
+        # exist.
+        # Set SGLANG_GLM_CSA_RING_BANKS=pool to reproduce the original
+        # behaviour (banks follow the request pool only); used by the
+        # regression test that pins the compressor_v2 dim0 >= batchSize rule.
+        if os.environ.get("SGLANG_GLM_CSA_RING_BANKS", "").strip().lower() == "pool":
+            self.csa_num_request_slots = int(num_request_slots)
+        else:
+            self.csa_num_request_slots = max(
+                int(num_request_slots), _glm_csa_graph_batch_ceiling()
+            )
+        if self.csa_num_request_slots > int(num_request_slots):
+            # Visible once at startup: explains why the ring is larger than the
+            # request pool.  compressor_v2 needs one bank per padded graph row.
+            logger.info(
+                "GLM-CSA ring banks raised from %d (request pool) to %d "
+                "(graph batch ceiling) so compressor_v2 sees "
+                "state_cache.dim0 >= batchSize",
+                int(num_request_slots),
+                self.csa_num_request_slots,
+            )
         # Placeholders so ``super().__init__`` (which calls the overridden
         # ``get_kv_size_bytes``) can see the buffers before they exist.
         self.csa_state = []
@@ -265,11 +332,9 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
 
         ``block_size`` is ``page_size // ratio``: one token page's worth of
         compressed blocks is one key page.  The operator selects whole pages
-        and requires ``block_size`` to be a multiple of 16, so a block must know
-        its page and its row within it; that pair is exactly
-        ``[block // block_size, block % block_size]``, which
-        :meth:`indexer_block_table` derives from the same block ids the
-        compressor writes to.
+        and requires ``block_size`` to be a multiple of 16.  Its block table
+        holds page indices, so :meth:`indexer_block_table` maps the compressor's
+        block ids to the page that contains each block.
         """
         i = self._csa_index(layer_id)
         rows = self.csa_idx_comp_kv[i].shape[0]
@@ -282,15 +347,72 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             rows // block, block, 1, self.csa_index_head_dim
         )
 
-    def indexer_block_table(self, block_slots: torch.Tensor) -> torch.Tensor:
-        """A request's compressed blocks as the operator's ``block_table``.
+    def indexer_page_table(
+        self,
+        block_slots: torch.Tensor,
+        key_lens: Optional[torch.Tensor] = None,
+        *,
+        check_align: bool = False,
+    ) -> torch.Tensor:
+        """Map compressed blocks to the operator's key page indices.
 
-        ``block_slots``: ``[B]`` physical slot of each block's **last token**,
-        from the radix path.  Returns ``[1, B]`` int32 of compressed block ids;
-        the operator derives the page and the row inside it from this number.
+        ``block_slots`` is ``[N]`` (one request) or ``[B, N]`` (batched decode)
+        of each block's **last token** physical slot.  The block axis is
+        replaced by the page axis: one entry per ``indexer_block_size()``
+        compressed blocks.
+
+        ``check_align`` enables the page-alignment guard.  It performs a host
+        read, so the graph-captured paths leave it off; the eager call site
+        turns it on.  ``key_lens`` (optional) marks active rows so padded graph
+        rows are not checked.
+
+        ``lightning_indexer``'s ``PA_BSND`` block table indexes whole key
+        pages, exactly like the native ``_paged_sequence`` reference: it reads
+        ``key_view[block_table[b, i]]`` as ``block_size`` consecutive rows and
+        concatenates the pages before truncating to
+        ``actual_seq_lengths_key``.  It does **not** split an entry into
+        ``(page, row)``.  A compressed block id is therefore not a valid table
+        entry: with ``block_size = page_size // ratio`` it is ``block_size``
+        times larger than the page that contains it, so the operator reads far
+        past ``key_view`` (the observed MTE invalid-GM-address fault).
+
+        A physical token page produces exactly ``block_size`` consecutive
+        compressed blocks, so taking every ``block_size``-th block yields the
+        page of each logical page group while preserving order; the operator's
+        ``ceil(key_lens / block_size)`` page reads then cover exactly the
+        request's compressed history.  This requires the first block of every
+        request to start a page: a request whose prefix-cache hit begins inside
+        a page would otherwise read rows that precede its history.  The eager
+        path enables the check below; the graph path relies on the allocator
+        guarantee because a host read is not capture-safe.
         """
         block = block_slots // self.csa_ratio
-        return block.to(torch.int32).view(1, block_slots.shape[0])
+        block_size = self.indexer_block_size()
+        if check_align and block.numel():
+            first = block[..., 0] if block.dim() > 1 else block[0]
+            if key_lens is not None:
+                first = first[key_lens > 0]
+            if first.numel() and bool((first % block_size != 0).any()):
+                raise ValueError(
+                    "GLM-CSA indexer needs every request's first compressed "
+                    f"block to be page-aligned (block_size={block_size}); got "
+                    "a request whose first block starts inside a key page. "
+                    "This happens when a prefix-cache hit starts mid-page; "
+                    "use SGLANG_GLM_CSA_INDEXER_IMPL=eager or gather the "
+                    "request's compressed rows into a page-aligned buffer."
+                )
+        return (block[..., ::block_size] // block_size).to(torch.int32)
+
+    def indexer_block_table(
+        self, block_slots: torch.Tensor, *, check_align: bool = False
+    ) -> torch.Tensor:
+        """A single request's compressed blocks as ``[1, P]`` page indices.
+
+        ``check_align`` is off by default because this method is also called
+        from graph-captured verify paths; the eager path turns it on.
+        """
+        page = self.indexer_page_table(block_slots, check_align=check_align)
+        return page.view(1, page.shape[0])
 
     # ------------------------------------------------------------------
     # compressor state (fp32, per-request ring buffer — cache_mode=2)

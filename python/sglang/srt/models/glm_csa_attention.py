@@ -551,8 +551,10 @@ class GlmCsaIndexer(nn.Module):
         ``key_view``:    ``[num_pages, block_size, 1, D]`` indexer key; its
                          second axis is the operator's ``block_size``
                          (``page_size // ratio``, see ``indexer_block_size``).
-        ``block_table``: ``[1, num_blocks]`` compressed slots
-                         (``pool.indexer_block_table``).
+        ``block_table``: ``[1, num_pages]`` key page indices
+                         (``pool.indexer_block_table``).  The operator reads
+                         whole pages; ``key_lens`` is in compressed blocks, so
+                         it takes ``ceil(key_lens / block_size)`` pages.
         ``positions``:   ``[L]`` absolute position per query.
 
         Returns ``[L, index_topk]`` compressed slot ids, ``-1`` for unused
@@ -577,7 +579,9 @@ class GlmCsaIndexer(nn.Module):
         cu_seqlens_q = torch.arange(1, L + 1, dtype=torch.int32, device=x.device)
 
         # One batch entry per query row, so the single request's table repeats.
-        table = block_table.expand(L, num_blocks).contiguous()
+        # The table is page-indexed; its width is the request's page count, not
+        # its block count.
+        table = block_table.expand(L, block_table.shape[1]).contiguous()
 
         topk_idx = compressed_block_topk(
             query=q,
@@ -1224,6 +1228,14 @@ class GlmCsaAttention(nn.Module):
         #    so repeating each request's block table over its rows is all that
         #    is needed (dn == 1 for decode, i.e. no repeat).
         # ------------------------------------------------------------------
+        # Build a batched [B, num_pages] page table.  The operator's PA_BSND
+        # block table is page-indexed, not block-indexed; the pool helper maps
+        # compressed block ids to pages and collapses each block_size group.
+        # The page-table width (req_to_token.shape[1]) can be huge (full max
+        # context), so cap max_nblk at a fixed graph-friendly upper bound;
+        # rows past a request's key_len are masked by the operator via
+        # key_lens_per_query, and requests longer than the cap fall back to the
+        # eager path (the graph only serves short-enough batches).
         max_nblk_cap = int(
             os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")
         )
@@ -1234,10 +1246,11 @@ class GlmCsaAttention(nn.Module):
             reqs[:, None].expand(B, max_nblk),
             block_end.clamp(min=0, max=req_to_token.shape[1] - 1).long(),
         ]                                                          # [B, N]
-        block_table = (comp_slots // ratio).to(torch.int32)        # [B, N]
+        # No host-side alignment check here: this path is graph-captured.
+        block_table = pool.indexer_page_table(comp_slots)          # [B, P]
         block_table_q = block_table[:, None, :].expand(
-            B, dn, max_nblk
-        ).reshape(T, max_nblk)                                     # [T, N]
+            B, dn, block_table.shape[1]
+        ).reshape(T, block_table.shape[1])                         # [T, P]
 
         comp_idx = self.indexer.forward_npu(
             x=x,
@@ -1462,7 +1475,7 @@ class GlmCsaAttention(nn.Module):
                 block_table=(
                     None
                     if indexer_key_view is None
-                    else pool.indexer_block_table(comp_slots)
+                    else pool.indexer_block_table(comp_slots, check_align=True)
                 ),
                 prefix_len=prefix_len,
             )
