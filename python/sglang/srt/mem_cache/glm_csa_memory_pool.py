@@ -24,6 +24,8 @@ the radix cache hands out; the raw state buffers (``state``) are addressed by
 
 from __future__ import annotations
 
+import logging
+import os
 from contextlib import nullcontext
 from typing import Optional
 
@@ -32,6 +34,8 @@ import torch
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
 from sglang.srt.runtime_context import get_spec
+
+logger = logging.getLogger(__name__)
 
 # The NPU ``lightning_indexer`` requires ``block_size`` (the key's second axis,
 # i.e. rows per key page) to be a multiple of 16 and within (0, 1024], and it
@@ -86,6 +90,41 @@ def _glm_csa_ring_size(ratio: int, coff: int, num_draft_tokens: int) -> int:
     ring = max(compressor_need, raw_need)
     # Round up to a multiple of ratio so the ring stays block-aligned.
     return -(-ring // ratio) * ratio
+
+
+def _glm_csa_graph_batch_ceiling() -> int:
+    """Largest *request* batch a captured graph can replay with.
+
+    ``compressor_v2`` requires ``state_cache.dim0 >= batchSize`` where dim0 is
+    the per-request bank count, and ``batchSize`` is the request batch of the
+    call.  A captured graph replays with a fixed, padded batch rather than the
+    live request count: ``get_batch_sizes_to_capture`` rounds the request pool
+    up to a multiple of the attention-TP width, so with attn_tp=8 and a pool of
+    4 requests the graph runs batch 8.
+
+    Only the decode/verify capture is relevant.  The prefill capture is
+    token-bucketed (thousands of tokens), and ``--disable-prefill-cuda-graph``
+    or a token bound there says nothing about the request batch this operator
+    sees.  Falls back to 0 (no constraint) when the config is unavailable.
+    """
+    ceiling = 0
+    try:
+        from sglang.srt.runtime_context import get_exec, get_schedule
+
+        cuda_graph_config = getattr(get_exec().graph, "cuda_graph_config", None)
+        cfg = getattr(cuda_graph_config, "decode", None)
+        max_bs = getattr(cfg, "max_bs", None) if cfg is not None else None
+        if max_bs:
+            ceiling = int(max_bs)
+        # The scheduler may admit more concurrent requests than the largest
+        # captured batch; those fall back to eager, but a bank must still
+        # exist for every live request.
+        max_running = getattr(get_schedule(), "max_running_requests", None)
+        if max_running:
+            ceiling = max(ceiling, int(max_running))
+    except Exception:  # noqa: BLE001 - sizing must never break pool init
+        return 0
+    return ceiling
 
 
 class GlmCsaTokenToKVPool(HybridLinearKVPool):
@@ -162,7 +201,35 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         )
         if num_request_slots <= 0:
             num_request_slots = 1
-        self.csa_num_request_slots = int(num_request_slots)
+        # ``compressor_v2`` in RING_BUFFER mode requires
+        # ``state_cache.dim0 >= batchSize``, where dim0 is one bank per
+        # request.  ``num_request_slots`` comes from the request pool, which is
+        # sized for the *real* request count; a captured graph, however,
+        # replays with a batch padded up to the graph's own max batch.  With
+        # attention TP > 1 that padded batch is a multiple of attn_tp and can
+        # exceed the request-pool rows, which the operator rejects at tiling
+        # time ("dim 0 should not be less than batchSize").  Size the banks for
+        # the larger of the two so a replay never asks for a bank that does not
+        # exist.
+        # Set SGLANG_GLM_CSA_RING_BANKS=pool to reproduce the original
+        # behaviour (banks follow the request pool only); used by the
+        # regression test that pins the compressor_v2 dim0 >= batchSize rule.
+        if os.environ.get("SGLANG_GLM_CSA_RING_BANKS", "").strip().lower() == "pool":
+            self.csa_num_request_slots = int(num_request_slots)
+        else:
+            self.csa_num_request_slots = max(
+                int(num_request_slots), _glm_csa_graph_batch_ceiling()
+            )
+        if self.csa_num_request_slots > int(num_request_slots):
+            # Visible once at startup: explains why the ring is larger than the
+            # request pool.  compressor_v2 needs one bank per padded graph row.
+            logger.info(
+                "GLM-CSA ring banks raised from %d (request pool) to %d "
+                "(graph batch ceiling) so compressor_v2 sees "
+                "state_cache.dim0 >= batchSize",
+                int(num_request_slots),
+                self.csa_num_request_slots,
+            )
         # Placeholders so ``super().__init__`` (which calls the overridden
         # ``get_kv_size_bytes``) can see the buffers before they exist.
         self.csa_state = []
