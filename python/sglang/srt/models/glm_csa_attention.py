@@ -83,6 +83,31 @@ def _indexer_impl() -> str:
     return impl
 
 
+_COMPRESSOR_IMPL_ENV = "SGLANG_GLM_CSA_COMPRESSOR_IMPL"
+# ``compressor_v2`` (default) uses the fused ops-transformer operator; ``eager``
+# is the plain PyTorch reference (no graph capture).
+_COMPRESSOR_IMPLS = ("compressor_v2", "eager")
+
+
+def _compressor_impl() -> str:
+    """Selected compressor implementation from ``SGLANG_GLM_CSA_COMPRESSOR_IMPL``.
+
+    * ``compressor_v2`` (default) -- the fused ops-transformer operator; required
+      for the decode / verify graph paths.
+    * ``eager`` -- the PyTorch reference, for numerical alignment and for
+      environments without the operator.  It uses host-side per-request loops,
+      so the graph fast paths are disabled.
+    """
+    impl = os.environ.get(_COMPRESSOR_IMPL_ENV, "").strip().lower() or "compressor_v2"
+    if impl not in _COMPRESSOR_IMPLS:
+        print_info_once(
+            f"GLM-CSA: unknown {_COMPRESSOR_IMPL_ENV}={impl!r}; expected one of "
+            f"{_COMPRESSOR_IMPLS}, falling back to 'compressor_v2'"
+        )
+        return "compressor_v2"
+    return impl
+
+
 class GlmCsaCompressor(nn.Module):
     """Ratio-2 overlap compressor.
 
@@ -205,6 +230,47 @@ class GlmCsaCompressor(nn.Module):
         self._ensure_bf16_weights()
         return self.wkv.weight, self.wgate.weight
 
+    def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Eager ``wkv`` / ``wgate`` projections, ``[T, coff*D]`` each."""
+        wkv, wgate = self.op_weights()
+        x = x.to(wkv.dtype)
+        kv = torch.nn.functional.linear(x, wkv)
+        score = torch.nn.functional.linear(x, wgate)
+        return kv, score
+
+    def compress_blocks(
+        self,
+        kv: torch.Tensor,
+        score: torch.Tensor,
+        prev_first_kv: Optional[torch.Tensor],
+        prev_first_score: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Eager ratio-2 overlap compression of ``nb`` complete blocks.
+
+        ``kv`` / ``score``: ``[nb, ratio, coff*D]`` fp32 state rows.  The
+        previous block's first half is taken from the in-``kv`` shift, or from
+        ``prev_first_*`` for the first block when it continues a cached prefix.
+        Returns ``[nb, D]`` in the pool dtype.
+        """
+        ratio = self.compress_ratio
+        dim = self.head_dim
+        nb = kv.shape[0]
+        score = score.float() + self.ape.unsqueeze(0)
+
+        first_kv = kv.new_zeros((nb, ratio, dim))
+        first_score = score.new_full((nb, ratio, dim), float("-inf"))
+        if nb > 1:
+            first_kv[1:] = kv[:-1, :, :dim]
+            first_score[1:] = score[:-1, :, :dim]
+        if prev_first_kv is not None:
+            first_kv[0] = prev_first_kv[..., :dim]
+            first_score[0] = prev_first_score[..., :dim] + self.ape[:, :dim]
+
+        kv_t = torch.cat([first_kv, kv[..., dim:]], dim=1)
+        sc_t = torch.cat([first_score, score[..., dim:]], dim=1)
+        comp = (kv_t * sc_t.softmax(dim=1)).sum(dim=1)
+        return self.norm(comp.to(kv.dtype))
+
     def raw_window(self, kv_full: torch.Tensor) -> torch.Tensor:
         """Normalised second half of the ``wkv`` projection (the raw-window KV).
 
@@ -276,14 +342,9 @@ class GlmCsaIndexer(nn.Module):
                 index_head_dim=self.head_dim, dtype=torch.bfloat16
             )
             if reason is None and impl == "eager":
+                # ``SGLANG_GLM_CSA_INDEXER_IMPL=eager`` is the single switch for
+                # forcing the reference top-k; there is no separate kill switch.
                 reason = f"{_INDEXER_IMPL_ENV}=eager"
-            elif reason is None and os.environ.get(
-                # An escape hatch for A/B-ing the fused path against the eager
-                # one on the same checkpoint, and for unblocking a run if the
-                # operator misbehaves on a given CANN build.
-                "SGLANG_GLM_CSA_DISABLE_NPU_INDEXER", ""
-            ).strip() not in ("", "0"):
-                reason = "SGLANG_GLM_CSA_DISABLE_NPU_INDEXER is set"
             self._use_npu_indexer = reason is None
             if reason is not None:
                 print_info_once(
@@ -757,6 +818,11 @@ class GlmCsaAttention(nn.Module):
         writes the per-token projections used by the raw window and by future
         prefix-cache hits.
         """
+        if _compressor_impl() == "eager":
+            self._compress_and_scatter_eager(
+                x, pool, req_to_token, rp, cu_seqlens, seqused, start_pos
+            )
+            return
         if _compressor_v2 is None:
             raise RuntimeError(
                 "GLM-CSA needs the ops-transformer compressor_v2 operator; "
@@ -824,6 +890,95 @@ class GlmCsaAttention(nn.Module):
             comp.shape[0],
         )
         self._scatter_comp(pool, comp, idx_comp, row_to_slot)
+
+    def _compress_and_scatter_eager(
+        self,
+        x: torch.Tensor,
+        pool: GlmCsaTokenToKVPool,
+        req_to_token: torch.Tensor,
+        rp: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        seqused: torch.Tensor,
+        start_pos: torch.Tensor,
+    ) -> None:
+        """PyTorch reference for the fused compressor (``COMPRESSOR_IMPL=eager``).
+
+        Writes the same slot-addressed fp32 state rows and the same compressed
+        blocks as ``compressor_v2``.  It walks the batch on the host, so it is
+        only used outside graph capture.
+        """
+        ratio = self.compress_ratio
+        C = pool.csa_block_size
+        li = pool.csa_index(self.layer_id)
+        kv, sc = self.compressor.project(x)
+        ikv, isc = self.indexer.compressor.project(x)
+        kv = kv.float()
+        sc = sc.float()
+        ikv = ikv.float()
+        isc = isc.float()
+
+        offset = 0
+        for i in range(len(seqused)):
+            n = int(seqused[i])
+            sp = int(start_pos[i])
+            if n <= 0:
+                continue
+            if sp < 0:
+                # DP padding ghost: one token, no cache, no state write.
+                offset += n
+                continue
+
+            slots = req_to_token[rp[i], sp : sp + n].to(torch.long)
+            rows = torch.cat([kv[offset : offset + n], sc[offset : offset + n]], dim=-1)
+            irows = torch.cat(
+                [ikv[offset : offset + n], isc[offset : offset + n]], dim=-1
+            )
+            pool.csa_state[li][slots + C] = rows
+            pool.csa_idx_state[li][slots + C] = irows
+            offset += n
+
+            b_start = sp // ratio
+            b_end = (sp + n) // ratio
+            if b_end <= b_start:
+                continue
+            nb = b_end - b_start
+            pos_start = b_start * ratio
+            block_slots = req_to_token[
+                rp[i], pos_start : b_end * ratio
+            ].to(torch.long)
+            block_rows = pool.csa_state[li][block_slots + C]
+            kv_b = block_rows[:, : 2 * self.head_dim].view(nb, ratio, -1)
+            sc_b = block_rows[:, 2 * self.head_dim :].view(nb, ratio, -1)
+
+            if b_start > 0:
+                prev_slots = req_to_token[
+                    rp[i], pos_start - ratio : pos_start
+                ].to(torch.long)
+                prev_rows = pool.csa_state[li][prev_slots + C]
+                prev_kv = prev_rows[:, : 2 * self.head_dim]
+                prev_sc = prev_rows[:, 2 * self.head_dim :]
+            else:
+                prev_kv = prev_sc = None
+            comp = self.compressor.compress_blocks(kv_b, sc_b, prev_kv, prev_sc)
+
+            iblock_rows = pool.csa_idx_state[li][block_slots + C]
+            ikv_b = iblock_rows[:, : 2 * self.indexer.head_dim].view(nb, ratio, -1)
+            isc_b = iblock_rows[:, 2 * self.indexer.head_dim :].view(nb, ratio, -1)
+            if b_start > 0:
+                iprev_rows = pool.csa_idx_state[li][prev_slots + C]
+                iprev_kv = iprev_rows[:, : 2 * self.indexer.head_dim]
+                iprev_sc = iprev_rows[:, 2 * self.indexer.head_dim :]
+            else:
+                iprev_kv = iprev_sc = None
+            idx_comp = self.indexer.compressor.compress_blocks(
+                ikv_b, isc_b, iprev_kv, iprev_sc
+            )
+
+            comp_slots = req_to_token[
+                rp[i],
+                (b_start + 1) * ratio - 1 : b_end * ratio : ratio,
+            ].to(torch.long)
+            pool.set_csa_comp(self.layer_id, comp_slots, comp, idx_comp)
 
     def _row_to_slot(
         self,
@@ -1303,6 +1458,9 @@ class GlmCsaAttention(nn.Module):
         if (
             getattr(forward_batch, "can_run_decode_cuda_graph", False)
             and sfa_available()
+            # The eager compressor walks the batch on the host, which is not
+            # replayable inside a captured graph.
+            and _compressor_impl() == "compressor_v2"
         ):
             if forward_batch.forward_mode.is_decode():
                 return self._forward_decode_graph(
