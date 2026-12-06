@@ -2996,6 +2996,7 @@ class KVCacheConfigurator:
             extra_args.update(
                 glm_csa_index_head_dim=int(text_config.index_head_dim),
                 glm_csa_ratio=int(getattr(text_config, "compress_ratio", 2)),
+                num_request_slots=req_to_token_pool.req_to_token.shape[0],
             )
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool

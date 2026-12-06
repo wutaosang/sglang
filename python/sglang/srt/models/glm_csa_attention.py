@@ -1,10 +1,12 @@
 """CSA attention for GLM-CSA (g123) on the SGLang runtime.
 
 The full-attention layers of GLM-CSA use a learned ratio-2 compressor plus a
-small raw window.  The KV state is stored in the paged pool
+small raw window.  The compressed KV is stored in the paged pool
 (:class:`GlmCsaTokenToKVPool`), addressed by the same physical slots the radix
-tree hands out, so a cached prefix carries both its raw tokens and its
-compressed blocks across a prefix-cache hit.
+tree hands out, so a cached prefix carries its compressed blocks across a
+prefix-cache hit.  The per-token raw ``wkv`` / ``wgate`` projections live in a
+per-request ring buffer (``cache_mode=2``) that only keeps the recent
+``ring_size`` tokens — the raw window never reads beyond that.
 """
 
 from __future__ import annotations
@@ -756,6 +758,63 @@ class GlmCsaAttention(nn.Module):
         local = abs_idx - raw_cache_start
         return torch.where(valid, local, torch.full_like(local, -1)).long()
 
+    def _raw_window_by_query(
+        self,
+        pool,
+        req_pool_idx: torch.Tensor,
+        positions: torch.Tensor,
+    ):
+        """Gather each query's own raw window from the per-request ring.
+
+        Returns ``(raw_kv_full, raw_idx)`` where ``raw_kv_full`` is
+        ``[L * raw_width, 2*coff*D]`` and ``raw_idx`` is ``[L, raw_width]`` of
+        local indices into it (-1 where the lane is invisible).
+
+        Gathering one contiguous run covering every query's window would be
+        ``O(chunk)``, and mapping those absolute positions through
+        ``pos % ring_size`` collapses them onto the handful of rows the ring
+        holds.  Taking each query's window separately keeps the gather at
+        ``L * raw_width`` rows, all of which are live by construction.
+        """
+        ratio = self.compress_ratio
+        width = self.raw_width
+        j = torch.arange(width, device=positions.device)
+        b_visible = (positions + 1) // ratio
+        raw_start = torch.where(
+            b_visible == 0,
+            torch.zeros_like(positions),
+            ratio * (b_visible - 1),
+        )
+        abs_idx = raw_start[:, None] + j[None, :]                 # [L, W]
+        visible = abs_idx <= positions[:, None]                   # [L, W]
+        # Accept either a python int (eager per-request loop) or a tensor.
+        if not torch.is_tensor(req_pool_idx):
+            req_pool_idx = torch.full(
+                (positions.shape[0],),
+                int(req_pool_idx),
+                dtype=torch.long,
+                device=positions.device,
+            )
+        raw_kv_full = pool.get_csa_raw_by_pos(
+            self.layer_id,
+            req_pool_idx[:, None].expand_as(abs_idx),
+            abs_idx,
+            visible,
+        )                                                         # [L, W, 2*coff*D]
+        raw_kv_full = raw_kv_full.reshape(
+            positions.shape[0] * width, -1
+        )                                                         # [L*W, 2*coff*D]
+        # Each query owns a contiguous `width`-long slice of the gather.
+        local = (
+            torch.arange(positions.shape[0], device=positions.device)[:, None]
+            * width
+            + j[None, :]
+        )
+        raw_idx = torch.where(
+            visible, local, torch.full_like(local, -1)
+        ).long()
+        return raw_kv_full, raw_idx
+
     def _attend(
         self,
         q: torch.Tensor,
@@ -814,9 +873,9 @@ class GlmCsaAttention(nn.Module):
     ) -> None:
         """Run the fused compressor for main + indexer and scatter the rows.
 
-        ``state_cache`` is the slot-addressed pool buffer, so the operator also
-        writes the per-token projections used by the raw window and by future
-        prefix-cache hits.
+        ``state_cache`` is the per-request ring buffer (``cache_mode=2``): the
+        operator writes per-token projections into each request's ring, where
+        the raw window reads them back within the ring's recent window.
         """
         if _compressor_impl() == "eager":
             self._compress_and_scatter_eager(
@@ -829,7 +888,6 @@ class GlmCsaAttention(nn.Module):
                 "build/install cann_ops_transformer_glmcsa first"
             )
         ratio = self.compress_ratio
-        C = pool.csa_block_size
         # DP attention pads every rank to the same batch shape, so padded rows
         # arrive as ghost requests: seq_len == 0 but one decode token, hence
         # ``start_pos == -1``.  They own no cache; zero their window so the
@@ -838,14 +896,10 @@ class GlmCsaAttention(nn.Module):
         ghost = start_pos < 0
         seqused = torch.where(ghost, torch.zeros_like(seqused), seqused)
         start_pos = torch.where(ghost, torch.zeros_like(start_pos), start_pos)
-        # DSV4/4.1 uses a request-scoped ring (cache_mode=2).  GLM-CSA instead
-        # keeps the state slot-addressed (cache_mode=1): its attention needs the
-        # per-token raw ``wkv`` projection for the raw window, the fused op does
-        # not emit it, and the same buffer therefore has to serve both the
-        # compressor state and the raw window while following radix slots.
-        # cache_mode=1 block table: logical block -> physical page.  Block id 0
-        # is the operator's "unallocated" sentinel, hence the +1.
-        block_table = (req_to_token[rp][:, ::C] // C + 1).to(torch.int32).contiguous()
+        # cache_mode=2 (RING_BUFFER): the cycle table is simply the request
+        # pool indices — one bank id per request.  The in-bank offset comes
+        # from ``start_pos % ring_size`` inside the operator.
+        cycle_table = rp.to(torch.int32).contiguous()
 
         wkv, wgate = self.compressor.op_weights()
         comp = _compressor_v2(
@@ -855,12 +909,12 @@ class GlmCsaAttention(nn.Module):
             pool.get_csa_state_view(self.layer_id),
             ratio,
             ape=self.compressor.ape,
-            state_block_table=block_table,
+            state_block_table=cycle_table,
             cu_seqlens=cu_seqlens,
             seqused=seqused,
             start_pos=start_pos,
             coff=self.compressor.coff,
-            cache_mode=1,
+            cache_mode=2,
         )
         comp = self.compressor.norm(comp)
 
@@ -872,12 +926,12 @@ class GlmCsaAttention(nn.Module):
             pool.get_csa_idx_state_view(self.layer_id),
             ratio,
             ape=self.indexer.compressor.ape,
-            state_block_table=block_table,
+            state_block_table=cycle_table,
             cu_seqlens=cu_seqlens,
             seqused=seqused,
             start_pos=start_pos,
             coff=self.indexer.compressor.coff,
-            cache_mode=1,
+            cache_mode=2,
         )
         idx_comp = self.indexer.compressor.norm(idx_comp)
 
@@ -903,12 +957,18 @@ class GlmCsaAttention(nn.Module):
     ) -> None:
         """PyTorch reference for the fused compressor (``COMPRESSOR_IMPL=eager``).
 
-        Writes the same slot-addressed fp32 state rows and the same compressed
+        Writes the same ring-addressed fp32 state rows and the same compressed
         blocks as ``compressor_v2``.  It walks the batch on the host, so it is
         only used outside graph capture.
+
+        Ordering matters: the overlap tail is read from the ring *before* this
+        chunk's rows are written.  A chunk longer than the ring wraps over its
+        own earlier rows, so writing first would overwrite the very tail the
+        first block needs.  The block's own rows are sliced from the
+        projections computed above rather than read back from the ring, for the
+        same reason.
         """
         ratio = self.compress_ratio
-        C = pool.csa_block_size
         li = pool.csa_index(self.layer_id)
         kv, sc = self.compressor.project(x)
         ikv, isc = self.indexer.compressor.project(x)
@@ -928,57 +988,69 @@ class GlmCsaAttention(nn.Module):
                 offset += n
                 continue
 
-            slots = req_to_token[rp[i], sp : sp + n].to(torch.long)
+            rpi = rp[i]
+            b_start = sp // ratio
+            b_end = (sp + n) // ratio
+            nb = b_end - b_start
+            pos_start = b_start * ratio
+
+            # Overlap tail of the block before this chunk's first one, read
+            # before the ring is written (see the docstring).
+            if nb > 0 and b_start > 0:
+                prev_positions = torch.arange(
+                    pos_start - ratio, pos_start, device=x.device
+                )
+                prev_loc = pool.csa_state_loc(
+                    torch.full_like(prev_positions, rpi), prev_positions
+                )
+                prev_rows = pool.csa_state[li][prev_loc]
+                prev_kv = prev_rows[:, : 2 * self.head_dim]
+                prev_sc = prev_rows[:, 2 * self.head_dim :]
+                iprev_rows = pool.csa_idx_state[li][prev_loc]
+                iprev_kv = iprev_rows[:, : 2 * self.indexer.head_dim]
+                iprev_sc = iprev_rows[:, 2 * self.indexer.head_dim :]
+            else:
+                prev_kv = prev_sc = iprev_kv = iprev_sc = None
+
+            # Now publish this chunk's projections into the ring.
+            positions = torch.arange(sp, sp + n, device=x.device)
+            state_loc = pool.csa_state_loc(
+                torch.full_like(positions, rpi), positions
+            )
             rows = torch.cat([kv[offset : offset + n], sc[offset : offset + n]], dim=-1)
             irows = torch.cat(
                 [ikv[offset : offset + n], isc[offset : offset + n]], dim=-1
             )
-            pool.csa_state[li][slots + C] = rows
-            pool.csa_idx_state[li][slots + C] = irows
-            offset += n
+            pool.csa_state[li][state_loc] = rows
+            pool.csa_idx_state[li][state_loc] = irows
 
-            b_start = sp // ratio
-            b_end = (sp + n) // ratio
-            if b_end <= b_start:
-                continue
-            nb = b_end - b_start
-            pos_start = b_start * ratio
-            block_slots = req_to_token[
-                rp[i], pos_start : b_end * ratio
-            ].to(torch.long)
-            block_rows = pool.csa_state[li][block_slots + C]
-            kv_b = block_rows[:, : 2 * self.head_dim].view(nb, ratio, -1)
-            sc_b = block_rows[:, 2 * self.head_dim :].view(nb, ratio, -1)
+            if nb > 0:
+                # Block rows come straight from this chunk.  The span
+                # [pos_start, b_end*ratio) always ends inside the chunk because
+                # b_end*ratio <= sp + n.
+                local_start = pos_start - sp
+                local_end = b_end * ratio - sp
+                sl = slice(offset + local_start, offset + local_end)
+                shape = (nb, ratio, -1)
+                kv_b = kv[sl].view(shape)
+                sc_b = sc[sl].view(shape)
+                idx_kv_b = ikv[sl].view(shape)
+                idx_sc_b = isc[sl].view(shape)
 
-            if b_start > 0:
-                prev_slots = req_to_token[
-                    rp[i], pos_start - ratio : pos_start
+                comp = self.compressor.compress_blocks(
+                    kv_b, sc_b, prev_kv, prev_sc
+                )
+                idx_comp = self.indexer.compressor.compress_blocks(
+                    idx_kv_b, idx_sc_b, iprev_kv, iprev_sc
+                )
+
+                comp_slots = req_to_token[
+                    rpi,
+                    (b_start + 1) * ratio - 1 : b_end * ratio : ratio,
                 ].to(torch.long)
-                prev_rows = pool.csa_state[li][prev_slots + C]
-                prev_kv = prev_rows[:, : 2 * self.head_dim]
-                prev_sc = prev_rows[:, 2 * self.head_dim :]
-            else:
-                prev_kv = prev_sc = None
-            comp = self.compressor.compress_blocks(kv_b, sc_b, prev_kv, prev_sc)
+                pool.set_csa_comp(self.layer_id, comp_slots, comp, idx_comp)
 
-            iblock_rows = pool.csa_idx_state[li][block_slots + C]
-            ikv_b = iblock_rows[:, : 2 * self.indexer.head_dim].view(nb, ratio, -1)
-            isc_b = iblock_rows[:, 2 * self.indexer.head_dim :].view(nb, ratio, -1)
-            if b_start > 0:
-                iprev_rows = pool.csa_idx_state[li][prev_slots + C]
-                iprev_kv = iprev_rows[:, : 2 * self.indexer.head_dim]
-                iprev_sc = iprev_rows[:, 2 * self.indexer.head_dim :]
-            else:
-                iprev_kv = iprev_sc = None
-            idx_comp = self.indexer.compressor.compress_blocks(
-                ikv_b, isc_b, iprev_kv, iprev_sc
-            )
-
-            comp_slots = req_to_token[
-                rp[i],
-                (b_start + 1) * ratio - 1 : b_end * ratio : ratio,
-            ].to(torch.long)
-            pool.set_csa_comp(self.layer_id, comp_slots, comp, idx_comp)
+            offset += n
 
     def _row_to_slot(
         self,
@@ -1091,7 +1163,7 @@ class GlmCsaAttention(nn.Module):
         )
 
         # ------------------------------------------------------------------
-        # 2. Raw window: batched paged gather (raw_width = 2*ratio-1, fixed)
+        # 2. Raw window: batched ring gather (raw_width = 2*ratio-1, fixed)
         # ------------------------------------------------------------------
         raw_width = self.raw_width  # 3 for ratio=2
         # prefix_len = seq_len - 1; b_visible = (prefix+1)//ratio = seq_len//ratio
@@ -1104,11 +1176,12 @@ class GlmCsaAttention(nn.Module):
         j_raw = torch.arange(raw_width, device=device)                  # [W]
         raw_abs = raw_cache_start[:, None] + j_raw[None, :]             # [B, W]
         raw_valid = raw_abs < seq_lens[:, None]                         # [B, W]
-        raw_slots = req_to_token[
-            reqs[:, None], raw_abs.clamp(min=0).long()
-        ]                                                               # [B, W]
-        raw_kv_full = pool.get_csa_raw_slots(
-            self.layer_id, raw_slots, raw_valid
+        # Ring-addressed gather: (req_pool_idx, position) → ring row.
+        raw_kv_full = pool.get_csa_raw_by_pos(
+            self.layer_id,
+            reqs[:, None].expand(B, raw_width),
+            raw_abs,
+            raw_valid,
         )                                                               # [B, W, 2*coff*D]
         raw_kv = self.compressor.raw_window(raw_kv_full)                # [B, W, D]
 
@@ -1295,17 +1368,10 @@ class GlmCsaAttention(nn.Module):
             full_len_i = full_lens[i:i + 1]                       # [1] device
             seq_len_i = seq_lens[i:i + 1]                         # [1] device
             rp_i = reqs[i:i + 1]                                  # [1] device
-            j_seq = torch.arange(
-                max_raw_cap, device=device
-            )                                                     # [max_raw_cap]
-            seq_valid = j_seq < full_len_i                        # [max_raw_cap]
-            # Broadcasted gather: rp_i [1] x j_seq [max_raw_cap] -> [max_raw_cap]
-            seq_slots = req_to_token[
-                rp_i.expand(max_raw_cap),
-                j_seq.clamp(max=req_to_token.shape[1] - 1),
-            ]                                                     # [max_raw_cap]
 
             # ---- raw window (variable length -> fixed cap + mask) ----
+            # Ring-addressed: gather by (req_pool_idx, absolute_position)
+            # directly from the per-request ring, no paged slot gather needed.
             prefix_len_i = seq_len_i                              # [1] device
             b_visible = (prefix_len_i + 1) // ratio               # [1] device
             raw_cache_start = torch.where(
@@ -1319,13 +1385,17 @@ class GlmCsaAttention(nn.Module):
                 torch.zeros_like(full_len_i),
             )                                                     # [1] device
             raw_len_cap = torch.clamp(raw_len, max=max_raw_cap)   # [1] device
-            # gather raw rows from the capped sequence slots
             raw_j = torch.arange(max_raw_cap, device=device)      # [max_raw_cap]
             raw_take = raw_j < raw_len_cap                        # [max_raw_cap]
-            raw_slots_i = seq_slots[raw_j.clamp(max=max_raw_cap - 1)]
-            raw_valid_i = torch.logical_and(raw_take, seq_valid)  # [max_raw_cap]
-            raw_kv_full = pool.get_csa_raw_slots(
-                self.layer_id, raw_slots_i, raw_valid_i
+            raw_abs_i = (raw_cache_start + raw_j).clamp(min=0)    # [max_raw_cap]
+            raw_valid_i = torch.logical_and(
+                raw_take, raw_abs_i < full_len_i
+            )                                                     # [max_raw_cap]
+            raw_kv_full = pool.get_csa_raw_by_pos(
+                self.layer_id,
+                rp_i.expand(max_raw_cap),
+                raw_abs_i,
+                raw_valid_i,
             )                                                     # [max_raw_cap, 2*coff*D]
             raw_kv = self.compressor.raw_window(raw_kv_full)      # [max_raw_cap, D]
 
@@ -1571,20 +1641,11 @@ class GlmCsaAttention(nn.Module):
                 idx_comp = None
                 comp_slots = slots[:0]
 
-            # Raw window: the queries in this request need tokens from the
-            # first query's window start to the end of the sequence.
-            b_visible = (prefix_len + 1) // self.compress_ratio
-            raw_cache_start = (
-                0
-                if b_visible == 0
-                else self.compress_ratio * (b_visible - 1)
-            )
-            raw_kv_full = pool.get_csa_raw(
-                self.layer_id, slots[raw_cache_start:total_len]
-            )
+            # Raw window: gathered per query from the ring.  ``raw_idx`` is a
+            # local offset into that gather, so the run it indexes is sized by
+            # the window (L * raw_width), not by the chunk length.
+            raw_kv_full, raw_idx = self._raw_window_by_query(pool, rp, pos_i)
             raw_kv = self.compressor.raw_window(raw_kv_full)
-
-            raw_idx = self._raw_window_indices(pos_i, raw_cache_start)
             comp_idx = self.indexer(
                 x_i,
                 q_lora_i,
