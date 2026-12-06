@@ -26,6 +26,23 @@ import torch
 
 _DEFAULT_ROOT = "/mnt/share/z00890001/codeagent/opentile"
 
+# ``opentile`` (default) uses the OpenTileAgent SFA operators; ``eager`` forces
+# the reference ``GlmCsaAttention._attend`` path.
+_SFA_IMPL_ENV = "SGLANG_GLM_CSA_SFA_IMPL"
+_SFA_IMPLS = ("opentile", "eager")
+
+
+def _sfa_impl() -> str:
+    """Selected SFA implementation from ``SGLANG_GLM_CSA_SFA_IMPL``."""
+    impl = os.environ.get(_SFA_IMPL_ENV, "").strip().lower() or "opentile"
+    if impl not in _SFA_IMPLS:
+        print(
+            f"GLM-CSA: unknown {_SFA_IMPL_ENV}={impl!r}; expected one of "
+            f"{_SFA_IMPLS}, falling back to 'opentile'"
+        )
+        return "opentile"
+    return impl
+
 
 def _load_ops():
     """Import the prefill/decode entry points, or ``(None, None)``."""
@@ -56,7 +73,7 @@ def sfa_available() -> bool:
     The decode operator is the one used for token generation; prefill is
     optional (the eager ``_attend`` path covers it).
     """
-    if os.environ.get("SGLANG_GLM_CSA_DISABLE_SFA", "").strip() not in ("", "0"):
+    if _sfa_impl() == "eager":
         return False
     return _DECODE is not None
 

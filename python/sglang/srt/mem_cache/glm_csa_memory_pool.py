@@ -56,7 +56,7 @@ def indexer_block_size(page_size: int, ratio: int) -> int:
             f"blocks per key page; page_size={page_size} with ratio={ratio} gives "
             f"{blocks_per_page}. Raise --page-size to at least "
             f"{INDEXER_MIN_BLOCK * ratio}, or set "
-            "SGLANG_GLM_CSA_DISABLE_NPU_INDEXER=1 to use the eager top-k."
+            "SGLANG_GLM_CSA_INDEXER_IMPL=eager to use the eager top-k."
         )
     if blocks_per_page > INDEXER_MAX_BLOCK:
         raise ValueError(
