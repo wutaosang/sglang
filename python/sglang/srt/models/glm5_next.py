@@ -54,6 +54,7 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import post_experts_output_is_complete
@@ -167,6 +168,22 @@ def swiglu_clamped(y: torch.Tensor, limit: float):
     gate = torch.clamp(gate, max=limit)
     up = torch.clamp(up, min=-limit, max=limit)
     return F.silu(gate) * up
+
+
+def _dense_mlp_parallel_group() -> str:
+    """The group a dense layer's MLP shards over.
+
+    Under attention DP the full TP group spans every DP replica, so sharding a
+    dense MLP over it makes all replicas gather each other's tokens. The
+    attention-TP group keeps the dense layers inside one replica, which is the
+    proven NPU layout (the same option Kimi-K3 uses). ``replicated`` still wins
+    when the FFN is fully data-parallel.
+    """
+    if is_dense_ffn_fully_dp():
+        return "replicated"
+    if get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled():
+        return "attn_tp"
+    return "tp"
 
 
 class Glm5NextVisionMLP(GlmOcrVisionMLP):
@@ -850,7 +867,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 reduce_results=False,
             )
         else:
-            mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
+            mlp_parallel_group = _dense_mlp_parallel_group()
             self.mlp = Glm5NextMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -930,6 +947,7 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = MHCState.facts() if mhc is None else mhc
         else:
             residual = PLAIN_RESIDUAL_OPS
+        sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
         return (
             declare_attn(
                 read=residual.attn_readout,
@@ -940,12 +958,20 @@ class Glm5NextDecoderLayer(nn.Module):
                 else SumGroup.ATTN_TP,
             ),
             declare_ffn(
-                sparse=cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn),
+                sparse=sparse,
                 next_layer_sparse=cls._is_layer_sparse(
                     config, layer_id + 1, is_nextn=False
                 ),
                 read=residual.ffn_readout,
                 update=residual.ffn_update,
+                # The dense MLP is built with this same group, so the boundary
+                # sums its partial output over that group instead of the full
+                # TP group (which would gather every DP replica's tokens).
+                dense_tp_size=(
+                    None
+                    if sparse
+                    else resolve_linear_parallel_group(_dense_mlp_parallel_group())[1]
+                ),
             ),
         )
 
