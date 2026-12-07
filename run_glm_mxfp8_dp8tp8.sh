@@ -5,6 +5,11 @@ sysctl -w vm.swappiness=0
 sysctl -w kernel.numa_balancing=0
 sysctl -w kernel.sched_migration_cost_ns=50000
 
+pkill -9 python
+pkill -9 sglang
+sleep 3
+
+
 NODE_IPS=(
     '141.61.141.22'
     '141.61.141.66'
@@ -19,6 +24,9 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
+#export HCCL_OP_EXPANSION_MODE="AIV"
+export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+export SGLANG_SET_CPU_AFFINITY=1
 
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
@@ -54,6 +62,7 @@ for i in "${!NODE_IPS[@]}"; do
             --node-rank ${i} \
             --tp-size 64 \
             --attn-dp-size ${DP_SIZE} \
+            --enable-dense-mlp-attn-tp \
             --moe-a2a-backend ascend_ops \
             --moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
             --attention-backend ascend \
