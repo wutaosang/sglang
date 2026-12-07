@@ -30,7 +30,6 @@ export SGLANG_SET_CPU_AFFINITY=1
 
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
-export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=4096
 
 LOCAL_HOST1=$(hostname -I | awk '{print $1}')
 LOCAL_HOST2=$(hostname -I | awk '{print $2}')
@@ -75,7 +74,7 @@ for i in "${!NODE_IPS[@]}"; do
             --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
             --cuda-graph-max-bs-decode $((PER_RANK_BS * ATTN_TP_SIZE)) \
             --speculative-algorithm NEXTN \
-            --speculative-num-steps 4 --speculative-eagle-topk 1 --speculative-num-draft-tokens $((VERIFY_TOKENS - 1)) \
+            --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
             --weight-loader-prefetch-checkpoints \
             --weight-loader-prefetch-num-threads 8 \
             --skip-server-warmup
