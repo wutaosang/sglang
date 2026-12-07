@@ -34,6 +34,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
+from sglang.srt.mem_cache.glm_csa_mxfp8 import mx_quant_rows
 from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
@@ -584,6 +585,31 @@ class GlmCsaAttnBackend:
         return torch.where(valid, local, torch.full_like(local, -1)).long()
 
     @staticmethod
+    def _write_raw_packed(
+        layer,
+        pool: GlmCsaTokenToKVPool,
+        req_pool_idx: torch.Tensor,
+        positions: torch.Tensor,
+        valid: torch.Tensor,
+    ) -> None:
+        """Refresh the persistent packed raw ring for ``positions`` (MXFP8).
+
+        Scheme A: after the compressor has published this forward's ``wkv``
+        rows into the fp32 ring, normalise and pack the raw half into the
+        packed raw ring, so the SFA operator reads packed rows directly instead
+        of re-deriving them each forward.  No-op on the bf16 path.
+        """
+        if not pool.csa_kv_mxfp8:
+            return
+        raw_full = pool.get_csa_raw_by_pos(
+            layer.layer_id, req_pool_idx, positions, valid
+        )                                                              # [..., 2*coff*D]
+        raw = layer.compressor.raw_window(raw_full)                    # [..., D] bf16
+        pool.write_csa_raw_packed(
+            layer.layer_id, req_pool_idx, positions, raw, valid
+        )
+
+    @staticmethod
     def raw_window_by_query(
         layer,
         pool,
@@ -1035,6 +1061,9 @@ class GlmCsaAttnBackend:
         block = row_to_slot // ratio
         dummy = pool.csa_comp_kv[i].shape[0] - 1
         block = torch.where(valid, block, torch.full_like(block, dummy))
+        # Pack the compressed rows for the MXFP8 cache before the write.
+        if pool.csa_kv_mxfp8:
+            comp = mx_quant_rows(comp, pool.csa_mx_block)
         # The operator leaves non-completed / padding rows uninitialised, so
         # mask them explicitly instead of multiplying: ``NaN * 0`` is still NaN.
         pool.csa_comp_kv[i].index_put_(
@@ -1148,13 +1177,27 @@ class GlmCsaAttnBackend:
         #    cache). The slot ids / validity / local indices are shared.
         # ------------------------------------------------------------------
         raw_width = meta.raw_width
-        raw_kv_full = pool.get_csa_raw_by_pos(
-            layer.layer_id,
-            meta.reqs_q[:, None].expand(T, raw_width),
-            meta.raw_abs,
-            meta.raw_valid,
-        )                                                          # [T, W, 2*coff*D]
-        raw_kv = layer.compressor.raw_window(raw_kv_full)          # [T, W, D]
+        reqs_q_raw = meta.reqs_q[:, None].expand(T, raw_width)     # [T, W]
+        # Refresh the persistent packed raw ring (no-op on the bf16 path).
+        GlmCsaAttnBackend._write_raw_packed(
+            layer, pool, reqs_q_raw, meta.raw_abs, meta.raw_valid
+        )
+        if pool.csa_kv_mxfp8:
+            # Read the packed rows the SFA operator consumes directly.
+            raw_kv = pool.get_csa_raw_packed_by_pos(
+                layer.layer_id,
+                reqs_q_raw,
+                meta.raw_abs,
+                meta.raw_valid,
+            )                                                      # [T, W, row] uint8
+        else:
+            raw_kv_full = pool.get_csa_raw_by_pos(
+                layer.layer_id,
+                reqs_q_raw,
+                meta.raw_abs,
+                meta.raw_valid,
+            )                                                      # [T, W, 2*coff*D]
+            raw_kv = layer.compressor.raw_window(raw_kv_full)      # [T, W, D]
 
         # ------------------------------------------------------------------
         # 3. Indexer (layer-dependent: reads this layer's key_view). The
@@ -1477,6 +1520,11 @@ class GlmCsaAttnBackend:
                     layer, pool, rp, pos_i
                 )
                 raw_kv = layer.compressor.raw_window(raw_kv_full)
+                if is_decode and pool.csa_kv_mxfp8:
+                    # Pack the per-query window for the decode SFA operator
+                    # (scheme A: post-compress packing).  The prefill SFA op
+                    # takes bf16 rows, and the eager ``attend`` path stays bf16.
+                    raw_kv = mx_quant_rows(raw_kv, pool.csa_mx_block)
 
             if comp_idx_all is not None:
                 # Already relative to this request's block table.
@@ -1514,6 +1562,16 @@ class GlmCsaAttnBackend:
                     )
                 sfa_lens.append(length)
             else:
+                # Eager ``attend`` is the bf16 reference path; dequantize the
+                # packed raw window so it sees the same bf16 rows as ``comp``
+                # (``get_csa_comp`` already returns bf16).  The loop path only
+                # packs when ``use_sfa``, so this is a safety net.
+                if raw_kv.dtype == torch.uint8:
+                    from sglang.srt.mem_cache.glm_csa_mxfp8 import mx_dequant_rows
+
+                    raw_kv = mx_dequant_rows(
+                        raw_kv, layer.head_dim, pool.csa_mx_block
+                    )
                 if comp_idx_all is not None:
                     comp_idx = torch.where(
                         comp_idx >= 0, comp_idx + raw_kv.shape[0], comp_idx

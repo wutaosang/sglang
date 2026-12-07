@@ -1866,9 +1866,14 @@ class KVCacheConfigurator:
         dsa_pool_class = self._resolve_kv_pool_class(
             kind="dsa", default=DSATokenToKVPool
         )
+        # GLM-CSA implements its own packed MXFP8 KV pool (glm_csa_memory_pool),
+        # so it does not need the in-tree block-scaled MHA/MLA pool seam.
+        _is_glm_csa_model = (
+            getattr(self.model_config.hf_config, "model_type", None) == "glm_csa"
+        )
         if (
             is_float4_e2m1fn_x2(self.kv_cache_dtype)
-            or self.kv_cache_dtype_str == "mxfp8"
+            or (self.kv_cache_dtype_str == "mxfp8" and not _is_glm_csa_model)
         ):
             reject_out_of_tree_path(
                 current_platform, subsystem="the block-scaled (fp4 / mxfp8) KV pool"
@@ -2997,6 +3002,10 @@ class KVCacheConfigurator:
                 glm_csa_index_head_dim=int(text_config.index_head_dim),
                 glm_csa_ratio=int(getattr(text_config, "compress_ratio", 2)),
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
+                # --kv-cache-dtype mxfp8: the compressed KV (and the persistent
+                # raw window) store packed uint8 rows; the indexer key cache is
+                # unaffected.
+                glm_csa_kv_mxfp8=self.kv_cache_dtype_str == "mxfp8",
             )
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool

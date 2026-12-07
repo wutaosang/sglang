@@ -27,11 +27,15 @@ from typing import Sequence
 import torch
 
 _DEFAULT_ROOT = "/mnt/share/z00890001/codeagent/opentile"
+# Directory holding the torch-native reference ops (``torch_native_sfa.py`` and
+# ``torch_native_sfa_mxfp8.py``) used by the ``native`` implementation.
+_DEFAULT_NATIVE_ROOT = "/mnt/share/chenxu/codes/hangzhou/glm_ops"
 
-# ``opentile`` (default) uses the OpenTileAgent SFA operators; ``eager`` forces
-# the reference ``GlmCsaAttention._attend`` path.
+# ``opentile`` (default) uses the OpenTileAgent SFA operators; ``native`` uses
+# the torch reference ops (bf16 or MXFP8, picked by the KV dtype); ``eager``
+# forces the reference ``GlmCsaAttention._attend`` path.
 _SFA_IMPL_ENV = "SGLANG_GLM_CSA_SFA_IMPL"
-_SFA_IMPLS = ("opentile", "eager")
+_SFA_IMPLS = ("opentile", "native", "eager")
 
 
 def _sfa_impl() -> str:
@@ -44,6 +48,28 @@ def _sfa_impl() -> str:
         )
         return "opentile"
     return impl
+
+
+def _load_native_ops():
+    """Import the torch-native ``sfa_native`` ops, or ``(None, None)``.
+
+    Returns ``(bf16_op, mxfp8_op)``.  The bf16 op has the ten-argument sglang
+    signature; the MXFP8 op takes the same arguments plus ``mx_block``.
+    """
+    root = Path(os.environ.get("SGLANG_GLM_CSA_SFA_NATIVE_DIR", _DEFAULT_NATIVE_ROOT))
+    if root.is_dir() and str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    bf16 = None
+    mxfp8 = None
+    try:
+        from torch_native_sfa import sfa_native as bf16  # noqa: F401
+    except Exception:
+        bf16 = None
+    try:
+        from torch_native_sfa_mxfp8 import sfa_native_mxfp8 as mxfp8  # noqa: F401
+    except Exception:
+        mxfp8 = None
+    return bf16, mxfp8
 
 
 def _load_ops():
@@ -66,18 +92,124 @@ def _load_ops():
     return prefill, decode
 
 
+def _load_opentile_mxfp8():
+    """Load the MXFP8 fused SFA CCE library once; return the op or ``None``
+    plus a reason.
+
+    The ``.so`` path comes from ``SGLANG_GLM_CSA_MXFP8_SO``.  On success the op
+    is registered as ``torch.ops.cce.mxfp8_sparse_flash_attention_tnd`` and
+    returns ``(out, lse)``.
+    """
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        return None, "not an NPU build"
+
+    path = os.environ.get("SGLANG_GLM_CSA_MXFP8_SO", "").strip()
+    if not path:
+        return None, "SGLANG_GLM_CSA_MXFP8_SO is not set"
+    if not os.path.isfile(path):
+        return None, f"{path} not found"
+    try:
+        torch.ops.load_library(path)
+    except Exception as exc:  # pragma: no cover - depends on the build
+        return None, f"failed to load {path}: {exc}"
+    if hasattr(torch.ops, "cce") and hasattr(
+        torch.ops.cce, "mxfp8_sparse_flash_attention_tnd"
+    ):
+        return torch.ops.cce.mxfp8_sparse_flash_attention_tnd, None
+    return None, f"{path} did not register torch.ops.cce.mxfp8_sparse_flash_attention_tnd"
+
+
 _PREFILL, _DECODE = _load_ops()
+_NATIVE_BF16, _NATIVE_MXFP8 = _load_native_ops()
+_OPENTILE_MXFP8, _OPENTILE_MXFP8_REASON = _load_opentile_mxfp8()
+
+print(
+    f"GLM-CSA SFA: impl={_sfa_impl()} "
+    f"bf16_decode={'ok' if _DECODE is not None else 'none'} "
+    f"prefill={'ok' if _PREFILL is not None else 'none'} "
+    f"native_bf16={'ok' if _NATIVE_BF16 is not None else 'none'} "
+    f"native_mxfp8={'ok' if _NATIVE_MXFP8 is not None else 'none'} "
+    f"fused_mxfp8={'ok' if _OPENTILE_MXFP8 is not None else _OPENTILE_MXFP8_REASON}",
+    flush=True,
+)
+
+# One-shot trace so a run confirms the packed MXFP8 fused op is actually used
+# instead of the bf16 / native fallbacks.  Printed once per process.
+_MXFP8_FUSED_LOGGED = False
+
+
+def _opentile_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
+                             blk_table, raw_idx, comp_idx, softmax_scale, attn_sink):
+    """Adapt the OpenTileAgent MXFP8 fused op to the sglang call convention.
+
+    Two differences from the sglang contract: the op requires a 3-D
+    ``comp_cache`` ``[num_pages, page_size, row]`` (the pool view is 4-D
+    ``[M, 1, 1, row]``), and it returns ``(out, lse)`` while callers expect a
+    single ``out``.  With ``page_size == 1`` the op's ``comp_idx // page_size``
+    equals the pool's block id, so the index semantics match unchanged.
+    """
+    if _OPENTILE_MXFP8 is None:
+        raise RuntimeError(
+            f"opentile MXFP8 SFA op unavailable: {_OPENTILE_MXFP8_REASON}"
+        )
+    if comp_cache.dim() == 4:
+        comp_cache = comp_cache.squeeze(-2)
+    # The fused op rejects any ``requires_grad`` input ("forward-only").  This
+    # path is not wrapped in ``no_grad`` (it runs under graph capture), so the
+    # tensors derived from nn.Parameters still track grad; detach them all at
+    # the boundary.
+    out, _lse = _OPENTILE_MXFP8(
+        q.detach(), cu_seqlens, req_indices, raw_window.detach(),
+        comp_cache, blk_table, raw_idx, comp_idx, float(softmax_scale),
+        None if attn_sink is None else attn_sink.detach(), 32,
+    )
+    return out
+
+
+def _native_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
+                     blk_table, raw_idx, comp_idx, softmax_scale, attn_sink):
+    """torch-native entry: pick bf16 or MXFP8 by the KV dtype.
+
+    ``comp_cache.dtype == uint8`` means the pool stored packed MXFP8 rows; any
+    other dtype is the bf16 path.  This mirrors the pool's dtype-as-contract
+    dispatch, so callers pass the tensors unchanged.
+    """
+    if comp_cache.dtype == torch.uint8:
+        if _NATIVE_MXFP8 is None:
+            raise RuntimeError(
+                "native SFA: packed MXFP8 KV needs torch_native_sfa_mxfp8; "
+                "set SGLANG_GLM_CSA_SFA_NATIVE_DIR to the glm_ops directory"
+            )
+        return _NATIVE_MXFP8(
+            q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+            raw_idx, comp_idx, float(softmax_scale), attn_sink,
+        )
+    if _NATIVE_BF16 is None:
+        raise RuntimeError(
+            "native SFA: torch_native_sfa unavailable; set "
+            "SGLANG_GLM_CSA_SFA_NATIVE_DIR to the glm_ops directory"
+        )
+    return _NATIVE_BF16(
+        q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+        raw_idx, comp_idx, float(softmax_scale), attn_sink,
+    )
 
 
 def sfa_available() -> bool:
-    """Whether the decode SFA operator imported successfully.
+    """Whether the selected decode SFA implementation is usable.
 
     The decode operator is the one used for token generation; prefill is
-    optional (the eager ``_attend`` path covers it).
+    optional (the eager ``_attend`` path covers it).  ``native`` needs the
+    torch-native bf16 op (the MXFP8 op is only required when the KV is packed).
+    ``opentile`` falls back to the MXFP8 fused op when the KV is packed and the
+    bf16 decode op is absent.
     """
-    if _sfa_impl() == "eager":
+    impl = _sfa_impl()
+    if impl == "eager":
         return False
-    return _DECODE is not None
+    if impl == "native":
+        return _NATIVE_BF16 is not None
+    return _DECODE is not None or _OPENTILE_MXFP8 is not None
 
 
 def sfa_prefill_available() -> bool:
@@ -96,7 +228,7 @@ def sfa_prefill_available() -> bool:
         "on",
     ):
         return False
-    return _PREFILL is not None and sfa_available()
+    return (_PREFILL is not None or _NATIVE_BF16 is not None) and sfa_available()
 
 
 def _cat_pad(tensors: Sequence[torch.Tensor], width: int, device) -> torch.Tensor:
@@ -148,11 +280,21 @@ def run_sfa(
     ``decode``:        pick the decode operator (one token per request) or the
                        prefill operator (variable-length rows).
     """
-    op = _DECODE if decode else _PREFILL
+    impl = _sfa_impl()
+    if impl == "native":
+        op = _native_dispatch
+    elif impl == "opentile" and decode and comp_cache.dtype == torch.uint8:
+        # Packed MXFP8 KV (decode only): the bf16 OpenTileAgent op cannot read
+        # it; use the MXFP8 fused op (adapted to the sglang call convention).
+        # The prefill op takes bf16 rows and keeps its own path.
+        op = _opentile_mxfp8_dispatch
+    else:
+        op = _DECODE if decode else _PREFILL
     if op is None:
         raise RuntimeError(
             "SFA operators are unavailable; install ascend_o_runtime and point "
-            "SGLANG_GLM_CSA_SFA_DIR at the OpenTileAgent directory"
+            "SGLANG_GLM_CSA_SFA_DIR at the OpenTileAgent directory (or set "
+            "SGLANG_GLM_CSA_SFA_IMPL=native + SGLANG_GLM_CSA_SFA_NATIVE_DIR)"
         )
 
     device = q.device
@@ -168,7 +310,19 @@ def run_sfa(
     head_dim = q.shape[2]
     raw_width = max((t.shape[0] for t in raw_windows), default=0)
     raw_width = max(raw_width, 1)
-    raw_window = q.new_zeros((batch, raw_width, head_dim))
+    # The raw window keeps whatever row width the caller hands in: ``head_dim``
+    # bf16 for the unquantized path, or a packed ``uint8`` row (head_dim +
+    # head_dim/mx_block) under MXFP8.  Allocate in the caller's dtype/width so
+    # the operator receives packed rows unchanged.
+    if raw_windows:
+        raw_row_dtype = raw_windows[0].dtype
+        raw_row_width = raw_windows[0].shape[-1]
+    else:
+        raw_row_dtype = q.dtype
+        raw_row_width = head_dim
+    raw_window = torch.zeros(
+        (batch, raw_width, raw_row_width), dtype=raw_row_dtype, device=device
+    )
     for i, t in enumerate(raw_windows):
         if t.shape[0]:
             raw_window[i, : t.shape[0]] = t
@@ -209,10 +363,40 @@ def run_sfa(
 __all__ = ["sfa_available", "sfa_prefill_available", "run_sfa", "sfa_decode_op"]
 
 
+def _opentile_decode_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
+                              blk_table, raw_idx, comp_idx, softmax_scale, attn_sink):
+    """Decode-side opentile dispatch: MXFP8 fused op for packed KV, else bf16.
+
+    The graph path selects the operator once but the KV dtype is only known at
+    call time, so this wrapper picks the implementation per call.
+    """
+    if comp_cache.dtype == torch.uint8:
+        return _opentile_mxfp8_dispatch(
+            q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+            raw_idx, comp_idx, softmax_scale, attn_sink,
+        )
+    if _DECODE is None:
+        raise RuntimeError(
+            "opentile bf16 decode SFA op unavailable; set SGLANG_GLM_CSA_SFA_DIR"
+        )
+    return _DECODE(
+        q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+        raw_idx, comp_idx, softmax_scale, attn_sink,
+    )
+
+
 def sfa_decode_op():
-    """The raw decode operator callable (``sfa_native``), or ``None``.
+    """The raw decode operator callable, or ``None``.
 
     The graph-safe decode path calls this directly with pre-assembled batched
     tensors, bypassing :func:`run_sfa`'s per-request python padding loop.
+    Returns the torch-native dispatcher under ``SGLANG_GLM_CSA_SFA_IMPL=native``;
+    under ``opentile`` it returns a dtype-aware dispatcher that routes packed
+    MXFP8 KV to the fused MXFP8 op.
     """
-    return _DECODE
+    impl = _sfa_impl()
+    if impl == "native":
+        return _native_dispatch if _NATIVE_BF16 is not None else None
+    if _DECODE is None and _OPENTILE_MXFP8 is None:
+        return None
+    return _opentile_decode_dispatch
