@@ -29,7 +29,7 @@ Two forward routes:
 from __future__ import annotations
 
 import os
-from typing import Dict, Optional, Tuple
+from typing import Optional
 
 import torch
 
@@ -368,16 +368,19 @@ class GlmCsaAttnBackend:
       layer as their first argument and read its projections, so they need no
       instance state.
 
-    The graph-metadata cache and the config constants are class-level so the
-    static compute methods and the framework lifecycle methods share them
-    without an instance.
+    The per-forward metadata lives on the wrapper instance as
+    ``forward_metadata`` (built by the framework lifecycle calls), the way
+    every other attention backend carries it; the config constants stay
+    class-level because they are the same for every CSA layer and are also
+    needed by the standalone static tests.
     """
 
-    # ---- graph-metadata cache (shared by all CSA layers in this process) ----
-    _graph_metadata_cache: Dict[Tuple[int, int], GlmCsaGraphMetadata] = {}
+    # ---- config constants (identical for every CSA layer) ----
     _csa_ratio: int = 2
     _csa_raw_width: int = 3
-    _csa_max_nblk_cap: int = 4096
+    # The process's wrapper instance, set by ``__init__`` so the static CSA
+    # layers can reach their per-forward metadata without holding a reference.
+    _active: Optional["GlmCsaAttnBackend"] = None
 
     # ------------------------------------------------------------------
     # framework backend wrapper
@@ -385,24 +388,26 @@ class GlmCsaAttnBackend:
     def __init__(self, runner=None, inner_backend=None):
         """Create a framework attention backend wrapping ``inner_backend``.
 
-        ``runner`` reads the CSA config constants (compress_ratio, raw_width,
-        max_nblk_cap) and publishes them to the class so the static compute
-        methods and ``prepare_graph_metadata`` share them.  ``inner_backend``
+        ``runner`` reads the CSA config constants (compress_ratio, raw_width)
+        and publishes them to the class so the static compute methods and
+        ``prepare_graph_metadata`` share them.  ``inner_backend``
         is the resolved full-attention backend (e.g. ``AscendAttnBackend``);
         every non-CSA attribute is delegated to it via ``__getattr__``.
         """
         # Use object.__setattr__ to avoid triggering __getattr__ during init.
         object.__setattr__(self, "_runner", runner)
         object.__setattr__(self, "_inner", inner_backend)
+        # Per-forward CSA metadata, built by the framework lifecycle calls
+        # (``init_forward_metadata*``) and read by the CSA layers.
+        object.__setattr__(self, "forward_metadata", None)
+        # The CSA layers are static and reach their metadata through here.
+        type(self)._active = self
         if runner is not None:
             config = getattr(runner.model_config, "hf_text_config", None)
             if config is not None:
                 ratio = int(getattr(config, "compress_ratio", 2))
                 raw_width = 2 * ratio - 1
-                max_nblk_cap = int(
-                    os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")
-                )
-                type(self).configure(ratio, raw_width, max_nblk_cap)
+                type(self).configure(ratio, raw_width)
 
     def __getattr__(self, name):
         """Delegate unknown attributes to the inner full-attention backend.
@@ -475,33 +480,29 @@ class GlmCsaAttnBackend:
         # only needs the 1D token positions.
         if positions.dim() > 1:
             positions = positions.reshape(-1)
-        type(self).prepare_graph_metadata(forward_batch, positions)
+        self.prepare_graph_metadata(forward_batch, positions)
 
     @classmethod
     def configure(
         cls,
         ratio: int,
         raw_width: int,
-        max_nblk_cap: Optional[int] = None,
     ) -> None:
         """Publish the config-wide CSA constants. Called from
         :meth:`GlmCsaAttention.__init__` (every CSA layer shares the same
         ratio / raw_width, so the last call wins and they all agree)."""
         cls._csa_ratio = ratio
         cls._csa_raw_width = raw_width
-        if max_nblk_cap is not None:
-            cls._csa_max_nblk_cap = max_nblk_cap
 
-    @classmethod
-    def prepare_graph_metadata(cls, forward_batch, positions) -> None:
-        """Build/refresh the per-forward CSA metadata shared by all CSA layers.
+    def prepare_graph_metadata(self, forward_batch, positions) -> None:
+        """Build/refresh the per-forward CSA metadata in ``self.forward_metadata``.
 
         Called from :meth:`init_forward_metadata_in_graph` (the framework's
         standard graph-recordable metadata prep, which runs inside
         ``with graph.capture()`` before the model's layer loop) and from
-        :meth:`init_forward_metadata` (the eager entry point).  No-op unless
-        the graph path will be taken. All device ops, no host sync — safe
-        inside graph capture.
+        :meth:`init_forward_metadata` (the eager entry point).  Publishes
+        ``None`` unless the graph path will be taken.  All device ops, no host
+        sync — safe inside graph capture.
 
         ``positions`` is the same tensor the layers receive (already remapped
         for mrope if applicable), so the raw-window indices match the eager
@@ -516,25 +517,31 @@ class GlmCsaAttnBackend:
             and sfa_available()
             and _compressor_impl() == "compressor_v2"
         ):
+            self.forward_metadata = None
             return
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_target_verify()):
+            self.forward_metadata = None
             return
         device = forward_batch.seq_lens.device
-        ratio = cls._csa_ratio
-        raw_width = cls._csa_raw_width
+        ratio = type(self)._csa_ratio
+        raw_width = type(self)._csa_raw_width
         req_to_token = get_req_to_token_pool().req_to_token
-        max_nblk = min(
-            req_to_token.shape[1] // ratio, cls._csa_max_nblk_cap
-        )
+        # One block slot per compress_ratio tokens of the largest context the
+        # page table can hold.  No extra cap: the block table below is
+        # page-indexed, so its width is ``max_nblk / indices_page_size`` and
+        # every request's full compressed history fits in it.
+        max_nblk = req_to_token.shape[1] // ratio
         pool = get_token_to_kv_pool()
 
         if mode.is_target_verify():
             spec_info = forward_batch.spec_info
             if spec_info is None:
+                self.forward_metadata = None
                 return
             dn = int(spec_info.draft_token_num)
             if dn <= 0:
+                self.forward_metadata = None
                 return
             is_verify = True
         else:
@@ -542,48 +549,25 @@ class GlmCsaAttnBackend:
             is_verify = False
 
         bs = forward_batch.batch_size
-        key = (bs, dn)
-        meta = cls._graph_metadata_cache.get(key)
+        meta = self.forward_metadata
         if (
             meta is None
+            or meta.bs != bs
+            or meta.dn != dn
             or meta.max_nblk != max_nblk
             or meta.raw_width != raw_width
         ):
             meta = GlmCsaGraphMetadata(
                 bs, dn, max_nblk, raw_width, ratio, device
             )
-            cls._graph_metadata_cache[key] = meta
+            self.forward_metadata = meta
         meta.update(
             forward_batch, req_to_token, positions, pool, ratio, is_verify
         )
 
-    @classmethod
-    def get_graph_metadata(
-        cls, bs: int, dn: int
-    ) -> Optional[GlmCsaGraphMetadata]:
-        return cls._graph_metadata_cache.get((bs, dn))
-
     # ------------------------------------------------------------------
     # raw-window gathers (eager path)
     # ------------------------------------------------------------------
-    @staticmethod
-    def raw_window_indices(
-        layer, positions: torch.Tensor, raw_cache_start: int
-    ) -> torch.Tensor:
-        ratio = layer.compress_ratio
-        width = layer.raw_width
-        b_visible = (positions + 1) // ratio
-        raw_start = torch.where(
-            b_visible == 0,
-            torch.zeros_like(positions),
-            ratio * (b_visible - 1),
-        )
-        j = torch.arange(width, device=positions.device)
-        abs_idx = raw_start[:, None] + j[None, :]
-        valid = abs_idx <= positions[:, None]
-        local = abs_idx - raw_cache_start
-        return torch.where(valid, local, torch.full_like(local, -1)).long()
-
     @staticmethod
     def _write_raw_packed(
         layer,
@@ -1081,8 +1065,8 @@ class GlmCsaAttnBackend:
     # ------------------------------------------------------------------
     # graph-safe decode / target-verify path
     # ------------------------------------------------------------------
-    @staticmethod
     def forward_graph(
+        self,
         layer,
         q: torch.Tensor,           # [T, H, D] projected + rms-normed
         x: torch.Tensor,           # [T, hidden]
@@ -1101,8 +1085,8 @@ class GlmCsaAttnBackend:
 
         Layer-independent metadata (paged-slot gathers, block-table builds,
         raw-window indices, SFA cu_seqlens/req_indices, ghost mask) is built
-        once per forward by :meth:`prepare_graph_metadata` and read here via
-        :meth:`get_graph_metadata`; this layer only does the layer-dependent
+        once per forward by :meth:`prepare_graph_metadata` and read here from
+        ``self.forward_metadata``; this layer only does the layer-dependent
         cache gathers (raw KV, indexer keys, comp cache), the compressor write,
         the indexer call, the SFA attention.
 
@@ -1131,22 +1115,14 @@ class GlmCsaAttnBackend:
         assert T == x.shape[0], (T, x.shape[0])
 
         # Layer-independent metadata, built once per forward by
-        # prepare_graph_metadata. Has a fallback for standalone eager tests.
-        meta = GlmCsaAttnBackend.get_graph_metadata(B, dn)
+        # prepare_graph_metadata (the framework lifecycle call that always
+        # precedes the layer loop).
+        meta = self.forward_metadata
         if meta is None:
-            max_nblk_cap = int(
-                os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")
-            )
-            meta = GlmCsaGraphMetadata(
-                B,
-                dn,
-                min(req_to_token.shape[1] // ratio, max_nblk_cap),
-                layer.raw_width,
-                ratio,
-                device,
-            )
-            meta.update(
-                forward_batch, req_to_token, positions, pool, ratio, is_verify
+            raise RuntimeError(
+                "GLM-CSA graph path entered without forward metadata; "
+                "init_forward_metadata_in_graph / init_forward_metadata must "
+                "run before the model's layer loop"
             )
 
         # ------------------------------------------------------------------
@@ -1607,8 +1583,20 @@ class GlmCsaAttnBackend:
     # ------------------------------------------------------------------
     # dispatch
     # ------------------------------------------------------------------
-    @staticmethod
+    @classmethod
+    def active(cls) -> "GlmCsaAttnBackend":
+        """The wrapper instance the CSA layers resolve their metadata through.
+
+        Created on first use when the framework never built one (standalone
+        eager tests), so the static layer entry points always have somewhere
+        to read ``forward_metadata`` from.
+        """
+        if cls._active is None:
+            cls._active = cls()
+        return cls._active
+
     def forward(
+        self,
         layer,
         q: torch.Tensor,           # [T, H, D] projected + rms-normed
         x: torch.Tensor,           # [T, hidden]
@@ -1637,7 +1625,7 @@ class GlmCsaAttnBackend:
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
             ):
-                return GlmCsaAttnBackend.forward_graph(
+                return self.forward_graph(
                     layer, q, x, q_lora, positions, forward_batch, pool
                 )
         return GlmCsaAttnBackend.forward_eager(
@@ -1645,7 +1633,8 @@ class GlmCsaAttnBackend:
         )
 
 
-# CSA layers call the static compute methods directly on the class:
-#   GlmCsaAttnBackend.forward(layer, q, x, q_lora, positions, forward_batch, pool)
-# The framework creates a wrapper instance via attn_backend_wrapper for the
-# metadata lifecycle; no module-level singleton is needed.
+# CSA layers reach the backend through ``GlmCsaAttnBackend.active()``:
+#   GlmCsaAttnBackend.active().forward(layer, q, x, q_lora, positions, fb, pool)
+# The framework creates the wrapper instance via attn_backend_wrapper and its
+# lifecycle calls fill ``forward_metadata``; ``active()`` falls back to a
+# lazily created instance so standalone eager tests still resolve metadata.
