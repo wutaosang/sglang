@@ -616,6 +616,8 @@ class GlmCsaIndexer(nn.Module):
         block_table: torch.Tensor,
         num_blocks: int,
         ratio: int,
+        key_lens: torch.Tensor = None,
+        cu_seqlens_q: torch.Tensor = None,
     ) -> torch.Tensor:
         """Fused ranking through ``lightning_indexer``.
 
@@ -638,6 +640,11 @@ class GlmCsaIndexer(nn.Module):
         set (``_attend`` gathers and softmaxes over them), so the order is not
         observable; a consumer that assumed ``topk_idx[:, 0]`` were the best
         block would be wrong.
+
+        ``key_lens`` and ``cu_seqlens_q`` are layer-independent per-forward
+        tensors the CSA backend builds once (``GlmCsaGraphMetadata``).  When
+        passed, they are used as-is instead of being rebuilt here for every
+        CSA layer.
         """
         L = x.shape[0]
         width = min(self.index_topk, num_blocks)
@@ -648,10 +655,14 @@ class GlmCsaIndexer(nn.Module):
         # One request per query row: the operator ties each key length to one
         # query span, so every token gets its own batch entry and its own
         # causal cut -- which is exactly the per-query mask GLM-CSA needs.
-        key_lens = ((positions + 1) // ratio).clamp(max=num_blocks).to(torch.int32)
+        if key_lens is None:
+            key_lens = ((positions + 1) // ratio).clamp(max=num_blocks).to(
+                torch.int32
+            )
         # TND cumulative query lengths, no leading zero: the operator's batch
         # count is this array's length, so it must be L, one token per entry.
-        cu_seqlens_q = torch.arange(1, L + 1, dtype=torch.int32, device=x.device)
+        if cu_seqlens_q is None:
+            cu_seqlens_q = torch.arange(1, L + 1, dtype=torch.int32, device=x.device)
 
         # One batch entry per query row, so the single request's table repeats.
         # The table is page-indexed; its width is the request's page count, not
