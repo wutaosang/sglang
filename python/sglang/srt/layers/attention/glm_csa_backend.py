@@ -1,0 +1,1232 @@
+"""Attention compute backend for GLM-CSA (g123) on NPU.
+
+This module is the "attention compute" half of the CSA full-attention layer,
+split out of ``sglang.srt.models.glm_csa_attention`` after the pattern of the
+upstream ``GlmCsaAttnBackend``. The model layer owns the learnable projections
+(``wq_a`` / ``wq_b`` / ``compressor`` / ``indexer`` / ``wo_a`` / ``wo_b``) and
+hands the projected tensors here; this backend owns the key-cache gathers, the
+compressor dispatch, the indexer call, the SFA / torch attention kernel and the
+per-forward graph metadata.
+
+NPU operator stack:
+
+* ``compressor_v2`` (cann_ops_transformer) -- the fused ratio-2 overlap
+  compressor; required for the graph path.
+* ``lightning_indexer`` (``indexer.forward_npu``) -- the fused block-ranking
+  indexer.
+* ``sfa_decode_op`` (opentile) -- the fused sparse-flash-attention decode
+  operator; decode + target-verify graph paths go through it.
+
+Two forward routes:
+
+* ``forward_graph`` -- a pure-device decode / target-verify path that captures
+  into a CUDA / NPU graph. Layer-independent metadata is built once per forward
+  by ``prepare_graph_metadata`` and read by every CSA layer.
+* ``forward_eager`` -- the host-side per-request reference path for prefill /
+  EXTEND / MIXED, and as a fallback when the graph path is disabled.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Dict, Optional, Tuple
+
+import torch
+
+from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
+from sglang.srt.model_executor.forward_context import (
+    get_req_to_token_pool,
+    get_token_to_kv_pool,
+)
+from sglang.srt.models.glm_csa_sfa import run_sfa, sfa_available, sfa_decode_op
+from sglang.srt.utils import print_info_once
+
+try:  # vendor name used when the wheel is built with --vendor_name=glmcsa
+    from cann_ops_transformer_glmcsa import compressor_v2 as _compressor_v2
+except ImportError:  # default vendor name
+    try:
+        from cann_ops_transformer import compressor_v2 as _compressor_v2
+    except ImportError:  # pragma: no cover - surfaced lazily in forward
+        _compressor_v2 = None
+
+
+# ---------------------------------------------------------------------------
+# compressor implementation switch (used only by the backend)
+# ---------------------------------------------------------------------------
+_COMPRESSOR_IMPL_ENV = "SGLANG_GLM_CSA_COMPRESSOR_IMPL"
+# ``compressor_v2`` (default) uses the fused ops-transformer operator; ``eager``
+# is the plain PyTorch reference (no graph capture).
+_COMPRESSOR_IMPLS = ("compressor_v2", "eager")
+
+
+def _compressor_impl() -> str:
+    """Selected compressor implementation from ``SGLANG_GLM_CSA_COMPRESSOR_IMPL``.
+
+    * ``compressor_v2`` (default) -- the fused ops-transformer operator; required
+      for the decode / verify graph paths.
+    * ``eager`` -- the PyTorch reference, for numerical alignment and for
+      environments without the operator.  It uses host-side per-request loops,
+      so the graph fast paths are disabled.
+    """
+    impl = os.environ.get(_COMPRESSOR_IMPL_ENV, "").strip().lower() or "compressor_v2"
+    if impl not in _COMPRESSOR_IMPLS:
+        print_info_once(
+            f"GLM-CSA: unknown {_COMPRESSOR_IMPL_ENV}={impl!r}; expected one of "
+            f"{_COMPRESSOR_IMPLS}, falling back to 'compressor_v2'"
+        )
+        return "compressor_v2"
+    return impl
+
+
+# ---------------------------------------------------------------------------
+# per-forward graph metadata (shared by every CSA layer)
+# ---------------------------------------------------------------------------
+class GlmCsaGraphMetadata:
+    """Per-(B, dn) static buffers shared by every CSA layer's graph path.
+
+    Pre-allocated once (lazy, per (B, dn)) and updated in place each forward
+    by :meth:`GlmCsaAttnBackend.prepare_graph_metadata`. Because the buffers are
+    fixed-address and updated with ``copy_``, graph-captured tensor pointers
+    stay valid across replays, and the layer-independent gathers (paged slot
+    lookups, block-table builds, raw-window indices) run once per forward
+    instead of once per CSA layer.
+
+    Unified for decode (``dn = 1``) and target-verify (``dn = draft_n``): the
+    graph path treats every query row as its own SFA "request", so all buffers
+    are batched over ``T = B * dn`` and the only per-mode difference is the
+    compressor's ``start_pos`` / ``max_new`` (also precomputed here).
+
+    All buffers are batched and fixed-shape, so the whole update is
+    graph-safe (no host sync, no dynamic shape).
+    """
+
+    def __init__(
+        self,
+        bs: int,
+        dn: int,
+        max_nblk: int,
+        raw_width: int,
+        ratio: int,
+        device,
+    ):
+        self.bs = bs
+        self.dn = dn
+        self.T = bs * dn
+        self.max_nblk = max_nblk
+        self.raw_width = raw_width
+        self.ratio = ratio
+        # compressor metadata
+        self.seq_lens = torch.empty(bs, dtype=torch.int32, device=device)
+        self.reqs = torch.empty(bs, dtype=torch.int64, device=device)
+        self.lens = torch.full((bs,), dn, dtype=torch.int32, device=device)
+        # cu_seqlens = [0, dn, 2*dn, ..., B*dn] — constant for fixed dn
+        self.cu_seqlens = torch.arange(
+            0, (bs + 1) * dn, dn, dtype=torch.int32, device=device
+        )
+        self.start_pos = torch.empty(bs, dtype=torch.int32, device=device)
+        self.max_new = (dn + ratio - 1) // ratio
+        # query-row expansion of per-request tensors (T = B * dn)
+        self.reqs_q = torch.empty(self.T, dtype=torch.int64, device=device)
+        # raw window (per query row, fixed raw_width)
+        self.raw_start = torch.empty(self.T, dtype=torch.int32, device=device)
+        self.raw_abs = torch.empty(
+            self.T, raw_width, dtype=torch.int32, device=device
+        )
+        self.raw_valid = torch.empty(
+            self.T, raw_width, dtype=torch.bool, device=device
+        )
+        self.raw_idx = torch.empty(
+            self.T, raw_width, dtype=torch.int32, device=device
+        )
+        # compressed blocks (per request, fixed max_nblk)
+        self.comp_slots = torch.empty(
+            bs, max_nblk, dtype=torch.int64, device=device
+        )
+        self.block_table = None  # set in update (depends on pool page layout)
+        self.block_table_q = None  # set in update (expand to T)
+        # SFA constants (fixed, set once)
+        self.cu_seqlens_q = torch.arange(
+            0, self.T + 1, dtype=torch.int32, device=device
+        )
+        self.req_indices = torch.arange(self.T, dtype=torch.int32, device=device)
+        # ghost mask (per query row)
+        self.ghost = torch.empty(self.T, 1, dtype=torch.bool, device=device)
+        # fixed index buffers (constants, set once)
+        self.j_raw = torch.arange(raw_width, dtype=torch.int32, device=device)
+        self.b_idx = torch.arange(max_nblk, dtype=torch.int64, device=device)
+        self.block_end = ((self.b_idx + 1) * ratio - 1).long()
+
+    def update(
+        self,
+        forward_batch,
+        req_to_token: torch.Tensor,
+        positions: torch.Tensor,
+        pool: "GlmCsaTokenToKVPool",
+        ratio: int,
+        is_verify: bool,
+    ) -> None:
+        """In-place refresh from the live forward_batch (all device ops)."""
+        bs = self.bs
+        dn = self.dn
+        T = self.T
+        device = self.seq_lens.device
+        # compressor metadata
+        self.seq_lens.copy_(forward_batch.seq_lens.to(torch.int32))
+        self.reqs.copy_(forward_batch.req_pool_indices.to(torch.int64))
+        # start_pos: decode = seq_lens - 1, verify = seq_lens; ghost -> -1
+        if is_verify:
+            base_start = self.seq_lens.clone()
+        else:
+            base_start = self.seq_lens - 1
+        self.start_pos.copy_(
+            torch.where(
+                self.seq_lens == 0,
+                torch.full_like(base_start, -1),
+                base_start,
+            )
+        )
+        # query-row expansion of per-request ids
+        self.reqs_q.copy_(
+            self.reqs[:, None].expand(bs, dn).reshape(T)
+        )
+        # raw window (per query row)
+        b_visible = (positions + 1) // ratio               # [T]
+        self.raw_start.copy_(
+            torch.where(
+                b_visible <= 0,
+                torch.zeros_like(b_visible),
+                ratio * (b_visible - 1),
+            ).to(torch.int32)
+        )
+        self.raw_abs.copy_(
+            self.raw_start[:, None] + self.j_raw[None, :]
+        )
+        self.raw_valid.copy_(self.raw_abs <= positions[:, None])
+        self.raw_idx.copy_(
+            torch.where(
+                self.raw_valid,
+                self.j_raw[None, :].expand(T, self.raw_width),
+                torch.full(
+                    (T, self.raw_width), -1, dtype=torch.int32, device=device
+                ),
+            )
+        )
+        # compressed blocks: batched paged gather [B, max_nblk]
+        self.comp_slots.copy_(
+            req_to_token[
+                self.reqs[:, None].expand(bs, self.max_nblk),
+                self.block_end.clamp(min=0, max=req_to_token.shape[1] - 1),
+            ]
+        )
+        # block_table: pool maps comp_slots to page indices [B, P].
+        # Always assign: the tensor's memory is managed by the graph pool, so
+        # the graph-recorded ops write to the same address during replay. A
+        # ``copy_`` into a stale buffer would be a use-after-free after a graph
+        # rebuild, so we never reuse the old tensor.
+        self.block_table = pool.indexer_page_table(self.comp_slots)
+        # expand to [T, P] (each request's pages repeated for its dn query rows)
+        num_pages = self.block_table.shape[1]
+        self.block_table_q = (
+            self.block_table[:, None, :]
+            .expand(bs, dn, num_pages)
+            .reshape(T, num_pages)
+        )
+        # ghost mask (per query row)
+        self.ghost.copy_(
+            (self.seq_lens == 0)[:, None].expand(bs, dn).reshape(T, 1)
+        )
+
+
+# ---------------------------------------------------------------------------
+# the backend
+# ---------------------------------------------------------------------------
+class GlmCsaAttnBackend:
+    """Compressed sparse attention compute backend for GLM-CSA on NPU.
+
+    Two roles, one class:
+
+    * **Framework attention backend** — when the model has CSA layers,
+      :func:`attn_backend_wrapper` wraps the resolved full-attention backend
+      (e.g. ``AscendAttnBackend``) with this class so the framework's standard
+      ``init_forward_metadata_out_graph`` / ``init_forward_metadata_in_graph``
+      lifecycle calls reach CSA's per-forward graph-metadata prep.  The wrapper
+      delegates every non-CSA method to the inner backend via ``__getattr__``,
+      so standard full-attention layers (MLA) and the framework's generic
+      backend queries keep working unchanged.
+
+    * **CSA compute library** — the static/class methods (``forward``,
+      ``forward_graph``, ``forward_eager``, ``compress_and_scatter`` …) are
+      called directly by :class:`GlmCsaAttention` layers.  They take the owning
+      layer as their first argument and read its projections, so they need no
+      instance state.
+
+    The graph-metadata cache and the config constants are class-level so the
+    static compute methods and the framework lifecycle methods share them
+    without an instance.
+    """
+
+    # ---- graph-metadata cache (shared by all CSA layers in this process) ----
+    _graph_metadata_cache: Dict[Tuple[int, int], GlmCsaGraphMetadata] = {}
+    _csa_ratio: int = 2
+    _csa_raw_width: int = 3
+    _csa_max_nblk_cap: int = 4096
+
+    # ------------------------------------------------------------------
+    # framework backend wrapper
+    # ------------------------------------------------------------------
+    def __init__(self, runner=None, inner_backend=None):
+        """Create a framework attention backend wrapping ``inner_backend``.
+
+        ``runner`` reads the CSA config constants (compress_ratio, raw_width,
+        max_nblk_cap) and publishes them to the class so the static compute
+        methods and ``prepare_graph_metadata`` share them.  ``inner_backend``
+        is the resolved full-attention backend (e.g. ``AscendAttnBackend``);
+        every non-CSA attribute is delegated to it via ``__getattr__``.
+        """
+        # Use object.__setattr__ to avoid triggering __getattr__ during init.
+        object.__setattr__(self, "_runner", runner)
+        object.__setattr__(self, "_inner", inner_backend)
+        if runner is not None:
+            config = getattr(runner.model_config, "hf_text_config", None)
+            if config is not None:
+                ratio = int(getattr(config, "compress_ratio", 2))
+                raw_width = 2 * ratio - 1
+                max_nblk_cap = int(
+                    os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")
+                )
+                type(self).configure(ratio, raw_width, max_nblk_cap)
+
+    def __getattr__(self, name):
+        """Delegate unknown attributes to the inner full-attention backend.
+
+        Called only when normal attribute lookup fails (i.e. the attribute is
+        not defined on this class).  This lets the framework's generic backend
+        queries (``forward_decode``, ``init_cuda_graph_state``, flag
+        properties, …) pass through to the wrapped backend unchanged.
+        """
+        inner = object.__getattribute__(self, "_inner")
+        if inner is not None:
+            return getattr(inner, name)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    def init_forward_metadata(self, forward_batch) -> None:
+        """Eager entry point — delegate to inner, then CSA prep (graph-gated)."""
+        inner = self._inner
+        if inner is not None:
+            inner.init_forward_metadata(forward_batch)
+        self._prepare_csa_metadata(forward_batch)
+
+    def init_forward_metadata_out_graph(
+        self, forward_batch, in_capture: bool = False
+    ) -> None:
+        """Per-iter metadata prep (outside graph) — delegate to inner only.
+
+        CSA's graph metadata is built inside the graph by
+        :meth:`init_forward_metadata_in_graph` (it is graph-recordable device
+        ops), so nothing CSA-specific runs here.  The inner backend's own
+        out-graph metadata (e.g. ascend's host-side seq-len staging) still
+        needs to run, so we delegate.
+        """
+        inner = self._inner
+        if inner is not None:
+            inner.init_forward_metadata_out_graph(
+                forward_batch, in_capture=in_capture
+            )
+
+    def init_forward_metadata_in_graph(self, forward_batch) -> None:
+        """Graph-recordable metadata prep (inside graph, before model forward).
+
+        This is where CSA's per-forward graph metadata is built: it runs inside
+        ``with graph.capture()`` before the model's layer loop, so the
+        layer-independent buffers (paged-slot gathers, block tables, raw-window
+        indices, SFA cu_seqlens/req_indices, ghost mask) are ready when the
+        first CSA layer reads them.  All device ops, no host sync — safe inside
+        graph capture.
+        """
+        inner = self._inner
+        if inner is not None:
+            inner.init_forward_metadata_in_graph(forward_batch)
+        self._prepare_csa_metadata(forward_batch)
+
+    def _prepare_csa_metadata(self, forward_batch) -> None:
+        """Build/refresh CSA graph metadata from ``forward_batch``.
+
+        Uses ``forward_batch.positions`` (1D ``[T]``).  CSA's raw-window
+        indexing is per-token (the three mrope dimensions share the same
+        token position via ``expand``), so the 1D positions are correct even
+        for mrope models — using ``mrope_positions`` (2D ``[3, T]``) would
+        break the ``[T]``-shaped metadata buffers.
+
+        No-op unless the graph path is taken (gated inside
+        :meth:`prepare_graph_metadata`).
+        """
+        positions = forward_batch.positions
+        # Defensive: some code paths hand a 2D (mrope) positions tensor; CSA
+        # only needs the 1D token positions.
+        if positions.dim() > 1:
+            positions = positions.reshape(-1)
+        type(self).prepare_graph_metadata(forward_batch, positions)
+
+    @classmethod
+    def configure(
+        cls,
+        ratio: int,
+        raw_width: int,
+        max_nblk_cap: Optional[int] = None,
+    ) -> None:
+        """Publish the config-wide CSA constants. Called from
+        :meth:`GlmCsaAttention.__init__` (every CSA layer shares the same
+        ratio / raw_width, so the last call wins and they all agree)."""
+        cls._csa_ratio = ratio
+        cls._csa_raw_width = raw_width
+        if max_nblk_cap is not None:
+            cls._csa_max_nblk_cap = max_nblk_cap
+
+    @classmethod
+    def prepare_graph_metadata(cls, forward_batch, positions) -> None:
+        """Build/refresh the per-forward CSA metadata shared by all CSA layers.
+
+        Called from :meth:`init_forward_metadata_in_graph` (the framework's
+        standard graph-recordable metadata prep, which runs inside
+        ``with graph.capture()`` before the model's layer loop) and from
+        :meth:`init_forward_metadata` (the eager entry point).  No-op unless
+        the graph path will be taken. All device ops, no host sync — safe
+        inside graph capture.
+
+        ``positions`` is the same tensor the layers receive (already remapped
+        for mrope if applicable), so the raw-window indices match the eager
+        path.
+        """
+        # Mirror the graph-path gate in forward(): the graph path requires
+        # can_run_decode_cuda_graph + SFA + compressor_v2, and only serves
+        # decode / target_verify. If any condition fails the layers take the
+        # eager route, so there is no point building metadata here.
+        if not (
+            getattr(forward_batch, "can_run_decode_cuda_graph", False)
+            and sfa_available()
+            and _compressor_impl() == "compressor_v2"
+        ):
+            return
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return
+        device = forward_batch.seq_lens.device
+        ratio = cls._csa_ratio
+        raw_width = cls._csa_raw_width
+        req_to_token = get_req_to_token_pool().req_to_token
+        max_nblk = min(
+            req_to_token.shape[1] // ratio, cls._csa_max_nblk_cap
+        )
+        pool = get_token_to_kv_pool()
+
+        if mode.is_target_verify():
+            spec_info = forward_batch.spec_info
+            if spec_info is None:
+                return
+            dn = int(spec_info.draft_token_num)
+            if dn <= 0:
+                return
+            is_verify = True
+        else:
+            dn = 1
+            is_verify = False
+
+        bs = forward_batch.batch_size
+        key = (bs, dn)
+        meta = cls._graph_metadata_cache.get(key)
+        if (
+            meta is None
+            or meta.max_nblk != max_nblk
+            or meta.raw_width != raw_width
+        ):
+            meta = GlmCsaGraphMetadata(
+                bs, dn, max_nblk, raw_width, ratio, device
+            )
+            cls._graph_metadata_cache[key] = meta
+        meta.update(
+            forward_batch, req_to_token, positions, pool, ratio, is_verify
+        )
+
+    @classmethod
+    def get_graph_metadata(
+        cls, bs: int, dn: int
+    ) -> Optional[GlmCsaGraphMetadata]:
+        return cls._graph_metadata_cache.get((bs, dn))
+
+    # ------------------------------------------------------------------
+    # raw-window gathers (eager path)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def raw_window_indices(
+        layer, positions: torch.Tensor, raw_cache_start: int
+    ) -> torch.Tensor:
+        ratio = layer.compress_ratio
+        width = layer.raw_width
+        b_visible = (positions + 1) // ratio
+        raw_start = torch.where(
+            b_visible == 0,
+            torch.zeros_like(positions),
+            ratio * (b_visible - 1),
+        )
+        j = torch.arange(width, device=positions.device)
+        abs_idx = raw_start[:, None] + j[None, :]
+        valid = abs_idx <= positions[:, None]
+        local = abs_idx - raw_cache_start
+        return torch.where(valid, local, torch.full_like(local, -1)).long()
+
+    @staticmethod
+    def raw_window_by_query(
+        layer,
+        pool,
+        req_pool_idx: torch.Tensor,
+        positions: torch.Tensor,
+    ):
+        """Gather each query's own raw window from the per-request ring.
+
+        Returns ``(raw_kv_full, raw_idx)`` where ``raw_kv_full`` is
+        ``[L * raw_width, 2*coff*D]`` and ``raw_idx`` is ``[L, raw_width]`` of
+        local indices into it (-1 where the lane is invisible).
+        """
+        ratio = layer.compress_ratio
+        width = layer.raw_width
+        j = torch.arange(width, device=positions.device)
+        b_visible = (positions + 1) // ratio
+        raw_start = torch.where(
+            b_visible == 0,
+            torch.zeros_like(positions),
+            ratio * (b_visible - 1),
+        )
+        abs_idx = raw_start[:, None] + j[None, :]                 # [L, W]
+        visible = abs_idx <= positions[:, None]                   # [L, W]
+        # Accept either a python int (eager per-request loop) or a tensor.
+        if not torch.is_tensor(req_pool_idx):
+            req_pool_idx = torch.full(
+                (positions.shape[0],),
+                int(req_pool_idx),
+                dtype=torch.long,
+                device=positions.device,
+            )
+        raw_kv_full = pool.get_csa_raw_by_pos(
+            layer.layer_id,
+            req_pool_idx[:, None].expand_as(abs_idx),
+            abs_idx,
+            visible,
+        )                                                         # [L, W, 2*coff*D]
+        raw_kv_full = raw_kv_full.reshape(
+            positions.shape[0] * width, -1
+        )                                                         # [L*W, 2*coff*D]
+        # Each query owns a contiguous `width`-long slice of the gather.
+        local = (
+            torch.arange(positions.shape[0], device=positions.device)[:, None]
+            * width
+            + j[None, :]
+        )
+        raw_idx = torch.where(
+            visible, local, torch.full_like(local, -1)
+        ).long()
+        return raw_kv_full, raw_idx
+
+    # ------------------------------------------------------------------
+    # torch sparse attention (eager + non-SFA path)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def attend(
+        layer,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        topk: torch.Tensor,
+    ) -> torch.Tensor:
+        """NoPE sparse attention over the gathered raw + compressed KV.
+
+        q: ``[L, H, D]``, kv: ``[N, D]``, topk: ``[L, K]``.  Chunk the query
+        axis so the gathered ``[L, K, D]`` KV and ``[L, H, K]`` scores stay
+        bounded for long prefills.
+        """
+        head_dim = layer.head_dim
+        num_q = q.shape[0]
+        if topk.shape[1] == 0 or kv.shape[0] == 0:
+            return q.new_zeros((num_q, q.shape[1], head_dim))
+
+        sink = layer.attn_sink.float().view(1, -1, 1)
+        softmax_scale = layer.softmax_scale
+        out = q.new_empty((num_q, q.shape[1], head_dim))
+        chunk = 256
+        for start in range(0, num_q, chunk):
+            end = min(start + chunk, num_q)
+            tk = topk[start:end]
+            valid = tk >= 0
+            safe = tk.clamp(min=0)
+            selected = kv[safe]  # [c, K, D]
+            selected = torch.where(
+                valid.unsqueeze(-1), selected, torch.zeros_like(selected)
+            )
+
+            scores = torch.einsum(
+                "lhd,lkd->lhk", q[start:end].float(), selected.float()
+            )
+            scores = scores * softmax_scale
+            scores = scores.masked_fill(~valid.unsqueeze(1), float("-inf"))
+
+            scores_with_sink = torch.cat(
+                [scores, sink.expand(end - start, -1, 1)], dim=-1
+            )
+            prob = torch.softmax(scores_with_sink, dim=-1)[..., :-1]
+            prob = torch.where(valid.unsqueeze(1), prob, torch.zeros_like(prob))
+            out[start:end] = torch.einsum(
+                "lhk,lkd->lhd", prob, selected.float()
+            ).to(q.dtype)
+        return out
+
+    # ------------------------------------------------------------------
+    # fused compressor_v2 path
+    # ------------------------------------------------------------------
+    @staticmethod
+    def compress_and_scatter(
+        layer,
+        x: torch.Tensor,
+        pool: GlmCsaTokenToKVPool,
+        req_to_token: torch.Tensor,
+        rp: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        seqused: torch.Tensor,
+        start_pos: torch.Tensor,
+        max_new_blocks: int,
+    ) -> None:
+        """Run the fused compressor for main + indexer and scatter the rows.
+
+        ``state_cache`` is the per-request ring buffer (``cache_mode=2``): the
+        operator writes per-token projections into each request's ring, where
+        the raw window reads them back within the ring's recent window.
+        """
+        if _compressor_impl() == "eager":
+            GlmCsaAttnBackend._compress_and_scatter_eager(
+                layer, x, pool, req_to_token, rp, cu_seqlens, seqused, start_pos
+            )
+            return
+        if _compressor_v2 is None:
+            raise RuntimeError(
+                "GLM-CSA needs the ops-transformer compressor_v2 operator; "
+                "build/install cann_ops_transformer_glmcsa first"
+            )
+        ratio = layer.compress_ratio
+        # DP attention pads every rank to the same batch shape, so padded rows
+        # arrive as ghost requests: seq_len == 0 but one decode token, hence
+        # ``start_pos == -1``.  They own no cache; zero their window so the
+        # operator and the row->slot mapping skip them instead of writing at a
+        # negative position.
+        ghost = start_pos < 0
+        seqused = torch.where(ghost, torch.zeros_like(seqused), seqused)
+        start_pos = torch.where(ghost, torch.zeros_like(start_pos), start_pos)
+        # cache_mode=2 (RING_BUFFER): the cycle table is simply the request
+        # pool indices — one bank id per request.  The in-bank offset comes
+        # from ``start_pos % ring_size`` inside the operator.
+        cycle_table = rp.to(torch.int32).contiguous()
+
+        wkv, wgate = layer.compressor.op_weights()
+        comp = _compressor_v2(
+            x,
+            wkv,
+            wgate,
+            pool.get_csa_state_view(layer.layer_id),
+            ratio,
+            ape=layer.compressor.ape,
+            state_block_table=cycle_table,
+            cu_seqlens=cu_seqlens,
+            seqused=seqused,
+            start_pos=start_pos,
+            coff=layer.compressor.coff,
+            cache_mode=2,
+        )
+        comp = layer.compressor.norm(comp)
+
+        iwkv, iwgate = layer.indexer.compressor.op_weights()
+        idx_comp = _compressor_v2(
+            x,
+            iwkv,
+            iwgate,
+            pool.get_csa_idx_state_view(layer.layer_id),
+            ratio,
+            ape=layer.indexer.compressor.ape,
+            state_block_table=cycle_table,
+            cu_seqlens=cu_seqlens,
+            seqused=seqused,
+            start_pos=start_pos,
+            coff=layer.indexer.compressor.coff,
+            cache_mode=2,
+        )
+        idx_comp = layer.indexer.compressor.norm(idx_comp)
+
+        row_to_slot = GlmCsaAttnBackend._row_to_slot(
+            layer,
+            req_to_token,
+            rp,
+            start_pos,
+            seqused,
+            max_new_blocks,
+            comp.shape[0],
+        )
+        GlmCsaAttnBackend._scatter_comp(layer, pool, comp, idx_comp, row_to_slot)
+
+    @staticmethod
+    def _compress_and_scatter_eager(
+        layer,
+        x: torch.Tensor,
+        pool: GlmCsaTokenToKVPool,
+        req_to_token: torch.Tensor,
+        rp: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        seqused: torch.Tensor,
+        start_pos: torch.Tensor,
+    ) -> None:
+        """PyTorch reference for the fused compressor (``COMPRESSOR_IMPL=eager``).
+
+        Writes the same ring-addressed fp32 state rows and the same compressed
+        blocks as ``compressor_v2``.  It walks the batch on the host, so it is
+        only used outside graph capture.
+
+        Ordering matters: the overlap tail is read from the ring *before* this
+        chunk's rows are written.  A chunk longer than the ring wraps over its
+        own earlier rows, so writing first would overwrite the very tail the
+        first block needs.  The block's own rows are sliced from the
+        projections computed above rather than read back from the ring, for the
+        same reason.
+        """
+        ratio = layer.compress_ratio
+        head_dim = layer.head_dim
+        indexer_head_dim = layer.indexer.head_dim
+        li = pool.csa_index(layer.layer_id)
+        kv, sc = layer.compressor.project(x)
+        ikv, isc = layer.indexer.compressor.project(x)
+        kv = kv.float()
+        sc = sc.float()
+        ikv = ikv.float()
+        isc = isc.float()
+
+        offset = 0
+        for i in range(len(seqused)):
+            n = int(seqused[i])
+            sp = int(start_pos[i])
+            if n <= 0:
+                continue
+            if sp < 0:
+                # DP padding ghost: one token, no cache, no state write.
+                offset += n
+                continue
+
+            rpi = rp[i]
+            b_start = sp // ratio
+            b_end = (sp + n) // ratio
+            nb = b_end - b_start
+            pos_start = b_start * ratio
+
+            # Overlap tail of the block before this chunk's first one, read
+            # before the ring is written (see the docstring).
+            if nb > 0 and b_start > 0:
+                prev_positions = torch.arange(
+                    pos_start - ratio, pos_start, device=x.device
+                )
+                prev_loc = pool.csa_state_loc(
+                    torch.full_like(prev_positions, rpi), prev_positions
+                )
+                prev_rows = pool.csa_state[li][prev_loc]
+                prev_kv = prev_rows[:, : 2 * head_dim]
+                prev_sc = prev_rows[:, 2 * head_dim :]
+                iprev_rows = pool.csa_idx_state[li][prev_loc]
+                iprev_kv = iprev_rows[:, : 2 * indexer_head_dim]
+                iprev_sc = iprev_rows[:, 2 * indexer_head_dim :]
+            else:
+                prev_kv = prev_sc = iprev_kv = iprev_sc = None
+
+            # Now publish this chunk's projections into the ring.
+            positions = torch.arange(sp, sp + n, device=x.device)
+            state_loc = pool.csa_state_loc(
+                torch.full_like(positions, rpi), positions
+            )
+            rows = torch.cat([kv[offset : offset + n], sc[offset : offset + n]], dim=-1)
+            irows = torch.cat(
+                [ikv[offset : offset + n], isc[offset : offset + n]], dim=-1
+            )
+            pool.csa_state[li][state_loc] = rows
+            pool.csa_idx_state[li][state_loc] = irows
+
+            if nb > 0:
+                # Block rows come straight from this chunk.  The span
+                # [pos_start, b_end*ratio) always ends inside the chunk because
+                # b_end*ratio <= sp + n.
+                local_start = pos_start - sp
+                local_end = b_end * ratio - sp
+                sl = slice(offset + local_start, offset + local_end)
+                shape = (nb, ratio, -1)
+                kv_b = kv[sl].view(shape)
+                sc_b = sc[sl].view(shape)
+                idx_kv_b = ikv[sl].view(shape)
+                idx_sc_b = isc[sl].view(shape)
+
+                comp = layer.compressor.compress_blocks(
+                    kv_b, sc_b, prev_kv, prev_sc
+                )
+                idx_comp = layer.indexer.compressor.compress_blocks(
+                    idx_kv_b, idx_sc_b, iprev_kv, iprev_sc
+                )
+
+                comp_slots = req_to_token[
+                    rpi,
+                    (b_start + 1) * ratio - 1 : b_end * ratio : ratio,
+                ].to(torch.long)
+                pool.set_csa_comp(layer.layer_id, comp_slots, comp, idx_comp)
+
+            offset += n
+
+    @staticmethod
+    def _row_to_slot(
+        layer,
+        req_to_token: torch.Tensor,
+        rp: torch.Tensor,
+        start_pos: torch.Tensor,
+        seqused: torch.Tensor,
+        max_new_blocks: int,
+        num_rows: int,
+    ) -> torch.Tensor:
+        """Map each packed ``compressor_v2`` output row to its block-end slot.
+
+        The TH output packs completed blocks request-major.  Rows that do not
+        complete a block (or the operator's padding rows) map to -1.
+        """
+        ratio = layer.compress_ratio
+        b_start = start_pos // ratio
+        nblk = (start_pos + seqused) // ratio - b_start
+        offsets = torch.cumsum(nblk, dim=0) - nblk
+        i = torch.arange(max_new_blocks, device=start_pos.device)
+        row_idx = offsets[:, None] + i[None, :]
+        valid = i[None, :] < nblk[:, None]
+        block_end = (b_start[:, None] + i[None, :] + 1) * ratio - 1
+        slots = req_to_token[
+            rp[:, None],
+            block_end.clamp(min=0, max=req_to_token.shape[1] - 1),
+        ]
+        out = torch.full(
+            (num_rows + 1,), -1, dtype=torch.long, device=start_pos.device
+        )
+        flat_row = torch.where(
+            valid, row_idx, torch.full_like(row_idx, num_rows)
+        ).reshape(-1).long()
+        flat_slot = torch.where(
+            valid, slots, torch.full_like(slots, -1)
+        ).reshape(-1).long()
+        out.scatter_(0, flat_row, flat_slot)
+        return out[:num_rows]
+
+    @staticmethod
+    def _scatter_comp(
+        layer,
+        pool: GlmCsaTokenToKVPool,
+        comp: torch.Tensor,
+        idx_comp: torch.Tensor,
+        row_to_slot: torch.Tensor,
+    ) -> None:
+        ratio = layer.compress_ratio
+        i = pool.csa_index(layer.layer_id)
+        valid = row_to_slot >= 0
+        block = row_to_slot // ratio
+        dummy = pool.csa_comp_kv[i].shape[0] - 1
+        block = torch.where(valid, block, torch.full_like(block, dummy))
+        # The operator leaves non-completed / padding rows uninitialised, so
+        # mask them explicitly instead of multiplying: ``NaN * 0`` is still NaN.
+        pool.csa_comp_kv[i].index_put_(
+            (block,), torch.where(valid[:, None], comp, torch.zeros_like(comp))
+        )
+        dummy_i = pool.csa_idx_comp_kv[i].shape[0] - 1
+        block_i = torch.where(
+            valid, row_to_slot // ratio, torch.full_like(row_to_slot, dummy_i)
+        )
+        pool.csa_idx_comp_kv[i].index_put_(
+            (block_i,),
+            torch.where(valid[:, None], idx_comp, torch.zeros_like(idx_comp)),
+        )
+
+    # ------------------------------------------------------------------
+    # graph-safe decode / target-verify path
+    # ------------------------------------------------------------------
+    @staticmethod
+    def forward_graph(
+        layer,
+        q: torch.Tensor,           # [T, H, D] projected + rms-normed
+        x: torch.Tensor,           # [T, hidden]
+        q_lora: torch.Tensor,      # [T, lora]
+        positions: torch.Tensor,   # [T]
+        forward_batch,
+        pool: "GlmCsaTokenToKVPool",
+    ) -> torch.Tensor:
+        """Unified pure-device decode / target-verify path for graph replay.
+
+        Decode contributes one query row per request (``dn = 1``); target
+        verify contributes ``dn = draft_token_num`` rows.  Both go through the
+        same code: every query row is treated as its own SFA "request", so the
+        fused decode operator call is identical and only the batch size
+        ``T = B * dn`` differs.
+
+        Layer-independent metadata (paged-slot gathers, block-table builds,
+        raw-window indices, SFA cu_seqlens/req_indices, ghost mask) is built
+        once per forward by :meth:`prepare_graph_metadata` and read here via
+        :meth:`get_graph_metadata`; this layer only does the layer-dependent
+        cache gathers (raw KV, indexer keys, comp cache), the compressor write,
+        the indexer call, the SFA attention.
+
+        No ``.tolist()``, no per-request python loop, no host sync.  Shapes are
+        fixed by capture-time constants (``dn``, ``B``, ``raw_width``,
+        ``max_nblk``, ``index_topk``).
+
+        Returns ``[T, n_local_heads, head_dim]`` (before the output projection,
+        which the model layer runs).
+        """
+        B = forward_batch.batch_size
+        device = x.device
+        ratio = layer.compress_ratio
+        req_to_token = get_req_to_token_pool().req_to_token
+
+        # Decode's seq_lens includes the new token; target-verify's excludes
+        # the draft window.
+        if forward_batch.forward_mode.is_target_verify():
+            dn = int(forward_batch.spec_info.draft_token_num)
+            assert dn > 0, "TARGET_VERIFY graph path needs draft_token_num > 0"
+            is_verify = True
+        else:
+            dn = 1
+            is_verify = False
+        T = B * dn
+        assert T == x.shape[0], (T, x.shape[0])
+
+        # Layer-independent metadata, built once per forward by
+        # prepare_graph_metadata. Has a fallback for standalone eager tests.
+        meta = GlmCsaAttnBackend.get_graph_metadata(B, dn)
+        if meta is None:
+            max_nblk_cap = int(
+                os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")
+            )
+            meta = GlmCsaGraphMetadata(
+                B,
+                dn,
+                min(req_to_token.shape[1] // ratio, max_nblk_cap),
+                layer.raw_width,
+                ratio,
+                device,
+            )
+            meta.update(
+                forward_batch, req_to_token, positions, pool, ratio, is_verify
+            )
+
+        # ------------------------------------------------------------------
+        # 1. Compressor (layer-dependent: writes this layer's state rows).
+        #    Metadata (cu_seqlens / lens / start_pos / reqs / max_new) shared.
+        # ------------------------------------------------------------------
+        GlmCsaAttnBackend.compress_and_scatter(
+            layer,
+            x,
+            pool,
+            req_to_token,
+            meta.reqs,
+            meta.cu_seqlens,
+            meta.lens,
+            meta.start_pos,
+            meta.max_new,
+        )
+
+        # ------------------------------------------------------------------
+        # 2. Raw window gather (layer-dependent: reads this layer's raw
+        #    cache). The slot ids / validity / local indices are shared.
+        # ------------------------------------------------------------------
+        raw_width = meta.raw_width
+        raw_kv_full = pool.get_csa_raw_by_pos(
+            layer.layer_id,
+            meta.reqs_q[:, None].expand(T, raw_width),
+            meta.raw_abs,
+            meta.raw_valid,
+        )                                                          # [T, W, 2*coff*D]
+        raw_kv = layer.compressor.raw_window(raw_kv_full)          # [T, W, D]
+
+        # ------------------------------------------------------------------
+        # 3. Indexer (layer-dependent: reads this layer's key_view). The
+        #    block table (page-indexed, expanded to T) is shared.
+        # ------------------------------------------------------------------
+        comp_idx = layer.indexer.forward_npu(
+            x=x,
+            qr=q_lora,
+            positions=positions,
+            key_view=pool.indexer_key_view(layer.layer_id),
+            block_table=meta.block_table_q,
+            num_blocks=meta.max_nblk,
+            ratio=ratio,
+        ).to(torch.int32)                                          # [T, K]
+
+        # ------------------------------------------------------------------
+        # 4. SFA fused operator (layer-dependent: attention compute +
+        #    this layer's comp_cache). Shared: cu_seqlens_q / req_indices /
+        #    block_table_q / raw_idx.
+        # ------------------------------------------------------------------
+        op = sfa_decode_op()
+        if op is None:
+            raise RuntimeError(
+                "SFA decode op unavailable on the graph path "
+                "(sfa_available() should have gated entry)"
+            )
+        out = op(
+            q.contiguous(),                                        # [T,H,D]
+            meta.cu_seqlens_q,                                     # [T+1]
+            meta.req_indices,                                      # [T]
+            raw_kv.contiguous(),                                   # [T,W,D]
+            pool.comp_cache_view(layer.layer_id).contiguous(),     # [M,1,1,D]
+            meta.block_table_q,                                    # [T,P]
+            meta.raw_idx,                                          # [T,W]
+            comp_idx,                                              # [T,K]
+            float(layer.softmax_scale),
+            layer.attn_sink.to(torch.float32).reshape(-1).contiguous(),
+        )                                                          # [T,H,D]
+
+        # Zero DP-padded ghost requests (seq_len == 0) without host sync.
+        out = torch.where(meta.ghost.unsqueeze(-1), torch.zeros_like(out), out)
+        return out                                                 # [T,H,D]
+
+    # ------------------------------------------------------------------
+    # eager path (prefill / EXTEND / MIXED / fallback)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def forward_eager(
+        layer,
+        q: torch.Tensor,           # [T, H, D]
+        x: torch.Tensor,           # [T, hidden]
+        q_lora: torch.Tensor,      # [T, lora]
+        positions: torch.Tensor,   # [T]
+        forward_batch,
+        pool: "GlmCsaTokenToKVPool",
+    ) -> torch.Tensor:
+        """Host-side per-request reference path.
+
+        Used for prefill / EXTEND / MIXED and as a fallback when the graph
+        path is disabled (no SFA, eager compressor, or non-decode/verify
+        mode). Walks the batch on the host, so it is graph-breaking and must
+        not run inside capture/replay.
+
+        Returns ``[T, n_local_heads, head_dim]`` (before the output
+        projection, which the model layer runs).
+        """
+        reqs = forward_batch.req_pool_indices.tolist()
+        req_to_token = get_req_to_token_pool().req_to_token
+        seq_lens = forward_batch.seq_lens_cpu
+        if seq_lens is None:
+            seq_lens = forward_batch.seq_lens.tolist()
+        seq_lens = [int(v) for v in seq_lens]
+
+        if forward_batch.forward_mode.is_decode():
+            lens = [1] * len(reqs)
+        elif forward_batch.forward_mode.is_target_verify():
+            # NPU target-verify: seq_lens excludes the draft window; each
+            # request contributes spec_info.draft_token_num rows.
+            draft_n = int(forward_batch.spec_info.draft_token_num)
+            lens = [draft_n] * len(reqs)
+            seq_lens = [int(v) + draft_n for v in seq_lens]
+        else:
+            lens = forward_batch.extend_seq_lens_cpu
+            if lens is None:
+                lens = [int(v) for v in forward_batch.extend_seq_lens.tolist()]
+            lens = list(lens)
+            # A MIXED (chunked-prefill) batch lists the extend rows first and
+            # appends the running decode rows, one token each.
+            if len(lens) < len(reqs):
+                lens += [1] * (len(reqs) - len(lens))
+
+        # One fused compressor call for the whole batch (TH layout).  It writes
+        # the fp32 state rows that the raw window below and the next forward's
+        # prefix reuse read back.
+        cu_list = [0]
+        for length in lens:
+            cu_list.append(cu_list[-1] + length)
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=x.device)
+        seqused = torch.tensor(lens, dtype=torch.int32, device=x.device)
+        start_pos = torch.tensor(
+            [total - length for total, length in zip(seq_lens, lens)],
+            dtype=torch.int32,
+            device=x.device,
+        )
+        rp_t = torch.tensor(reqs, dtype=torch.int64, device=x.device)
+        max_new = max(
+            (
+                total // layer.compress_ratio
+                - (total - length) // layer.compress_ratio
+                for total, length in zip(seq_lens, lens)
+            ),
+            default=0,
+        )
+        GlmCsaAttnBackend.compress_and_scatter(
+            layer,
+            x,
+            pool,
+            req_to_token,
+            rp_t,
+            cu_seqlens,
+            seqused,
+            start_pos,
+            max_new,
+        )
+
+        use_sfa = sfa_available() and forward_batch.forward_mode.is_decode()
+        sfa_raw_windows = []
+        sfa_block_tables = []
+        sfa_raw_indices = []
+        sfa_comp_indices = []
+        sfa_lens = []
+        # Zero-init the attention output buffer.  Under attention DP the
+        # MLP-sync padding appends dummy rows at the tail that no request
+        # owns, so the per-request loop below never writes them.  With
+        # empty_like they hold arbitrary memory and flow into wo_b's attn_tp
+        # all-reduce and the MoE a2a, where a NaN/Inf would escape the row
+        # boundary and could poison collective communication.  Zeros keep the
+        # dummy rows inert (0 * weight = 0) without touching the real rows,
+        # which the loop fully overwrites via out[offset:end] = ...
+        out = torch.zeros_like(q)
+        offset = 0
+        # The operator's ``PA_BSND`` view of this layer's compressed indexer
+        # keys; a pure reshape of the pool buffer, shared by every request.
+        indexer_key_view = (
+            pool.indexer_key_view(layer.layer_id)
+            if layer.indexer.use_npu_indexer()
+            else None
+        )
+        for rp, total_len, length in zip(reqs, seq_lens, lens):
+            # DP attention pads every rank to the same batch shape, so padded
+            # rows arrive here as ghost requests: seq_len == 0 but a decode
+            # token count of 1.  They carry no cache and must be skipped.
+            if length == 0 or total_len == 0:
+                continue
+            end = offset + length
+            prefix_len = total_len - length
+            pos_i = positions[offset:end]
+            q_i = q[offset:end]
+            q_lora_i = q_lora[offset:end]
+            x_i = x[offset:end]
+
+            slots = req_to_token[rp, :total_len].to(torch.long)
+
+            nblk = total_len // layer.compress_ratio
+            if nblk > 0:
+                comp_slots = slots[
+                    layer.compress_ratio - 1 : nblk * layer.compress_ratio : layer.compress_ratio
+                ]
+                comp, idx_comp = pool.get_csa_comp(layer.layer_id, comp_slots)
+            else:
+                comp = None
+                idx_comp = None
+                comp_slots = slots[:0]
+
+            # Raw window: gathered per query from the ring.  ``raw_idx`` is a
+            # local offset into that gather, so the run it indexes is sized by
+            # the window (L * raw_width), not by the chunk length.
+            raw_kv_full, raw_idx = GlmCsaAttnBackend.raw_window_by_query(
+                layer, pool, rp, pos_i
+            )
+            raw_kv = layer.compressor.raw_window(raw_kv_full)
+            comp_idx = layer.indexer(
+                x_i,
+                q_lora_i,
+                idx_comp,
+                pos_i,
+                layer.compress_ratio,
+                offset=raw_kv.shape[0],
+                key_view=indexer_key_view,
+                block_table=(
+                    None
+                    if indexer_key_view is None
+                    else pool.indexer_block_table(comp_slots, check_align=True)
+                ),
+                prefix_len=prefix_len,
+            )
+            if use_sfa:
+                # SFA consumes the raw window and the compressed cache
+                # separately; ``comp_idx`` is offset by the raw-window length,
+                # so subtract it to recover the local block id (0..nblk-1).
+                raw_len = raw_kv.shape[0]
+                sfa_raw_windows.append(raw_kv)
+                if nblk > 0:
+                    sfa_block_tables.append(
+                        (comp_slots // layer.compress_ratio).to(torch.int32)
+                    )
+                else:
+                    sfa_block_tables.append(
+                        torch.empty(0, dtype=torch.int32, device=x.device)
+                    )
+                sfa_raw_indices.append(raw_idx)
+                sfa_comp_indices.append(
+                    torch.where(comp_idx >= 0, comp_idx - raw_len, comp_idx)
+                )
+                sfa_lens.append(length)
+            else:
+                topk = torch.cat([raw_idx, comp_idx], dim=1)
+                kv_for_attn = (
+                    raw_kv if comp is None else torch.cat([raw_kv, comp], dim=0)
+                )
+                out[offset:end] = GlmCsaAttnBackend.attend(
+                    layer, q_i, kv_for_attn, topk
+                )
+            offset = end
+
+        if use_sfa:
+            out = run_sfa(
+                q=q[:offset],
+                raw_windows=sfa_raw_windows,
+                comp_cache=pool.comp_cache_view(layer.layer_id),
+                block_tables=sfa_block_tables,
+                raw_indices=sfa_raw_indices,
+                comp_indices=sfa_comp_indices,
+                lens=sfa_lens,
+                softmax_scale=layer.softmax_scale,
+                attn_sink=layer.attn_sink,
+                decode=True,
+            )
+        return out                                                 # [T,H,D]
+
+    # ------------------------------------------------------------------
+    # dispatch
+    # ------------------------------------------------------------------
+    @staticmethod
+    def forward(
+        layer,
+        q: torch.Tensor,           # [T, H, D] projected + rms-normed
+        x: torch.Tensor,           # [T, hidden]
+        q_lora: torch.Tensor,      # [T, lora]
+        positions: torch.Tensor,   # [T]
+        forward_batch,
+        pool: "GlmCsaTokenToKVPool",
+    ) -> torch.Tensor:
+        """Dispatch to the graph-safe or eager path.
+
+        Returns ``[T, n_local_heads, head_dim]`` (the model layer runs the
+        output projection on the result).
+        """
+        # Graph-safe fast paths: when the runner captured a decode/verify
+        # graph, take the pure-device route so the whole forward is replayable.
+        # The eager path (host sync + per-request python loop) is graph-breaking
+        # and must not run inside capture/replay.
+        if (
+            getattr(forward_batch, "can_run_decode_cuda_graph", False)
+            and sfa_available()
+            # The eager compressor walks the batch on the host, which is not
+            # replayable inside a captured graph.
+            and _compressor_impl() == "compressor_v2"
+        ):
+            if (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            ):
+                return GlmCsaAttnBackend.forward_graph(
+                    layer, q, x, q_lora, positions, forward_batch, pool
+                )
+        return GlmCsaAttnBackend.forward_eager(
+            layer, q, x, q_lora, positions, forward_batch, pool
+        )
+
+
+# CSA layers call the static compute methods directly on the class:
+#   GlmCsaAttnBackend.forward(layer, q, x, q_lora, positions, forward_batch, pool)
+# The framework creates a wrapper instance via attn_backend_wrapper for the
+# metadata lifecycle; no module-level singleton is needed.

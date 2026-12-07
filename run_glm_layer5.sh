@@ -2,7 +2,6 @@ export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/z00890001/g123_mxfp8
 
 export SGLANG_ADMIN_API_KEY=123
-# pip install --no-build-isolation --force-reinstall --no-deps /mnt/share/z00890001/codeagent/opentile/ascend_o_runtime-0.2.1
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
 export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=4096
 
