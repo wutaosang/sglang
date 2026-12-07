@@ -51,7 +51,9 @@ from sglang.srt.utils import print_info_once
 
 def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     y = x.float()
-    y = y * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + eps)
+    # Scale in place: the rsqrt is derived from ``y`` before it is modified,
+    # so this matches ``y * rsqrt(...)`` while skipping one fp32 temporary.
+    y.mul_(torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + eps))
     return y.to(x.dtype)
 
 
@@ -409,6 +411,107 @@ class GlmCsaIndexer(nn.Module):
         )
         return torch.cat([topk_idx, pad], dim=1)
 
+    def forward_npu_batched(
+        self,
+        *,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        positions: torch.Tensor,
+        key_view: torch.Tensor,
+        block_tables: list,
+        block_counts: list,
+        lens: list,
+        ratio: int,
+        bucket_size: int = 8,
+    ) -> torch.Tensor:
+        """One fused ranking call per bucket of requests.
+
+        The operator still needs one batch entry per query token -- its causal
+        cut differs per token -- but the query/weight projection and the
+        operator launch are shared across a bucket of requests instead of
+        repeated once per request.  ``block_tables`` holds each request's key
+        page indices (``pool.indexer_page_table``) and ``block_counts`` its
+        compressed block count ``N_i``: the table is page-indexed, while the
+        operator's ``key_lens`` is in compressed blocks.  A request's table is
+        padded to its bucket's ``P_max`` and blocks past its own ``N_i`` are
+        masked by ``key_lens``.
+
+        Requests are bucketed by page count (sorted, ``bucket_size`` per
+        bucket) so a short-prefix request is not padded to a long-prefix
+        request's table -- that padding is the one cost batching could
+        otherwise add.
+
+        Returns ``[T, index_topk]`` long block ids **relative to each request's
+        history** (``0..N_i-1``), ``-1`` for unused lanes.  The caller adds the
+        raw-window offset.
+        """
+        T = q.shape[0]
+        out = torch.full(
+            (T, self.index_topk), -1, dtype=torch.long, device=q.device
+        )
+        if T == 0:
+            return out
+
+        starts = []
+        off = 0
+        for L in lens:
+            starts.append(off)
+            off += L
+        # Group similar page counts so the per-bucket table width stays close
+        # to each request's own table.
+        order = sorted(range(len(lens)), key=lambda i: block_tables[i].shape[0])
+        for b0 in range(0, len(order), bucket_size):
+            bucket = order[b0 : b0 + bucket_size]
+            page_max = max(block_tables[i].shape[0] for i in bucket)
+            nblk_max = max(block_counts[i] for i in bucket)
+            if page_max == 0 or nblk_max == 0:
+                continue
+            rows = []
+            row_idx = []
+            key_lens = []
+            for i in bucket:
+                L = lens[i]
+                n_i = block_counts[i]
+                p_i = block_tables[i].shape[0]
+                bt = block_tables[i]
+                if p_i < page_max:
+                    bt = torch.cat([bt, bt.new_zeros(page_max - p_i)])
+                # All tokens of a request share its page table; the operator's
+                # per-token causal cut comes from key_lens below.  Padded pages
+                # sit past ceil(key_lens / block_size), so they are never read.
+                rows.append(bt.unsqueeze(0).expand(L, page_max))
+                row_idx.append(
+                    torch.arange(starts[i], starts[i] + L, device=q.device)
+                )
+                pos_i = positions[starts[i] : starts[i] + L]
+                key_lens.append(
+                    ((pos_i + 1) // ratio).clamp(max=n_i).to(torch.int32)
+                )
+            flat_block_table = torch.cat(rows, dim=0).contiguous()
+            row_idx = torch.cat(row_idx)
+            key_lens = torch.cat(key_lens)
+
+            topk_idx = compressed_block_topk(
+                query=q.index_select(0, row_idx),
+                key_view=key_view,
+                weights=weights.index_select(0, row_idx),
+                flat_block_table=flat_block_table,
+                cu_seqlens_q=torch.arange(
+                    1, row_idx.numel() + 1, dtype=torch.int32, device=q.device
+                ),
+                key_lens_per_query=key_lens,
+                topk=min(self.index_topk, nblk_max),
+            )
+            topk_idx = torch.where(
+                topk_idx < key_lens.unsqueeze(1),
+                topk_idx,
+                torch.full_like(topk_idx, -1),
+            )
+            out[row_idx] = self._pad_topk(
+                topk_idx.to(torch.long), self.index_topk
+            )
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -743,6 +846,17 @@ class GlmCsaAttention(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("indexer", prefix),
         )
+        self._wo_a_fp32_cache: Optional[torch.Tensor] = None
+
+    def _wo_a_fp32(self) -> torch.Tensor:
+        """fp32 ``wo_a`` view, cached to avoid a per-step bf16->fp32 copy."""
+        cache = self._wo_a_fp32_cache
+        if cache is None or cache.device != self.wo_a.weight.device:
+            cache = self.wo_a.weight.view(
+                self.n_local_groups, self.o_lora_rank, self.per_group_dim
+            ).float()
+            self._wo_a_fp32_cache = cache
+        return cache
 
     def forward(
         self,
@@ -785,10 +899,7 @@ class GlmCsaAttention(nn.Module):
         # Output projection (shared by the graph and eager paths).
         out = out.reshape(-1, self.n_local_heads * self.head_dim)
         out = out.view(-1, self.n_local_groups, self.per_group_dim)
-        wo_a = self.wo_a.weight.view(
-            self.n_local_groups, self.o_lora_rank, self.per_group_dim
-        )
-        out = torch.einsum("lgd,grd->lgr", out.float(), wo_a.float())
+        out = torch.einsum("lgd,grd->lgr", out.float(), self._wo_a_fp32())
         out = out.to(hidden_states.dtype)
         out = out.reshape(-1, self.n_local_groups * self.o_lora_rank)
         out, _ = self.wo_b(out)

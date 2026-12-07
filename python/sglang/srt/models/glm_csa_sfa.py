@@ -12,7 +12,9 @@ The operator directories live outside the sglang tree.  Set
 ``sparsemla_decode/sfa_decode_o.py`` (default:
 ``/mnt/share/z00890001/codeagent/opentile``).  ``ascend_o_runtime`` must be
 installed in the environment.  If the decode import fails, :func:`sfa_available`
-returns ``False`` and the caller keeps the eager ``_attend`` path.
+returns ``False`` and the caller keeps the eager ``_attend`` path.  The prefill
+operator is opt-in via ``SGLANG_GLM_CSA_SFA_PREFILL=1``; by default prefill
+uses the eager ``_attend`` path, which is much faster on the current kernel.
 """
 
 from __future__ import annotations
@@ -79,6 +81,21 @@ def sfa_available() -> bool:
 
 
 def sfa_prefill_available() -> bool:
+    """Whether the prefill SFA operator may serve prefill.
+
+    The prefill operator is opt-in: on the trimmed g123 model it is 2x slower
+    than the eager ``_attend`` path for 1k prompts and 11-17x slower for
+    8k-16k prompts, while the eager path is itself 1.5-3x faster than the
+    pre-SFA baseline.  Set ``SGLANG_GLM_CSA_SFA_PREFILL=1`` to enable it once
+    the kernel is fast enough.
+    """
+    if os.environ.get("SGLANG_GLM_CSA_SFA_PREFILL", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return False
     return _PREFILL is not None and sfa_available()
 
 
