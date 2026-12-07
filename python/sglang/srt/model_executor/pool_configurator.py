@@ -567,6 +567,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     index_head_dim=int(text_config.index_head_dim),
                     num_layers=num_layers,
                     element_size=kv_size,
+                    mxfp8=self.kv_cache_dtype_str == "mxfp8",
                 )
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
