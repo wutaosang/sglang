@@ -37,9 +37,9 @@ from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
-from sglang.srt.models.glm_csa_indexer_o_ops import (
-    compressed_block_topk_indexer_o,
-    indexer_o_unavailable_reason,
+from sglang.srt.models.glm_csa_indexer_opentile_ops import (
+    compressed_block_topk_indexer_opentile,
+    indexer_opentile_unavailable_reason,
 )
 from sglang.srt.models.glm_csa_indexer_ops import (
     compressed_block_topk,
@@ -285,7 +285,7 @@ class GlmCsaIndexer(nn.Module):
         self.q_lora_rank = config.q_lora_rank
         self.softmax_scale = self.head_dim**-0.5
         self._use_npu_indexer: Optional[bool] = None
-        self._use_indexer_o: Optional[bool] = None
+        self._use_indexer_opentile: Optional[bool] = None
 
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
@@ -328,7 +328,7 @@ class GlmCsaIndexer(nn.Module):
                 )
         return self._use_npu_indexer
 
-    def use_indexer_o(self) -> bool:
+    def use_indexer_opentile(self) -> bool:
         """Whether the self-contained ``csa_indexer.o`` operator serves this layer.
 
         Unlike :meth:`use_npu_indexer` (which scores pre-compressed blocks from
@@ -342,9 +342,9 @@ class GlmCsaIndexer(nn.Module):
         ``eager`` / ``npu`` (the default) opt out, so the operator is only used
         when explicitly requested.
         """
-        if self._use_indexer_o is None:
+        if self._use_indexer_opentile is None:
             impl = _indexer_impl()
-            reason = indexer_o_unavailable_reason(
+            reason = indexer_opentile_unavailable_reason(
                 hidden_size=self.hidden_size,
                 q_lora_rank=self.q_lora_rank,
                 index_head_dim=self.head_dim,
@@ -355,12 +355,12 @@ class GlmCsaIndexer(nn.Module):
             )
             if reason is None and impl != "opentile":
                 reason = f"{_INDEXER_IMPL_ENV}={impl}"
-            self._use_indexer_o = reason is None
+            self._use_indexer_opentile = reason is None
             if reason is not None:
                 print_info_once(
                     f"GLM-CSA indexer does not use csa_indexer.o: {reason}"
                 )
-        return self._use_indexer_o
+        return self._use_indexer_opentile
 
     def _projections(
         self, x: torch.Tensor, qr: torch.Tensor, *, fused: bool = False
@@ -559,14 +559,14 @@ class GlmCsaIndexer(nn.Module):
         if (
             prefix_len is not None
             and prefix_len == 0
-            and self.use_indexer_o()
+            and self.use_indexer_opentile()
         ):
             num_blocks = L // ratio
             if num_blocks == 0:
                 return torch.full(
                     (L, self.index_topk), -1, dtype=torch.long, device=x.device
                 )
-            topk_idx = self.forward_indexer_o(
+            topk_idx = self.forward_indexer_opentile(
                 x=x, qr=qr, ratio=ratio, num_blocks=num_blocks
             )
             topk_idx = topk_idx.to(torch.long)
@@ -687,12 +687,14 @@ class GlmCsaIndexer(nn.Module):
         )
         return self._pad_topk(topk_idx.to(torch.long), self.index_topk)
 
-    def forward_indexer_o(
+    def forward_indexer_opentile(
         self,
         x: torch.Tensor,
         qr: torch.Tensor,
         ratio: int,
         num_blocks: int,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        base_offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Fused ranking through the self-contained ``csa_indexer.o`` operator.
 
@@ -702,23 +704,33 @@ class GlmCsaIndexer(nn.Module):
         weights.  It therefore needs the full sequence's ``x`` / ``qr``, which
         is only available on the initial prefill (``prefix_len == 0``).
 
-        ``x`` / ``qr``:  ``[T, hidden]`` / ``[T, q_lora_rank]`` for the full
-                         sequence (the caller's ``x_i`` on initial prefill).
+        ``x`` / ``qr``:  ``[T, hidden]`` / ``[T, q_lora_rank]`` for the packed
+                         sequence(s) (the caller's ``x_i`` on initial prefill).
         ``ratio``:       compression ratio (``2`` for GLM-CSA).
         ``num_blocks``:  ``T // ratio`` compressed blocks (unused by the operator
                          directly, but kept for signature symmetry with
                          :meth:`forward_npu` and future validation).
+        ``cu_seqlens``:  ``[B+1]`` int32 segment boundaries.  Omitted for the
+                         single-request case (``[0, T]``).
+        ``base_offsets``: ``[B]`` int64 compressed-block base offset per segment
+                         in the operator's packed workspace.  Omitted for the
+                         single-request case (``[0]``); :meth:`forward_indexer_opentile_batched`
+                         derives it from the segment lengths.
 
         Returns ``[T, index_topk]`` int64 compressed block ids
         (``0..num_blocks-1``), ``-1`` for unused lanes -- the same *set* contract
         as :meth:`forward_npu`; the caller adds the raw-window offset.
         """
         T = x.shape[0]
-        # Single request, full sequence: B=1, cu_seqlens=[0, T], base_offsets=[0].
-        cu_seqlens = torch.tensor([0, T], dtype=torch.int32, device=x.device)
-        base_offsets = torch.zeros(1, dtype=torch.long, device=x.device)
+        if cu_seqlens is None:
+            # Single request, full sequence: B=1, cu_seqlens=[0, T].
+            cu_seqlens = torch.tensor([0, T], dtype=torch.int32, device=x.device)
+        if base_offsets is None:
+            base_offsets = torch.zeros(
+                cu_seqlens.numel() - 1, dtype=torch.long, device=x.device
+            )
 
-        topk_idx = compressed_block_topk_indexer_o(
+        topk_idx = compressed_block_topk_indexer_opentile(
             x=x,
             qr=qr,
             cu_seqlens=cu_seqlens,
@@ -739,6 +751,47 @@ class GlmCsaIndexer(nn.Module):
         # with -1 for unused lanes and applies the causal mask internally.
         return topk_idx
 
+    def forward_indexer_opentile_batched(
+        self,
+        x: torch.Tensor,
+        qr: torch.Tensor,
+        lens: torch.Tensor,
+        ratio: int,
+    ) -> torch.Tensor:
+        """Batched initial-prefill ranking through ``csa_indexer.o``.
+
+        ``x`` / ``qr`` are the packed query rows of ``B`` initial-prefill
+        requests (each with no cached prefix), ``lens`` their row counts as an
+        int32 device tensor.  The operator compresses every segment from its own
+        raw hidden states, so the segments' compressed blocks are laid out
+        contiguously in its workspace: ``base_offsets`` is the cumulative
+        complete-block count.  The returned ids stay request-local
+        (``0..nblk_i-1``), the same contract as the single-request call.
+
+        Only requests whose whole sequence is in ``x`` may be included; a
+        chunked-prefill request (``prefix_len > 0``) still needs the per-request
+        fallback in :meth:`forward`.
+        """
+        B = lens.shape[0]
+        if B == 0:
+            return torch.full(
+                (0, self.index_topk), -1, dtype=torch.long, device=x.device
+            )
+        lens_i32 = lens.to(torch.int32)
+        cu_seqlens = torch.zeros(B + 1, dtype=torch.int32, device=x.device)
+        cu_seqlens[1:] = torch.cumsum(lens_i32, dim=0)
+        # Complete blocks per segment; the operator only compresses whole
+        # ratio-token blocks, so a trailing partial block is not counted.
+        nblk = (lens_i32 // ratio).to(torch.long)
+        base_offsets = torch.cumsum(nblk, dim=0) - nblk
+        return self.forward_indexer_opentile(
+            x=x,
+            qr=qr,
+            ratio=ratio,
+            num_blocks=0,
+            cu_seqlens=cu_seqlens,
+            base_offsets=base_offsets,
+        )
 
 
 class GlmCsaAttention(nn.Module):

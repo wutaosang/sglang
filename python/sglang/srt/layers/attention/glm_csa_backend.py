@@ -29,6 +29,7 @@ Two forward routes:
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -343,6 +344,37 @@ class GlmCsaGraphMetadata:
                 torch.full_like(self.comp_slots_new, -1),
             ).reshape(-1)
         )
+
+
+@dataclass
+class _EagerBatch:
+    """Per-request row layout of an eager batch (decode / verify / prefill)."""
+
+    rp_t: torch.Tensor
+    seq_lens_t: torch.Tensor
+    batch_size: int
+    reqs: list
+    seq_lens: list
+    lens: list
+    lens_t: torch.Tensor
+    is_decode: bool
+    is_prefill: bool
+
+
+@dataclass
+class _EagerIndexMeta:
+    """Per-request compressed-block metadata for the eager attention loop."""
+
+    comp_slots: list
+    block_ids: list
+    pages: list
+    nblk: list
+    real_reqs: list
+    req_offsets: list
+    total_real: int
+    key_view: Optional[torch.Tensor]
+    batched: bool
+    batched_opentile: bool
 
 
 # ---------------------------------------------------------------------------
@@ -1239,10 +1271,83 @@ class GlmCsaAttnBackend:
         mode). Walks the batch on the host, so it is graph-breaking and must
         not run inside capture/replay.
 
+        The work is split into phases, each in its own ``_eager_*`` helper:
+
+        1. :meth:`_eager_batch_layout` -- per-request row layout + host mirrors.
+        2. :meth:`_eager_prepare_raw_window` -- prefill chunk projection and the
+           pre-write ring snapshot.
+        3. :meth:`_eager_compress` -- one fused compressor call for the batch.
+        4. :meth:`_eager_index_meta` -- per-request compressed-block metadata.
+        5. :meth:`_eager_batched_indexer` -- the fewest fused indexer calls.
+        6. :meth:`_eager_attention` -- per-request SFA / eager attention.
+
         Returns ``[T, n_local_heads, head_dim]`` (before the output
         projection, which the model layer runs).
         """
         req_to_token = get_req_to_token_pool().req_to_token
+        batch = GlmCsaAttnBackend._eager_batch_layout(forward_batch, x)
+
+        # The prefill raw window is built from this chunk's own ``wkv``
+        # projection; snapshot the ring before the compressor writes it.
+        raw_chunk = None
+        ring_raw = None
+        if batch.is_prefill:
+            raw_chunk, ring_raw = GlmCsaAttnBackend._eager_prepare_raw_window(
+                layer, x, pool, batch.rp_t
+            )
+
+        GlmCsaAttnBackend._eager_compress(layer, x, pool, req_to_token, batch)
+
+        # SFA has a separate variable-length prefill operator; use it for
+        # extend / chunked-prefill only when explicitly opted in.
+        use_sfa = (sfa_available() and batch.is_decode) or (
+            sfa_prefill_available() and batch.is_prefill
+        )
+        # Zero-init only when DP attention padded the batch with ghost rows
+        # (seq_len == 0) that the per-request loop never writes.  Those rows
+        # flow into wo_b's attn_tp all-reduce and the MoE a2a, where a NaN/Inf
+        # would escape the row boundary and could poison collective
+        # communication.  Zeros keep them inert; without ghosts ``empty_like``
+        # avoids a full-buffer memset that the loop would overwrite anyway.
+        has_ghost = any(
+            length == 0 or total_len == 0
+            for total_len, length in zip(batch.seq_lens, batch.lens)
+        ) or sum(batch.lens) != q.shape[0]
+
+        meta = GlmCsaAttnBackend._eager_index_meta(
+            layer, pool, req_to_token, batch
+        )
+        comp_idx_all, idx_is_local = GlmCsaAttnBackend._eager_batched_indexer(
+            layer, x, q_lora, positions, batch, meta
+        )
+        return GlmCsaAttnBackend._eager_attention(
+            layer,
+            q,
+            x,
+            q_lora,
+            positions,
+            pool,
+            batch,
+            meta,
+            comp_idx_all,
+            idx_is_local,
+            raw_chunk,
+            ring_raw,
+            use_sfa,
+            has_ghost,
+        )
+
+    # ------------------------------------------------------------------
+    # eager path phases (called by forward_eager)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _eager_batch_layout(forward_batch, x) -> "_EagerBatch":
+        """Resolve the per-request row layout of an eager batch.
+
+        Builds the device-side compressor inputs (``rp_t`` / ``seq_lens_t`` /
+        ``lens_t``) and the host mirrors the per-request loop needs, so the
+        rest of the eager path never re-derives them.
+        """
         # Build the compressor metadata on device from the tensors the batch
         # already carries.  This path runs once per layer, so doing the
         # ``cumsum`` / ``start_pos`` arithmetic on device avoids a per-layer
@@ -1251,9 +1356,9 @@ class GlmCsaAttnBackend:
         seq_lens_t = forward_batch.seq_lens.to(torch.int32)
         batch_size = rp_t.shape[0]
 
-        # Host mirrors for the per-request loop below.  Prefer the CPU copies
-        # the scheduler maintains so this is a plain host read (no D2H); only
-        # fall back to ``.tolist()`` when a mirror is absent.
+        # Host mirrors for the per-request loop.  Prefer the CPU copies the
+        # scheduler maintains so this is a plain host read (no D2H); only fall
+        # back to ``.tolist()`` when a mirror is absent.
         rp_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
         reqs = (
             rp_cpu.tolist()
@@ -1267,10 +1372,11 @@ class GlmCsaAttnBackend:
             else forward_batch.seq_lens.tolist()
         )
 
-        if forward_batch.forward_mode.is_decode():
+        mode = forward_batch.forward_mode
+        if mode.is_decode():
             lens = [1] * batch_size
             lens_t = torch.ones(batch_size, dtype=torch.int32, device=x.device)
-        elif forward_batch.forward_mode.is_target_verify():
+        elif mode.is_target_verify():
             # NPU target-verify: seq_lens excludes the draft window; each
             # request contributes spec_info.draft_token_num rows.
             draft_n = int(forward_batch.spec_info.draft_token_num)
@@ -1307,37 +1413,52 @@ class GlmCsaAttnBackend:
                     ]
                 )
 
-        forward_mode = forward_batch.forward_mode
-        is_decode = forward_mode.is_decode()
         # Chunked prefill (MIXED) shares the extend row layout.  TARGET_VERIFY
         # also reports ``is_extend()`` but has its own graph/eager handling, so
         # exclude it here.
-        is_prefill = forward_mode.is_extend() and not forward_mode.is_target_verify()
-
-        # Prefill raw window is built from this chunk's own ``wkv`` projection:
-        # the per-request ring keeps only ``ring_size`` rows, so a chunk longer
-        # than the ring would overwrite the rows earlier queries still read.
-        # Snapshot the ring first for the prefix tail the first queries need.
-        raw_chunk = None
-        ring_raw = None
-        if is_prefill:
-            wkv, _ = layer.compressor.op_weights()
-            raw_proj = torch.nn.functional.linear(
-                x.to(wkv.dtype), wkv[layer.head_dim : 2 * layer.head_dim]
-            )
-            raw_chunk = layer.compressor.norm(raw_proj.to(torch.bfloat16))
-            ring_state = pool.get_csa_state_view(layer.layer_id)
-            ring_raw = layer.compressor.raw_window(ring_state[rp_t])
-
-        # One fused compressor call for the whole batch (TH layout).  It writes
-        # the fp32 state rows that the raw window below and the next forward's
-        # prefix reuse read back.
-        cu_seqlens = torch.zeros(
-            batch_size + 1, dtype=torch.int32, device=x.device
+        return _EagerBatch(
+            rp_t=rp_t,
+            seq_lens_t=seq_lens_t,
+            batch_size=batch_size,
+            reqs=reqs,
+            seq_lens=seq_lens,
+            lens=lens,
+            lens_t=lens_t,
+            is_decode=mode.is_decode(),
+            is_prefill=mode.is_extend() and not mode.is_target_verify(),
         )
-        cu_seqlens[1:] = lens_t.cumsum(0)
-        seqused = lens_t
-        start_pos = seq_lens_t - lens_t
+
+    @staticmethod
+    def _eager_prepare_raw_window(layer, x, pool, rp_t):
+        """Prefill raw-window inputs: this chunk's projection + ring snapshot.
+
+        The per-request ring keeps only ``ring_size`` rows, so a chunk longer
+        than the ring would overwrite the rows earlier queries still read.  The
+        chunk projection is therefore the primary source, and the ring snapshot
+        (taken before the compressor writes this chunk) covers the few prefix
+        positions the first queries still look at.
+        """
+        wkv, _ = layer.compressor.op_weights()
+        raw_proj = torch.nn.functional.linear(
+            x.to(wkv.dtype), wkv[layer.head_dim : 2 * layer.head_dim]
+        )
+        raw_chunk = layer.compressor.norm(raw_proj.to(torch.bfloat16))
+        ring_state = pool.get_csa_state_view(layer.layer_id)
+        ring_raw = layer.compressor.raw_window(ring_state[rp_t])
+        return raw_chunk, ring_raw
+
+    @staticmethod
+    def _eager_compress(layer, x, pool, req_to_token, batch) -> None:
+        """One fused compressor call for the whole batch (TH layout).
+
+        It writes the fp32 state rows that the raw window and the next
+        forward's prefix reuse read back.
+        """
+        cu_seqlens = torch.zeros(
+            batch.batch_size + 1, dtype=torch.int32, device=x.device
+        )
+        cu_seqlens[1:] = batch.lens_t.cumsum(0)
+        start_pos = batch.seq_lens_t - batch.lens_t
         # ``ceil(length / ratio)`` is a safe upper bound for the number of
         # blocks a request can complete; it only needs the host-side ``lens``
         # list, so no device sync is required.  ``_row_to_slot`` masks the
@@ -1345,7 +1466,7 @@ class GlmCsaAttnBackend:
         max_new = max(
             (
                 (length + layer.compress_ratio - 1) // layer.compress_ratio
-                for length in lens
+                for length in batch.lens
             ),
             default=0,
         )
@@ -1354,126 +1475,217 @@ class GlmCsaAttnBackend:
             x,
             pool,
             req_to_token,
-            rp_t,
+            batch.rp_t,
             cu_seqlens,
-            seqused,
+            batch.lens_t,
             start_pos,
             max_new,
         )
 
-        # SFA has a separate variable-length prefill operator; use it for
-        # extend / chunked-prefill only when explicitly opted in.
-        use_sfa = (sfa_available() and is_decode) or (
-            sfa_prefill_available() and is_prefill
-        )
-        sfa_raw_windows = []
-        sfa_block_tables = []
-        sfa_raw_indices = []
-        sfa_comp_indices = []
-        sfa_lens = []
-        # Zero-init only when DP attention padded the batch with ghost rows
-        # (seq_len == 0) that the per-request loop below never writes.  Those
-        # rows flow into wo_b's attn_tp all-reduce and the MoE a2a, where a
-        # NaN/Inf would escape the row boundary and could poison collective
-        # communication.  Zeros keep them inert; without ghosts ``empty_like``
-        # avoids a full-buffer memset that the loop would overwrite anyway.
-        has_ghost = any(
-            length == 0 or total_len == 0
-            for total_len, length in zip(seq_lens, lens)
-        ) or sum(lens) != q.shape[0]
-        out = torch.zeros_like(q) if has_ghost else torch.empty_like(q)
-        offset = 0
-        # The operator's ``PA_BSND`` view of this layer's compressed indexer
-        # keys; a pure reshape of the pool buffer, shared by every request.
-        indexer_key_view = (
+    @staticmethod
+    def _eager_index_meta(layer, pool, req_to_token, batch) -> "_EagerIndexMeta":
+        """Per-request compressed-block metadata for the attention loop.
+
+        Also decides which fused indexer can serve the batch: the page tables
+        are only built for ``lightning_indexer`` (``csa_indexer.o`` fuses from
+        raw hidden states and never reads them).
+        """
+        key_view = (
             pool.indexer_key_view(layer.layer_id)
             if layer.indexer.use_npu_indexer()
             else None
         )
+        batched = (
+            batch.is_prefill
+            and key_view is not None
+            and not layer.indexer.use_indexer_opentile()
+        )
+        batched_opentile = batch.is_prefill and layer.indexer.use_indexer_opentile()
 
-        # Per-request compressed block ids, indexed directly at each block's
-        # last token (``(b+1)*ratio-1``) instead of gathering the whole
-        # ``req_to_token`` row.  ``comp_slots`` are the physical block-end
-        # slots; ``block_ids`` is the SFA compressed block id (slot // ratio)
-        # and ``pages`` the indexer operator's key page table.
-        req_comp_slots = [None] * batch_size
-        req_block_ids = [None] * batch_size
-        req_pages = [None] * batch_size
-        req_nblk = [0] * batch_size
-        for req_i, (rp, total_len, length) in enumerate(zip(reqs, seq_lens, lens)):
+        device = req_to_token.device
+        comp_slots = [None] * batch.batch_size
+        block_ids = [None] * batch.batch_size
+        pages = [None] * batch.batch_size
+        nblk = [0] * batch.batch_size
+        req_offsets = [0] * batch.batch_size
+        real_reqs = []
+        offset = 0
+        for req_i, (rp, total_len, length) in enumerate(
+            zip(batch.reqs, batch.seq_lens, batch.lens)
+        ):
+            # DP attention pads every rank to the same batch shape, so padded
+            # rows arrive as ghost requests: seq_len == 0 but a decode token
+            # count of 1.  They carry no cache and must be skipped.
             if length == 0 or total_len == 0:
                 continue
-            nblk = total_len // layer.compress_ratio
-            req_nblk[req_i] = nblk
-            if nblk > 0:
-                b = torch.arange(nblk, device=x.device)
+            req_offsets[req_i] = offset
+            offset += length
+            real_reqs.append(req_i)
+
+            n = total_len // layer.compress_ratio
+            nblk[req_i] = n
+            if n > 0:
+                b = torch.arange(n, device=device)
                 block_end = ((b + 1) * layer.compress_ratio - 1).long()
-                comp_slots = req_to_token[rp, block_end].to(torch.long)
-                req_comp_slots[req_i] = comp_slots
-                req_block_ids[req_i] = (comp_slots // layer.compress_ratio).to(
-                    torch.int32
-                )
-                req_pages[req_i] = pool.indexer_page_table(
-                    comp_slots, check_align=True
+                slots = req_to_token[rp, block_end].to(torch.long)
+                comp_slots[req_i] = slots
+                block_ids[req_i] = (slots // layer.compress_ratio).to(torch.int32)
+                pages[req_i] = (
+                    pool.indexer_page_table(slots, check_align=True)
+                    if batched
+                    else None
                 )
             else:
-                req_comp_slots[req_i] = torch.empty(
-                    0, dtype=torch.long, device=x.device
-                )
-                req_block_ids[req_i] = torch.empty(
-                    0, dtype=torch.int32, device=x.device
-                )
-                req_pages[req_i] = torch.empty(
-                    0, dtype=torch.int32, device=x.device
-                )
+                comp_slots[req_i] = torch.empty(0, dtype=torch.long, device=device)
+                block_ids[req_i] = torch.empty(0, dtype=torch.int32, device=device)
+                pages[req_i] = torch.empty(0, dtype=torch.int32, device=device)
 
-        # Prefill: project the indexer query/weights once for the whole batch
-        # and rank every request's compressed history in a single fused call.
-        # Decode/verify and the eager/opentile indexers keep the per-request
-        # call below.
-        batched_indexer = (
-            is_prefill
-            and indexer_key_view is not None
-            and not layer.indexer.use_indexer_o()
+        return _EagerIndexMeta(
+            comp_slots=comp_slots,
+            block_ids=block_ids,
+            pages=pages,
+            nblk=nblk,
+            real_reqs=real_reqs,
+            req_offsets=req_offsets,
+            total_real=offset,
+            key_view=key_view,
+            batched=batched,
+            batched_opentile=batched_opentile,
         )
+
+    @staticmethod
+    def _eager_batched_indexer(layer, x, q_lora, positions, batch, meta):
+        """Rank the compressed history in as few fused calls as possible.
+
+        ``lightning_indexer`` scores pre-compressed blocks from the pool and
+        covers every real request; ``csa_indexer.o`` fuses from raw hidden
+        states and covers only initial-prefill requests (``prefix_len == 0``).
+        Both return request-local block ids, so the attention loop must not
+        undo a raw-window offset on them.  Requests neither path covers keep
+        the per-request call in the loop.
+
+        Returns ``(comp_idx_all, idx_is_local)``; ``comp_idx_all`` is ``None``
+        when no batched path applies.
+        """
         comp_idx_all = None
-        if batched_indexer:
-            real_pages = []
-            real_counts = []
-            real_lens = []
-            for req_i, (total_len, length) in enumerate(zip(seq_lens, lens)):
-                if length == 0 or total_len == 0:
-                    continue
-                real_pages.append(req_pages[req_i])
-                real_counts.append(req_nblk[req_i])
-                real_lens.append(length)
-            total_real = sum(real_lens)
+        idx_is_local = [False] * batch.batch_size
+
+        if meta.batched:
+            real_pages = [meta.pages[i] for i in meta.real_reqs]
+            real_counts = [meta.nblk[i] for i in meta.real_reqs]
+            real_lens = [batch.lens[i] for i in meta.real_reqs]
             idx_q_all, idx_w_all = layer.indexer._projections(
-                x[:total_real], q_lora[:total_real], fused=True
+                x[: meta.total_real], q_lora[: meta.total_real], fused=True
             )
             comp_idx_all = layer.indexer.forward_npu_batched(
                 q=idx_q_all,
                 weights=idx_w_all,
-                positions=positions[:total_real],
-                key_view=indexer_key_view,
+                positions=positions[: meta.total_real],
+                key_view=meta.key_view,
                 block_tables=real_pages,
                 block_counts=real_counts,
                 lens=real_lens,
                 ratio=layer.compress_ratio,
             )
+            for req_i in meta.real_reqs:
+                idx_is_local[req_i] = True
+        elif meta.batched_opentile:
+            # Only requests whose full sequence is in this chunk can be fused
+            # from raw hidden states; chunked-prefill rows fall back below.
+            sel_reqs = [
+                i
+                for i in meta.real_reqs
+                if batch.seq_lens[i] - batch.lens[i] == 0
+            ]
+            if sel_reqs:
+                if sel_reqs == meta.real_reqs:
+                    sel_x = x[: meta.total_real]
+                    sel_qr = q_lora[: meta.total_real]
+                else:
+                    sel_x = torch.cat(
+                        [
+                            x[meta.req_offsets[i] : meta.req_offsets[i] + batch.lens[i]]
+                            for i in sel_reqs
+                        ],
+                        dim=0,
+                    )
+                    sel_qr = torch.cat(
+                        [
+                            q_lora[
+                                meta.req_offsets[i] : meta.req_offsets[i] + batch.lens[i]
+                            ]
+                            for i in sel_reqs
+                        ],
+                        dim=0,
+                    )
+                sel_lens = torch.tensor(
+                    [batch.lens[i] for i in sel_reqs],
+                    dtype=torch.int32,
+                    device=x.device,
+                )
+                idx_opentile = layer.indexer.forward_indexer_opentile_batched(
+                    sel_x, sel_qr, sel_lens, layer.compress_ratio
+                )
+                comp_idx_all = torch.full(
+                    (meta.total_real, layer.indexer.index_topk),
+                    -1,
+                    dtype=torch.long,
+                    device=x.device,
+                )
+                sel_off = 0
+                for i in sel_reqs:
+                    length = batch.lens[i]
+                    start = meta.req_offsets[i]
+                    comp_idx_all[start : start + length] = idx_opentile[
+                        sel_off : sel_off + length
+                    ]
+                    sel_off += length
+                    idx_is_local[i] = True
 
-        for req_i, (rp, total_len, length) in enumerate(zip(reqs, seq_lens, lens)):
-            # DP attention pads every rank to the same batch shape, so padded
-            # rows arrive here as ghost requests: seq_len == 0 but a decode
-            # token count of 1.  They carry no cache and must be skipped.
+        return comp_idx_all, idx_is_local
+
+    @staticmethod
+    def _eager_attention(
+        layer,
+        q,
+        x,
+        q_lora,
+        positions,
+        pool,
+        batch,
+        meta,
+        comp_idx_all,
+        idx_is_local,
+        raw_chunk,
+        ring_raw,
+        use_sfa,
+        has_ghost,
+    ):
+        """Run the per-request attention (SFA or eager ``attend``) and return.
+
+        Ghost rows are skipped; when SFA is used its output is written back
+        into the pre-sliced buffer so a DP-padded batch keeps its full row
+        count.
+        """
+        out = torch.zeros_like(q) if has_ghost else torch.empty_like(q)
+        sfa_raw_windows = []
+        sfa_block_tables = []
+        sfa_raw_indices = []
+        sfa_comp_indices = []
+        sfa_lens = []
+        offset = 0
+
+        for req_i, (rp, total_len, length) in enumerate(
+            zip(batch.reqs, batch.seq_lens, batch.lens)
+        ):
             if length == 0 or total_len == 0:
                 continue
             end = offset + length
             prefix_len = total_len - length
             pos_i = positions[offset:end]
             q_i = q[offset:end]
-            comp_slots = req_comp_slots[req_i]
-            nblk = req_nblk[req_i]
+            comp_slots = meta.comp_slots[req_i]
+            nblk = meta.nblk[req_i]
 
             # The eager ``attend`` path needs the gathered compressed rows;
             # SFA reads them straight from the pool via ``block_ids``.
@@ -1484,10 +1696,10 @@ class GlmCsaAttnBackend:
                 comp, idx_comp = pool.get_csa_comp(layer.layer_id, comp_slots)
 
             # Raw window: ``raw_idx`` is a local offset into the gather, so the
-            # run it indexes is sized by the window (L * raw_width), not by the
-            # chunk length.  Prefill reads this chunk's projection (the ring is
-            # too small for a long chunk); decode/verify read the ring.
-            if is_prefill:
+            # run it indexes is sized by the window, not by the chunk length.
+            # Prefill reads this chunk's projection (the ring is too small for
+            # a long chunk); decode/verify read the ring.
+            if batch.is_prefill:
                 raw_kv, raw_idx = GlmCsaAttnBackend.raw_window_by_query_prefill(
                     layer, pos_i, prefix_len, offset, raw_chunk, ring_raw[req_i]
                 )
@@ -1496,13 +1708,13 @@ class GlmCsaAttnBackend:
                     layer, pool, rp, pos_i
                 )
                 raw_kv = layer.compressor.raw_window(raw_kv_full)
-                if is_decode and pool.csa_kv_mxfp8:
+                if batch.is_decode and pool.csa_kv_mxfp8:
                     # Pack the per-query window for the decode SFA operator
                     # (scheme A: post-compress packing).  The prefill SFA op
                     # takes bf16 rows, and the eager ``attend`` path stays bf16.
                     raw_kv = mx_quant_rows(raw_kv, pool.csa_mx_block)
 
-            if comp_idx_all is not None:
+            if idx_is_local[req_i]:
                 # Already relative to this request's block table.
                 comp_idx = comp_idx_all[offset:end]
             else:
@@ -1513,10 +1725,10 @@ class GlmCsaAttnBackend:
                     pos_i,
                     layer.compress_ratio,
                     offset=raw_kv.shape[0],
-                    key_view=indexer_key_view,
+                    key_view=meta.key_view,
                     block_table=(
                         None
-                        if indexer_key_view is None
+                        if meta.key_view is None
                         else pool.indexer_block_table(comp_slots, check_align=True)
                     ),
                     prefix_len=prefix_len,
@@ -1524,9 +1736,9 @@ class GlmCsaAttnBackend:
 
             if use_sfa:
                 sfa_raw_windows.append(raw_kv)
-                sfa_block_tables.append(req_block_ids[req_i])
+                sfa_block_tables.append(meta.block_ids[req_i])
                 sfa_raw_indices.append(raw_idx)
-                if comp_idx_all is not None:
+                if idx_is_local[req_i]:
                     # Local block ids already; no raw-window offset to undo.
                     sfa_comp_indices.append(comp_idx)
                 else:
@@ -1548,7 +1760,7 @@ class GlmCsaAttnBackend:
                     raw_kv = mx_dequant_rows(
                         raw_kv, layer.head_dim, pool.csa_mx_block
                     )
-                if comp_idx_all is not None:
+                if idx_is_local[req_i]:
                     comp_idx = torch.where(
                         comp_idx >= 0, comp_idx + raw_kv.shape[0], comp_idx
                     )
@@ -1572,13 +1784,13 @@ class GlmCsaAttnBackend:
                 lens=sfa_lens,
                 softmax_scale=layer.softmax_scale,
                 attn_sink=layer.attn_sink,
-                decode=is_decode,
+                decode=batch.is_decode,
             )
             if has_ghost:
                 out[:offset] = sfa_out
             else:
                 out = sfa_out
-        return out                                                 # [T,H,D]
+        return out
 
     # ------------------------------------------------------------------
     # dispatch
