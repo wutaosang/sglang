@@ -84,7 +84,7 @@ def _load_indexer_native_from_dir(dir_path: str) -> Optional[callable]:
 
 
 @lru_cache(maxsize=1)
-def _indexer_o_op():
+def _indexer_opentile_op():
     """The ``csa_indexer.o`` ``indexer_native`` callable, or ``None``.
 
     Resolution order:
@@ -116,7 +116,7 @@ def _indexer_o_op():
     return None
 
 
-def indexer_o_unavailable_reason(
+def indexer_opentile_unavailable_reason(
     *,
     hidden_size: int,
     q_lora_rank: int,
@@ -127,7 +127,7 @@ def indexer_o_unavailable_reason(
     dtype: torch.dtype,
 ) -> Optional[str]:
     """Why ``csa_indexer.o`` cannot serve this layer, or ``None`` if it can."""
-    if _indexer_o_op() is None:
+    if _indexer_opentile_op() is None:
         return (
             "csa_indexer.o is unavailable (needs an NPU with ascend_o_runtime "
             "and the csa_indexer.o object file; set CSA_INDEXER_O_DIR to the "
@@ -168,7 +168,7 @@ def indexer_o_unavailable_reason(
 # Public entry point
 # ---------------------------------------------------------------------------
 
-def compressed_block_topk_indexer_o(
+def compressed_block_topk_indexer_opentile(
     *,
     x: torch.Tensor,
     qr: torch.Tensor,
@@ -220,12 +220,12 @@ def compressed_block_topk_indexer_o(
         (``0..num_blocks-1``), ``-1`` for lanes the query has nothing to fill.
         The caller adds the raw-window offset to produce unified-KV indices.
     """
-    op = _indexer_o_op()
+    op = _indexer_opentile_op()
     if op is None:
-        # ``use_indexer_o`` probes availability before this path is reached.
+        # ``use_indexer_opentile`` probes availability before this path is reached.
         raise RuntimeError(
             "csa_indexer.o is unavailable; the caller must take the eager or "
-            "lightning_indexer path (see indexer_o_unavailable_reason)"
+            "lightning_indexer path (see indexer_opentile_unavailable_reason)"
         )
 
     T = x.shape[0]
@@ -257,7 +257,7 @@ def compressed_block_topk_indexer_o(
     )
 
 
-def preload_indexer_o_kernels(
+def preload_indexer_opentile_kernels(
     device: int | torch.device | None = None
 ) -> int:
     """Pre-resolve all ``csa_indexer.o`` handles (e.g. before NPUGraph capture)."""

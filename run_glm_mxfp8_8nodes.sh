@@ -22,6 +22,7 @@ NODE_IPS=(
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=16
 export DEEPEP_HCCL_BUFFSIZE=600
+export SGLANG_SET_CPU_AFFINITY=1
 
 export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8

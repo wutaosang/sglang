@@ -32,6 +32,12 @@ from typing import Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.mem_cache.glm_csa_mxfp8 import (
+    DEFAULT_MX_BLOCK,
+    mx_dequant_rows,
+    mx_quant_rows,
+    mx_row_width,
+)
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     MambaPool,
@@ -143,6 +149,8 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         num_layers: int,
         element_size: int,
         ratio: int = 2,
+        mxfp8: bool = False,
+        mx_block: int = DEFAULT_MX_BLOCK,
     ) -> int:
         """Per-token compressed-block cost in bytes.
 
@@ -150,11 +158,22 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         per-request ring buffer for the raw state is a fixed overhead
         (see :meth:`_csa_ring_bytes`) and is added in
         :meth:`get_kv_size_bytes`.
+
+        Under MXFP8 the main compressed row is a packed ``uint8`` row of
+        ``head_dim + head_dim/mx_block`` bytes; the indexer key cache keeps the
+        compute dtype (bf16, 2 bytes) rather than the fp8 ``element_size``.
+        One compressed row serves ``ratio`` tokens.
         """
+        if mxfp8:
+            main_row_bytes = mx_row_width(head_dim, mx_block)
+            idx_element_size = 2  # bf16
+        else:
+            main_row_bytes = head_dim * element_size
+            idx_element_size = element_size
         comp_bytes = (
-            (head_dim + ratio - 1) // ratio
-            + (index_head_dim + ratio - 1) // ratio
-        ) * element_size
+            (main_row_bytes + ratio - 1) // ratio
+            + (index_head_dim + ratio - 1) // ratio * idx_element_size
+        )
         return comp_bytes * num_layers
 
     def __init__(
@@ -171,6 +190,8 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         glm_csa_index_head_dim: int,
         glm_csa_ratio: int = 2,
         num_request_slots: int = 0,
+        glm_csa_kv_mxfp8: bool = False,
+        glm_csa_mx_block: int = DEFAULT_MX_BLOCK,
         **kwargs,
     ):
         if glm_csa_index_head_dim <= 0:
@@ -186,8 +207,16 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         parallel = get_parallel()
         self.csa_dcp_size = int(parallel.dcp_size) if parallel.dcp_enabled else 1
         self.csa_dcp_rank = int(parallel.dcp_rank) if parallel.dcp_enabled else 0
-        self.csa_blocks_per_page = max(
-            int(page_size) // self.csa_ratio, 1
+        self.csa_blocks_per_page = max(int(page_size) // self.csa_ratio, 1)
+        # MXFP8 KV: the compressed cache (and the persistent raw window) store
+        # packed ``uint8`` rows ``[fp8_e4m3 data | E8M0 scales]``.  The indexer
+        # key cache is unaffected (it has its own format).
+        self.csa_kv_mxfp8 = bool(glm_csa_kv_mxfp8)
+        self.csa_mx_block = int(glm_csa_mx_block)
+        self.csa_comp_row_width = (
+            mx_row_width(self.csa_head_dim, self.csa_mx_block)
+            if self.csa_kv_mxfp8
+            else self.csa_head_dim
         )
         self._indexer_block_size: Optional[int] = None
         # Only the NPU operator path needs a page-servable key layout, so the
@@ -264,6 +293,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             if kwargs.get("use_mla", False)
             else NoOpMHATokenToKVPool
         )
+        # Persistent packed raw window (MXFP8 only): one packed row per ring
+        # slot, mirroring the fp32 ``csa_state`` ring.  Written after the
+        # compressor runs (see ``write_csa_raw_packed``) and read back by the
+        # SFA operator instead of re-deriving from the fp32 ring every forward.
+        self.csa_raw_packed = []
         super().__init__(
             size=size,
             dtype=dtype,
@@ -292,10 +326,20 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # Per-request ring: ``[num_request_slots * ring_size, 2*coff*D]``.
             # Each request owns ``ring_size`` contiguous rows; position ``p``
             # maps to row ``req_pool_idx * ring_size + p % ring_size``.
+            #
+            # One trailing zero row is appended so the non-mxfp8 graph path can
+            # redirect invalid gather lanes to it (``raw_read_loc``) instead of
+            # masking the gathered result with a per-layer ``torch.where`` +
+            # ``zeros_like``.  The ring rows are ``empty`` (the compressor fills
+            # them); only the trailing zero row is zeroed, and never written
+            # again.  Using ``zeros`` for the whole buffer would record a memset
+            # inside the decode graph that wipes the compressor's output on every
+            # replay.
             state_rows = self.csa_num_request_slots * self.csa_ring_size
+            self.csa_state_zero_row = state_rows
             self.csa_state = [
                 torch.empty(
-                    (state_rows, 2 * self.csa_coff * self.csa_head_dim),
+                    (state_rows + 1, 2 * self.csa_coff * self.csa_head_dim),
                     dtype=torch.float32,
                     device=device,
                 )
@@ -303,43 +347,101 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             ]
             self.csa_idx_state = [
                 torch.empty(
-                    (state_rows, 2 * self.csa_coff * self.csa_index_head_dim),
+                    (state_rows + 1, 2 * self.csa_coff * self.csa_index_head_dim),
                     dtype=torch.float32,
                     device=device,
                 )
                 for _ in range(num_layers)
             ]
+            # Zero only the trailing redirect row (graph-recordable, idempotent
+            # under replay -- it stays zero because nothing else writes to it).
+            for buf in self.csa_state:
+                buf[state_rows].zero_()
+            for buf in self.csa_idx_state:
+                buf[state_rows].zero_()
             # Compressed rows are addressed by the block index
             # ``block_end_slot // ratio``; one row per ``ratio`` tokens.  One
             # extra row is the dummy target for masked scatter writes, and the
             # count is padded up to a whole number of indexer key pages so
             # ``indexer_key_view`` can reshape the buffer without a copy.
-            # ``size`` is this rank's token rows; the logical block ids span
-            # all DCP ranks, so allocate one page-interleaved share here.  Pad
-            # the global count to a whole number of page groups first so every
-            # rank owns the same number of pages.
-            global_comp_rows = size * self.csa_dcp_size // self.csa_ratio + 2
             try:
                 block = indexer_block_size(self.csa_page_size, self.csa_ratio)
             except ValueError:
                 # Page size cannot serve the operator (eager path only); no
                 # padding to do.
                 block = 1
-            group_span = block * self.csa_dcp_size
-            global_comp_rows = -(-global_comp_rows // group_span) * group_span
-            comp_rows = global_comp_rows // self.csa_dcp_size
-            self.csa_comp_kv = [
-                alloc(comp_rows, self.csa_head_dim) for _ in range(num_layers)
-            ]
-            # The indexer key cache stays full/replicated under DCP (each rank
-            # holds a copy) so the indexer can rank the whole compressed
-            # history without a cross-rank merge; only the SFA comp cache is
-            # sharded.
-            indexer_rows = global_comp_rows
-            self.csa_idx_comp_kv = [
-                alloc(indexer_rows, self.csa_index_head_dim)
-                for _ in range(num_layers)
-            ]
+            if self.csa_dcp_size > 1:
+                # Decode context parallelism (bf16 only; not combined with
+                # MXFP8).  ``size`` is this rank's token rows while the logical
+                # block ids span all DCP ranks, so allocate one page-interleaved
+                # share here.  Pad the global count to a whole number of page
+                # groups first so every rank owns the same number of pages.
+                global_comp_rows = size * self.csa_dcp_size // self.csa_ratio + 2
+                group_span = block * self.csa_dcp_size
+                global_comp_rows = -(-global_comp_rows // group_span) * group_span
+                comp_rows = global_comp_rows // self.csa_dcp_size
+                self.csa_comp_kv = [
+                    alloc(comp_rows, self.csa_head_dim) for _ in range(num_layers)
+                ]
+                # The indexer key cache stays full/replicated under DCP (each
+                # rank holds a copy) so the indexer can rank the whole
+                # compressed history without a cross-rank merge; only the SFA
+                # comp cache is sharded.
+                indexer_rows = global_comp_rows
+                self.csa_idx_comp_kv = [
+                    alloc(indexer_rows, self.csa_index_head_dim)
+                    for _ in range(num_layers)
+                ]
+            else:
+                comp_rows = size // self.csa_ratio + 2
+                comp_rows = -(-comp_rows // block) * block
+                if self.csa_kv_mxfp8:
+                    # Packed rows are bytes; the pool dtype is the compute
+                    # dtype, so allocate uint8 explicitly.
+                    self.csa_comp_kv = [
+                        torch.empty(
+                            (comp_rows, self.csa_comp_row_width),
+                            dtype=torch.uint8,
+                            device=device,
+                        )
+                        for _ in range(num_layers)
+                    ]
+                    # Persistent packed raw window, one packed row per ring
+                    # slot, plus two trailing rows:
+                    #   - ``state_rows``     : scratch row that masked writes
+                    #     target (keeps the scatter shape static so it can run
+                    #     inside a captured graph without a host-side
+                    #     ``keep.all()``).
+                    #   - ``state_rows + 1`` : zero row, never written, stays
+                    #     all-zero so invalid read lanes can be redirected here
+                    #     and gather a zero payload without a per-layer
+                    #     ``torch.where`` mask.
+                    self.csa_raw_packed = [
+                        torch.zeros(
+                            (state_rows + 2, self.csa_comp_row_width),
+                            dtype=torch.uint8,
+                            device=device,
+                        )
+                        for _ in range(num_layers)
+                    ]
+                else:
+                    self.csa_comp_kv = [
+                        alloc(comp_rows, self.csa_head_dim)
+                        for _ in range(num_layers)
+                    ]
+                # The indexer key cache has its own format and is never packed:
+                # it keeps the compute dtype (bf16) even under MXFP8.  Using the
+                # pool dtype here would make it fp8, which NPU ``index_put_``
+                # rejects.
+                idx_comp_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
+                self.csa_idx_comp_kv = [
+                    torch.empty(
+                        (comp_rows, self.csa_index_head_dim),
+                        dtype=idx_comp_dtype,
+                        device=device,
+                    )
+                    for _ in range(num_layers)
+                ]
         self.mem_usage = self.get_kv_size_bytes() / (1024**3)
 
     def csa_index(self, layer_id: int) -> int:
@@ -522,15 +624,18 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         Each bank is one request's ring; the cycle ``state_block_table`` the
         operator receives is just ``req_pool_indices`` (one bank id per
         request), and the in-bank offset comes from ``start_pos % ring_size``.
+
+        The trailing zero row (appended for the non-mxfp8 graph path's invalid
+        lane redirect) is sliced off so the bank/ring view is exact.
         """
         i = self.csa_index(layer_id)
-        return self.csa_state[i].view(
+        return self.csa_state[i][: self.csa_state_zero_row].view(
             self.csa_num_request_slots, self.csa_ring_size, -1
         )
 
     def get_csa_idx_state_view(self, layer_id: int) -> torch.Tensor:
         i = self.csa_index(layer_id)
-        return self.csa_idx_state[i].view(
+        return self.csa_idx_state[i][: self.csa_state_zero_row].view(
             self.csa_num_request_slots, self.csa_ring_size, -1
         )
 
@@ -565,6 +670,69 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         raw = self.csa_state[i][state_loc]
         return torch.where(valid.unsqueeze(-1), raw, torch.zeros_like(raw))
 
+    def get_csa_raw_unmasked(
+        self,
+        layer_id: int,
+        req_pool_idx: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Gather full ``[..., 2*coff*D]`` fp32 projections without masking.
+
+        Same as :meth:`get_csa_raw_by_pos` but skips the ``torch.where`` /
+        ``zeros_like`` mask: invalid lanes read whatever is at the clamped
+        ``state_loc`` (row 0 of bank 0, a scratch row overwritten every
+        forward).  Used by callers that discard invalid lanes anyway (e.g.
+        :meth:`write_csa_raw_packed` redirects them to the scratch row), so
+        the masked value would be thrown away -- paying for a ``ZerosLike``
+        plus a ``SelectV2`` per layer there is pure overhead.
+        """
+        i = self.csa_index(layer_id)
+        state_loc = self.csa_state_loc(req_pool_idx, positions)
+        return self.csa_state[i][state_loc]
+
+    def get_csa_raw_window_by_loc(
+        self,
+        layer_id: int,
+        state_loc: torch.Tensor,
+        valid: torch.Tensor,
+        start: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Gather only the raw-window half of the compressor state.
+
+        Equivalent to ``get_csa_raw_by_pos(...)`` followed by
+        ``raw_window``'s ``kv_full[..., start : start + width]`` slice: the ring
+        is indexed on the already-resolved ``state_loc`` (computed once per
+        forward in :class:`GlmCsaGraphMetadata`) and the gather keeps only
+        ``width`` of the ``2*coff*D`` columns.  ``raw_window`` uses
+        ``start = width = head_dim``.
+
+        Returns fp32 ``[..., width]``; the caller casts / normalises it.
+        """
+        i = self.csa_index(layer_id)
+        window = self.csa_state[i][state_loc][..., start : start + width]
+        return torch.where(valid.unsqueeze(-1), window, torch.zeros_like(window))
+
+    def get_csa_raw_window_unmasked(
+        self,
+        layer_id: int,
+        state_loc: torch.Tensor,
+        start: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Gather the raw-window half without masking (graph write path).
+
+        Same as :meth:`get_csa_raw_window_by_loc` but skips the
+        ``torch.where`` / ``zeros_like`` mask: invalid lanes read whatever is
+        at ``state_loc`` (row 0 of bank 0, a scratch row overwritten every
+        forward).  Used by :meth:`_write_raw_packed`, whose write redirect
+        discards invalid lanes anyway, so the masked value would be thrown
+        away -- paying for a ``ZerosLike`` + ``SelectV2`` per layer there is
+        pure overhead.
+        """
+        i = self.csa_index(layer_id)
+        return self.csa_state[i][state_loc][..., start : start + width]
+
     def get_csa_idx_raw_by_pos(
         self,
         layer_id: int,
@@ -590,12 +758,18 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     ) -> None:
         i = self.csa_index(layer_id)
         block = loc // self.csa_ratio
-        # The SFA comp cache is sharded: only the owning rank stores a block,
-        # at its page-interleaved local row.
-        owned = self.csa_block_is_local(block)
-        local = self.csa_block_to_local(block)[owned]
-        if local.numel():
-            self.csa_comp_kv[i][local] = comp[owned]
+        if self.csa_kv_mxfp8:
+            if comp.dtype != torch.uint8:
+                comp = mx_quant_rows(comp, self.csa_mx_block)
+            self.csa_comp_kv[i][block] = comp
+        else:
+            # The SFA comp cache is sharded under DCP: only the owning rank
+            # stores a block, at its page-interleaved local row.  With
+            # ``dcp_size == 1`` every block is owned and this is identity.
+            owned = self.csa_block_is_local(block)
+            local = self.csa_block_to_local(block)[owned]
+            if local.numel():
+                self.csa_comp_kv[i][local] = comp[owned]
         # The indexer key cache is full: write every block at its global id.
         self.csa_idx_comp_kv[i][block] = idx_comp
 
@@ -608,6 +782,10 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         """
         i = self.csa_index(layer_id)
         block = loc // self.csa_ratio
+        if self.csa_kv_mxfp8:
+            comp = self.csa_comp_kv[i][block]
+            comp = mx_dequant_rows(comp, self.csa_head_dim, self.csa_mx_block)
+            return comp, self.csa_idx_comp_kv[i][block]
         local = self.csa_block_to_local(block)
         comp = self.csa_comp_kv[i][local]
         idx = self.csa_idx_comp_kv[i][block]
@@ -638,6 +816,81 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             send[owned] = self.csa_comp_kv[i][local[owned]]
         return group.all_reduce(send)
 
+    # ------------------------------------------------------------------
+    # packed raw window (MXFP8, scheme A)
+    # ------------------------------------------------------------------
+    def write_csa_raw_packed(
+        self,
+        layer_id: int,
+        req_pool_idx: torch.Tensor,
+        positions: torch.Tensor,
+        raw: torch.Tensor,
+        valid: torch.Tensor,
+        write_loc: torch.Tensor = None,
+    ) -> None:
+        """Pack normalized raw-window rows and store them in the raw ring.
+
+        ``raw`` is the normalised second half of the ``wkv`` projection,
+        ``[..., D]`` bf16/fp32; ``req_pool_idx`` / ``positions`` / ``valid``
+        broadcast to the gather shape (same convention as
+        :meth:`get_csa_raw_by_pos`).  Rows outside the sequence (``valid``
+        false) are skipped, matching the fp32 ring's zero-fill semantics.
+
+        ``write_loc`` is the pre-resolved packed-ring write address (layer
+        independent, built once per forward): valid lanes point at the real
+        ring slot, invalid lanes at the scratch row.  When supplied, the
+        per-call ``torch.where`` redirect is skipped -- the graph path builds
+        it once in :class:`GlmCsaGraphMetadata.update` instead of redoing it
+        per layer.
+        """
+        if not self.csa_kv_mxfp8:
+            return
+        i = self.csa_index(layer_id)
+        packed = mx_quant_rows(raw, self.csa_mx_block)
+        if write_loc is None:
+            # Eager path: resolve the redirect here.  Route invalid lanes to
+            # the trailing scratch row so the scatter keeps a static shape and
+            # never syncs to the host.  Both ``keep.all()`` and a boolean-mask
+            # index (``state_loc[keep]``) read the mask on the host, which is a
+            # stream sync and illegal inside graph capture.
+            state_loc = self.csa_state_loc(req_pool_idx, positions)
+            scratch = self.csa_raw_packed[i].shape[0] - 2  # scratch is second-to-last
+            loc = torch.where(
+                valid, state_loc, torch.full_like(state_loc, scratch)
+            )
+        else:
+            # Graph path: ``write_loc`` already redirects invalid lanes to the
+            # scratch row (and is layer independent), so scatter directly.
+            loc = write_loc
+        self.csa_raw_packed[i][loc.reshape(-1)] = packed.reshape(
+            -1, packed.shape[-1]
+        )
+
+    def get_csa_raw_packed_by_loc(
+        self,
+        layer_id: int,
+        state_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """Gather packed raw rows by pre-resolved ring location (no mask).
+
+        ``state_loc`` is the layer-independent ring address built once per
+        forward by :class:`GlmCsaGraphMetadata.update`: valid lanes point at
+        the real ring slot, invalid lanes point at the trailing zero row (kept
+        all-zero by never writing it), so the gather already returns a zero
+        payload for invalid lanes and no per-layer ``torch.where`` /
+        ``zeros_like`` mask is needed.
+        """
+        i = self.csa_index(layer_id)
+        return self.csa_raw_packed[i][state_loc]
+
+    def raw_packed_view(self, layer_id: int) -> torch.Tensor:
+        """``[num_banks, ring_size, row_width]`` uint8 view of the raw ring."""
+        i = self._csa_index(layer_id)
+        rows = self.csa_num_request_slots * self.csa_ring_size
+        return self.csa_raw_packed[i][:rows].view(
+            self.csa_num_request_slots, self.csa_ring_size, self.csa_comp_row_width
+        )
+
     def comp_cache_view(self, layer_id: int) -> torch.Tensor:
         """This layer's compressed KV in the SFA operator's paged layout.
 
@@ -657,25 +910,48 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         uses :meth:`gather_csa_comp` instead of this view.
         """
         i = self._csa_index(layer_id)
-        return self.csa_comp_kv[i].view(-1, 1, 1, self.csa_head_dim)
+        return self.csa_comp_kv[i].view(-1, 1, 1, self.csa_comp_row_width)
 
     def _csa_ring_bytes(self) -> int:
-        """Total bytes of the two per-request ring buffers (all layers)."""
+        """Total bytes of the per-request ring buffers (all layers)."""
         num_layers = len(self.full_attention_layer_id_mapping)
         per_row_main = 2 * self.csa_coff * self.csa_head_dim * 4  # fp32
         per_row_idx = 2 * self.csa_coff * self.csa_index_head_dim * 4
         rows = self.csa_num_request_slots * self.csa_ring_size
-        return rows * (per_row_main + per_row_idx) * num_layers
+        # +1 trailing zero row per layer (invalid-lane redirect target).
+        total = (rows + 1) * (per_row_main + per_row_idx) * num_layers
+        if self.csa_kv_mxfp8:
+            # Persistent packed raw ring: one uint8 row per slot, plus the
+            # trailing scratch row that masked writes target.
+            total += (rows + 1) * self.csa_comp_row_width * num_layers
+        return total
+
+    def _csa_comp_row_bytes(self) -> int:
+        """Bytes per compressed block row for the main (attention) cache."""
+        if self.csa_kv_mxfp8:
+            return self.csa_comp_row_width  # uint8 packed row
+        return self.csa_head_dim * torch._utils._element_size(self.dtype)
 
     def get_kv_size_bytes(self):
         base = super().get_kv_size_bytes()
         element_size = torch._utils._element_size(self.dtype)
         num_layers = len(self.full_attention_layer_id_mapping)
-        # Compressed blocks: block-indexed, charged per token.
+        # Compressed blocks: block-indexed, charged per token.  The main cache
+        # is packed under MXFP8 (one uint8 row per block); the indexer key
+        # cache keeps the compute dtype (bf16 under MXFP8, else the pool
+        # dtype).  One compressed row serves ``ratio`` tokens, so charge
+        # ``ceil(row_bytes / ratio)`` per token.
+        main_row_bytes = self._csa_comp_row_bytes()
+        idx_element_size = (
+            torch._utils._element_size(torch.bfloat16)
+            if self.csa_kv_mxfp8
+            else element_size
+        )
         comp_per_token = (
-            (self.csa_head_dim + self.csa_ratio - 1) // self.csa_ratio
+            (main_row_bytes + self.csa_ratio - 1) // self.csa_ratio
             + (self.csa_index_head_dim + self.csa_ratio - 1) // self.csa_ratio
-        ) * element_size * num_layers
+            * idx_element_size
+        ) * num_layers
         comp_total = comp_per_token * self.size
         ring_total = self._csa_ring_bytes()
         if not isinstance(base, tuple):

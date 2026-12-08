@@ -54,6 +54,7 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import post_experts_output_is_complete
@@ -167,6 +168,22 @@ def swiglu_clamped(y: torch.Tensor, limit: float):
     gate = torch.clamp(gate, max=limit)
     up = torch.clamp(up, min=-limit, max=limit)
     return F.silu(gate) * up
+
+
+def _dense_mlp_parallel_group() -> str:
+    """The group a dense layer's MLP shards over.
+
+    Under attention DP the full TP group spans every DP replica, so sharding a
+    dense MLP over it makes all replicas gather each other's tokens. The
+    attention-TP group keeps the dense layers inside one replica, which is the
+    proven NPU layout (the same option Kimi-K3 uses). ``replicated`` still wins
+    when the FFN is fully data-parallel.
+    """
+    if is_dense_ffn_fully_dp():
+        return "replicated"
+    if get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled():
+        return "attn_tp"
+    return "tp"
 
 
 class Glm5NextVisionMLP(GlmOcrVisionMLP):
@@ -611,6 +628,12 @@ class Glm5NextLinearAttention(nn.Module):
         self.attn._k3_fused_decode_args = None
         self._kda_fused_decode_max_tokens = 0
         self._direct_weight_update_error = None
+        # Upstream 28835ce MegaKDA target-verify handoff (env-gated, NPU only):
+        # the vendored cannbot kernel consumes the raw pre-projection hidden
+        # states plus the full weight bundle, so the projections / o_norm /
+        # o_proj below are skipped on the covered path.
+        self.attn._megakda_weights = None
+        self.attn._megakda_prepared = False
 
     def _prepare_fused_decode(self) -> None:
         """Static inputs of the fused KDA decode kernel, stashed on the attention
@@ -662,6 +685,15 @@ class Glm5NextLinearAttention(nn.Module):
             "load_format='direct' does not refresh the GLM-5.3-Flash fused KDA "
             "decode buffers; update weights with the default load format."
         )
+
+    def _prepare_mega_kda(self) -> None:
+        """Deprecated: upstream MegaKDA prepares weights lazily.
+
+        Kept as a no-op for callers that still invoke it; the weight bundle is
+        built on the first eligible verify step by
+        ``megakda_verify.megakda_verify_eligible``.
+        """
+        return
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -715,6 +747,30 @@ class Glm5NextLinearAttention(nn.Module):
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
         )
+
+        # Fused target-verify path: one megakernel replaces the projections,
+        # conv1d, recurrence, gated norm and output projection. It needs the
+        # raw attention input, so it must run before any interleave reshape.
+        # This is the upstream 28835ce handoff: it returns rank-local projected
+        # hidden states, so the Radix preallocated-output contract is bypassed
+        # deliberately (see the interleave round-trip below).
+        if is_npu() and forward_batch.forward_mode.is_target_verify():
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                active_megakda_backend,
+                megakda_verify_eligible,
+            )
+
+            if megakda_verify_eligible(self, forward_batch, hidden_states):
+                gathered_rows = hidden_states.shape[0]
+                hidden_states = cp_interleave_to_sequence_order(
+                    hidden_states, forward_batch
+                )
+                output = active_megakda_backend().forward_megakda_verify(
+                    self.attn, forward_batch, hidden_states, self.attn._megakda_weights
+                )
+                return cp_sequence_to_interleave_order(
+                    output, forward_batch, gathered_rows
+                )
 
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
@@ -850,7 +906,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 reduce_results=False,
             )
         else:
-            mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
+            mlp_parallel_group = _dense_mlp_parallel_group()
             self.mlp = Glm5NextMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -930,6 +986,7 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = MHCState.facts() if mhc is None else mhc
         else:
             residual = PLAIN_RESIDUAL_OPS
+        sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
         return (
             declare_attn(
                 read=residual.attn_readout,
@@ -940,12 +997,20 @@ class Glm5NextDecoderLayer(nn.Module):
                 else SumGroup.ATTN_TP,
             ),
             declare_ffn(
-                sparse=cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn),
+                sparse=sparse,
                 next_layer_sparse=cls._is_layer_sparse(
                     config, layer_id + 1, is_nextn=False
                 ),
                 read=residual.ffn_readout,
                 update=residual.ffn_update,
+                # The dense MLP is built with this same group, so the boundary
+                # sums its partial output over that group instead of the full
+                # TP group (which would gather every DP replica's tokens).
+                dense_tp_size=(
+                    None
+                    if sparse
+                    else resolve_linear_parallel_group(_dense_mlp_parallel_group())[1]
+                ),
             ),
         )
 
@@ -984,11 +1049,11 @@ class Glm5NextDecoderLayer(nn.Module):
         # the residual bit-identical (no clamp), so the same launch computes
         # this Pre alone.  Returns the same (layer_input, None, post, False).
         # TODO
-        # fused = self._ihc_pre_fused(
-        #     hc_fn, hc_scale, hc_base, hidden_states, num_tokens, hc_mult, hidden_size
-        # )
-        # if fused is not None:
-        #     return fused
+        fused = self._ihc_pre_fused(
+            hc_fn, hc_scale, hc_base, hidden_states, num_tokens, hc_mult, hidden_size
+        )
+        if fused is not None:
+            return fused
 
         residual = hidden_states.reshape(num_tokens, hc_mult, hidden_size)
         flat = residual.reshape(num_tokens, hc_mult * hidden_size).float()
@@ -2254,6 +2319,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
+                # Reset the upstream MegaKDA weight bundle so a later weight
+                # load rebuilds it; the bundle itself is prepared lazily on the
+                # first eligible verify step (see megakda_verify_eligible).
+                layer.self_attn.attn._megakda_weights = None
+                layer.self_attn.attn._megakda_prepared = False
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:

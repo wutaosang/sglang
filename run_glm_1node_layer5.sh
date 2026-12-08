@@ -2,15 +2,22 @@
 set -e
 
 NODE_IPS=(
-    '141.61.141.14'
+    '141.61.141.26'
 )
 
-export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
+# Run the tree this script lives in; the previous hard-coded deepinfer path
+# silently shadowed local edits to the MegaKDA adapter.
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+export PYTHONPATH=${SCRIPT_DIR}/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/fy/weights_mxfp8
 
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
 export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=4096
+
+# Opt-in fused KDA target-verify megakernel (cannbot, TP8 S4/S6/S8, graph-safe).
+# 1 = route covered target-verify steps through mega_recurrent_kda; 0 = original chain.
+export SGLANG_NPU_MEGAKDA_VERIFY=1
 
 LOCAL_HOST1=$(hostname -I | awk '{print $1}')
 LOCAL_HOST2=$(hostname -I | awk '{print $2}')
@@ -20,7 +27,7 @@ echo "${LOCAL_HOST2}"
 export HCCL_SOCKET_IFNAME=enp35s0f2
 export GLOO_SOCKET_IFNAME=data0.3001
 
-DP_SIZE=8
+DP_SIZE=1
 PER_RANK_BS=16
 VERIFY_TOKENS=6
 
@@ -54,7 +61,7 @@ for i in "${!NODE_IPS[@]}"; do
             --disable-prefill-cuda-graph \
             --cuda-graph-max-bs-decode ${PER_RANK_BS} \
             --speculative-algorithm NEXTN \
-            --speculative-num-steps 4 --speculative-eagle-topk 1 --speculative-num-draft-tokens $((VERIFY_TOKENS - 1)) \
+            --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
             --weight-loader-prefetch-checkpoints \
             --weight-loader-prefetch-num-threads 8 \
             --skip-server-warmup
@@ -67,9 +74,9 @@ exit
 export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
 python3 -m sglang.benchmark.serving \
     --backend sglang \
-    --host 141.61.141.14 \
+    --host 141.61.141.26 \
     --port 8000 \
-    --model /mnt/share/h00990513/models/g123_mxfp8 \
+    --model /mnt/share/fy/weights_mxfp8 \
     --dataset-name generated-shared-prefix \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 128 \
