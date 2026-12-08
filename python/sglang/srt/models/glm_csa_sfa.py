@@ -146,7 +146,8 @@ _MXFP8_FUSED_LOGGED = False
 
 
 def _opentile_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
-                             blk_table, raw_idx, comp_idx, softmax_scale, attn_sink):
+                             blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
+                             decode=False):
     """Adapt the OpenTileAgent MXFP8 fused op to the sglang call convention.
 
     Two differences from the sglang contract: the op requires a 3-D
@@ -174,12 +175,14 @@ def _opentile_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
 
 
 def _native_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
-                     blk_table, raw_idx, comp_idx, softmax_scale, attn_sink):
+                     blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
+                     decode=False):
     """torch-native entry: pick bf16 or MXFP8 by the KV dtype.
 
     ``comp_cache.dtype == uint8`` means the pool stored packed MXFP8 rows; any
     other dtype is the bf16 path.  This mirrors the pool's dtype-as-contract
-    dispatch, so callers pass the tensors unchanged.
+    dispatch, so callers pass the tensors unchanged.  ``decode`` is forwarded
+    so the loaded ops can serve the two modes with different kernels.
     """
     if comp_cache.dtype == torch.uint8:
         if _NATIVE_MXFP8 is None:
@@ -190,6 +193,7 @@ def _native_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
         return _NATIVE_MXFP8(
             q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
             raw_idx, comp_idx, float(softmax_scale), attn_sink,
+            decode=decode,
         )
     if _NATIVE_BF16 is None:
         raise RuntimeError(
@@ -199,6 +203,7 @@ def _native_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
     return _NATIVE_BF16(
         q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
         raw_idx, comp_idx, float(softmax_scale), attn_sink,
+        decode=decode,
     )
 
 
@@ -426,6 +431,10 @@ def run_sfa(
         torch.arange(batch, dtype=torch.int32, device=device), lens_t
     )
 
+    # ``decode`` rides along as a keyword so a dispatcher can tell the two
+    # callers apart from the arguments alone: after the padding above both
+    # arrive as a 3-D ``[batch, W, width]`` raw window, so the rank no longer
+    # identifies the mode.  Dispatchers that do not need it ignore it.
     return op(
         q.contiguous(),
         cu_seqlens,
@@ -437,6 +446,7 @@ def run_sfa(
         comp_idx,
         float(softmax_scale),
         attn_sink.to(torch.float32).reshape(-1).contiguous(),
+        decode=decode,
     )
 
 
@@ -495,7 +505,8 @@ __all__ = [
 
 
 def _opentile_decode_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
-                              blk_table, raw_idx, comp_idx, softmax_scale, attn_sink):
+                              blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
+                              decode=False):
     """Decode-side opentile dispatch: MXFP8 fused op for packed KV, else bf16.
 
     The graph path selects the operator once but the KV dtype is only known at

@@ -39,6 +39,11 @@ class MHCState:
     hc_ffn_pre: Callable
     hc_post: Callable
     hc_ffn_post_pre: Optional[Callable] = None
+    # NPU fused mHC-post + iHC-pre + FFN-norm for a layer whose FFN uses iHC
+    # (attn=mHC, ffn=iHC). Returns (hidden_states, residual, h_post) with the
+    # norm already applied, or None to fall back to the serial hc_post/ffn_pre
+    # + out_norm chain.
+    mix_mhc_post_ihc_pre: Optional[Callable] = None
     # The last layer's write-back also contracts the streams into the hidden
     # states the layer stack hands on.
     is_last_layer: bool = False
@@ -67,6 +72,22 @@ class MHCState:
         self, hidden_states, residual, out_norm: Optional[torch.nn.Module] = None
     ):
         out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        if self.mix_mhc_post_ihc_pre is not None and hidden_states.shape[0] != 0:
+            # NPU fused mHC-post + iHC-pre + FFN-norm (attn=mHC, ffn=iHC). Norm is
+            # applied inside the kernel, so out_norm must not run again. Returns
+            # None when the kernel declines (platform/shape), then the chain runs.
+            fused = self.mix_mhc_post_ihc_pre(
+                hidden_states=hidden_states,
+                residual=residual,
+                h_res=self.h_res,
+                h_post=self.h_post,
+                out_norm_weight=out_norm_weight,
+                out_norm_eps=out_norm_eps,
+            )
+            if fused is not None:
+                hidden_states, residual, self.h_post = fused
+                self.h_res = None
+                return hidden_states, residual
         if self.hc_ffn_post_pre is not None and hidden_states.shape[0] != 0:
             # Returns None when it declines -- no fused kernel for this platform
             # or shape, or a shape the fusion is slower at -- and the chain runs.

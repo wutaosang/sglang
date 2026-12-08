@@ -27,7 +27,9 @@ MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
 #export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
 export SGLANG_SET_CPU_AFFINITY=1
-
+# megakda会多内存，待量化分析
+#export SGLANG_NPU_MEGAKDA_VERIFY=1
+export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=262144
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
 
@@ -43,7 +45,7 @@ ATTN_TP_SIZE=8
 
 export HCCL_SOCKET_IFNAME=enp35s0f2
 export GLOO_SOCKET_IFNAME=data0.3001
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((PER_RANK_BS * VERIFY_TOKENS))
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((2 * PER_RANK_BS * VERIFY_TOKENS))
 export DEEPEP_HCCL_BUFFSIZE=400
 
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
@@ -69,7 +71,7 @@ for i in "${!NODE_IPS[@]}"; do
             --chunked-prefill-size 4096 \
             --max-prefill-tokens 160000 \
             --trust-remote-code \
-            --mem-fraction-static 0.9 \
+            --mem-fraction-static 0.89 \
             --disable-prefill-cuda-graph \
             --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
             --cuda-graph-max-bs-decode $((PER_RANK_BS * ATTN_TP_SIZE)) \
