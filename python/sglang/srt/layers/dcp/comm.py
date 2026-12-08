@@ -80,6 +80,32 @@ def _dcp_comm_stream():
     return _DCP_COMM_STREAM
 
 
+def _all_gather_heads(tensor: torch.Tensor, out: torch.Tensor, group) -> None:
+    """All-gather ``[T, H, D]`` into ``[T, H*world, D]``.
+
+    ``all_gather_into_tensor`` concatenates along dim 0, which matches the
+    head-gather layout only when ``T == 1`` (decode).  For ``T > 1`` (target
+    verify) gather ``[H, T, D]`` and permute back so each token keeps the
+    heads from every rank contiguous.
+    """
+    _t = tensor.contiguous()
+    if (
+        _t.dim() == 3
+        and _t.shape[0] > 1
+        and out.shape == (_t.shape[0], _t.shape[1] * group.world_size, _t.shape[2])
+    ):
+        world = group.world_size
+        T, H, D = _t.shape
+        tp = _t.permute(1, 0, 2).contiguous()
+        tmp = torch.empty((H * world, T, D), dtype=_t.dtype, device=_t.device)
+        group.all_gather_into_tensor(tmp, tp)
+        out.copy_(
+            tmp.view(world, H, T, D).permute(2, 0, 1, 3).reshape(T, H * world, D)
+        )
+    else:
+        group.all_gather_into_tensor(out, _t)
+
+
 def all_gather_dcp_async(
     tensors: tuple[torch.Tensor, ...],
     group: GroupCoordinator,
@@ -115,7 +141,7 @@ def all_gather_dcp_async(
         )
     if not use_async:
         for tensor, out in zip(tensors, out_buffers):
-            group.all_gather_into_tensor(out, tensor.contiguous())
+            _all_gather_heads(tensor, out, group)
         return tuple(out_buffers)
     main_stream = torch.npu.current_stream()
     comm_stream = _dcp_comm_stream()
@@ -124,7 +150,7 @@ def all_gather_dcp_async(
         comm_stream.wait_event(ready)
         for tensor, out in zip(tensors, out_buffers):
             tensor.record_stream(comm_stream)
-            group.all_gather_into_tensor(out, tensor.contiguous())
+            _all_gather_heads(tensor, out, group)
         complete = comm_stream.record_event()
     for out in out_buffers:
         out.record_stream(main_stream)
@@ -151,7 +177,7 @@ def all_gather_dcp_async_start(
         comm_stream.wait_event(ready)
         for tensor, out in zip(tensors, out_buffers):
             tensor.record_stream(comm_stream)
-            group.all_gather_into_tensor(out, tensor.contiguous())
+            _all_gather_heads(tensor, out, group)
         complete = comm_stream.record_event()
     for out in out_buffers:
         out.record_stream(main_stream)
