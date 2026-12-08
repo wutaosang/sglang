@@ -827,13 +827,21 @@ class GlmCsaAttention(nn.Module):
             parallel_group="attn_tp",
         )
 
-        self.attn_sink = nn.Parameter(
-            torch.empty(self.n_local_heads, dtype=torch.float32)
-        )
-        set_weight_attrs(
-            self.attn_sink,
-            {"weight_loader": sharded_weight_loader(0, parallel_group="attn_tp")},
-        )
+        # With DCP the decode merge gathers every TP rank's partial for the
+        # whole head group, so the sink must be the full head vector on every
+        # rank instead of a TP shard (avoids a per-forward all-gather).
+        self._dcp_sink_full = bool(parallel.dcp_enabled)
+        sink_heads = self.n_heads if self._dcp_sink_full else self.n_local_heads
+        self.attn_sink = nn.Parameter(torch.empty(sink_heads, dtype=torch.float32))
+        if not self._dcp_sink_full:
+            set_weight_attrs(
+                self.attn_sink,
+                {
+                    "weight_loader": sharded_weight_loader(
+                        0, parallel_group="attn_tp"
+                    )
+                },
+            )
 
         self.compressor = GlmCsaCompressor(
             config,
