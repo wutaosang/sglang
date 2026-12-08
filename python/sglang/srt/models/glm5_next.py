@@ -958,6 +958,9 @@ class Glm5NextDecoderLayer(nn.Module):
                     if is_cross_layer_mhc_fusion_enabled() and not self.ffn_identity_res
                     else None
                 ),
+                mix_mhc_post_ihc_pre=(
+                    self._mix_mhc_post_ihc_pre if self.ffn_identity_res else None
+                ),
                 is_last_layer=terminal,
             ).residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
@@ -1182,6 +1185,76 @@ class Glm5NextDecoderLayer(nn.Module):
             comb.reshape(num_tokens, hc_mult * hc_mult),
             post.reshape(num_tokens, hc_mult),
             norm_fused,
+        )
+
+    def _mix_mhc_post_ihc_pre(
+        self, hidden_states, residual, h_res, h_post, out_norm_weight, out_norm_eps
+    ):
+        """NPU fused mHC-post + iHC-pre + FFN-norm for a mixed mHC/iHC layer.
+
+        Runs ``fused_mhc_post_ihc_pre_norm`` (operator mix_a) when the FFN uses
+        iHC (``ffn_identity_res``) and the Ascend CCE kernel is usable. Returns
+        ``(hidden_states, residual, h_post)`` with the norm applied inside the
+        kernel, or ``None`` to let ``MHCState`` run its serial
+        ``hc_post``/``_ihc_pre``/``out_norm`` chain.
+        """
+        from sglang.srt.layers.fused_mhc_ihc_ops import (
+            mix_a_boundary,
+            mix_a_unavailable_reason,
+        )
+
+        if h_res is None:
+            # iHC post path expects a comb matrix; mix_a needs the mHC post's comb.
+            return None
+        num_tokens, hidden_size = hidden_states.shape
+        if num_tokens == 0:
+            return None
+        hc_mult = self.config.hc_mult
+        reason = mix_a_unavailable_reason(
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            dtype=hidden_states.dtype,
+            num_tokens=num_tokens,
+        )
+        if reason is not None:
+            return None
+        # Guard the remaining operands' dtype/shape so a mismatch falls back to the
+        # serial chain instead of tripping a hard TORCH_CHECK in the CCE adapter.
+        if (
+            residual.dtype != torch.bfloat16
+            or h_post.dtype != torch.float32
+            or h_res.dtype != torch.float32
+            or residual.numel() != num_tokens * hc_mult * hidden_size
+            or h_post.numel() != num_tokens * hc_mult
+            or h_res.numel() != num_tokens * hc_mult * hc_mult
+            or out_norm_weight is None
+            or out_norm_weight.numel() != hidden_size
+            or out_norm_weight.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            return None
+        limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        y, residual_mid, post_next = mix_a_boundary(
+            x=hidden_states,
+            residual=residual.reshape(num_tokens, hc_mult, hidden_size),
+            post_mix=h_post.reshape(num_tokens, hc_mult),
+            comb_mix=h_res.reshape(num_tokens, hc_mult, hc_mult),
+            fn=self.hc_ffn_fn,
+            hc_scale=self.hc_ffn_scale,
+            hc_base=self.hc_ffn_base,
+            norm_weight=out_norm_weight,
+            norm_eps=out_norm_eps,
+            rms_eps=self.config.rms_norm_eps,
+            hc_eps=self.config.hc_eps,
+            hc_post_mult_value=_MHC_POST_MULT_VALUE,
+            soft_clamp_limit=limit,
+        )
+        # residual_mid is [T, hc, H]; downstream expects flattened [T, hc*H].
+        # post_next is [T, hc, 1]; MHCState stores h_post and hc_post views it as
+        # (T, hc, 1), so the flattened (T, hc) form is the compatible shape.
+        return (
+            y,
+            residual_mid.reshape(num_tokens, -1),
+            post_next.reshape(num_tokens, hc_mult),
         )
 
     def hc_post(self, hidden_states, residual, h_res, h_post):
