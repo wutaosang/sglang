@@ -43,6 +43,12 @@ from sglang.srt.runtime_context import get_spec
 
 logger = logging.getLogger(__name__)
 
+# ``indexer_page_table(check_align=True)`` performs a device ``any()`` + host
+# bool read to validate page alignment.  That read drains the queue (visible as
+# ``aten::is_nonzero`` bubbles in the prefill profile), so it is off by default
+# and only enabled for debugging.
+_CHECK_ALIGN_ENABLED = os.environ.get("SGLANG_GLM_CSA_CHECK_ALIGN", "0") == "1"
+
 # The NPU ``lightning_indexer`` requires ``block_size`` (the key's second axis,
 # i.e. rows per key page) to be a multiple of 16 and within (0, 1024], and it
 # selects whole pages.  ``block_size`` is therefore derived from the pool's
@@ -442,6 +448,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         key_lens: Optional[torch.Tensor] = None,
         *,
         check_align: bool = False,
+        block_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Map compressed blocks to the operator's key page indices.
 
@@ -450,10 +457,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         replaced by the page axis: one entry per ``indexer_block_size()``
         compressed blocks.
 
-        ``check_align`` enables the page-alignment guard.  It performs a host
-        read, so the graph-captured paths leave it off; the eager call site
-        turns it on.  ``key_lens`` (optional) marks active rows so padded graph
-        rows are not checked.
+        ``check_align`` requests the page-alignment guard.  It performs a
+        device ``any()`` + host read, so it only runs when
+        ``SGLANG_GLM_CSA_CHECK_ALIGN=1``; graph-captured paths leave it off.
+        ``key_lens`` (optional) marks active rows so padded graph rows are not
+        checked.
 
         ``lightning_indexer``'s ``PA_BSND`` block table indexes whole key
         pages, exactly like the native ``_paged_sequence`` reference: it reads
@@ -471,13 +479,18 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         ``ceil(key_lens / block_size)`` page reads then cover exactly the
         request's compressed history.  This requires the first block of every
         request to start a page: a request whose prefix-cache hit begins inside
-        a page would otherwise read rows that precede its history.  The eager
-        path enables the check below; the graph path relies on the allocator
-        guarantee because a host read is not capture-safe.
+        a page would otherwise read rows that precede its history.  The check
+        below is debug-only; the graph path relies on the allocator guarantee
+        because a host read is not capture-safe.
         """
-        block = block_slots // self.csa_ratio
+        # ``block_ids`` is the caller's already-resolved ``block_slots // ratio``
+        # (prefill metadata keeps one per request), so the redundant floor-div
+        # is skipped.  ``check_align`` is a host-sync debug guard: it reads the
+        # device ``any()`` result, which stalls the queue, so it is opt-in via
+        # ``SGLANG_GLM_CSA_CHECK_ALIGN=1`` rather than on every eager forward.
+        block = block_ids if block_ids is not None else block_slots // self.csa_ratio
         block_size = self.indexer_block_size()
-        if check_align and block.numel():
+        if check_align and _CHECK_ALIGN_ENABLED and block.numel():
             first = block[..., 0] if block.dim() > 1 else block[0]
             if key_lens is not None:
                 first = first[key_lens > 0]
@@ -490,7 +503,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                     "use SGLANG_GLM_CSA_INDEXER_IMPL=eager or gather the "
                     "request's compressed rows into a page-aligned buffer."
                 )
-        return (block[..., ::block_size] // block_size).to(torch.int32)
+        # ``block_ids`` is already int32, so the page division stays int32 and
+        # the trailing ``.to(int32)`` copy is skipped; only the fallback
+        # ``block_slots // ratio`` (int64) needs the cast.
+        page = block[..., ::block_size] // block_size
+        return page if page.dtype == torch.int32 else page.to(torch.int32)
 
     def indexer_block_table(
         self, block_slots: torch.Tensor, *, check_align: bool = False

@@ -432,6 +432,7 @@ class GlmCsaIndexer(nn.Module):
         lens: list,
         ratio: int,
         bucket_size: int = 8,
+        buckets: Optional[list] = None,
     ) -> torch.Tensor:
         """One fused ranking call per bucket of requests.
 
@@ -459,6 +460,28 @@ class GlmCsaIndexer(nn.Module):
             (T, self.index_topk), -1, dtype=torch.long, device=q.device
         )
         if T == 0:
+            return out
+
+        if buckets is not None:
+            # Prebuilt once per forward by ``GlmCsaMetadata.update_prefill``:
+            # the page table / causal key length / row gather are layer
+            # independent, so only this layer's q/weights select remains here.
+            for b in buckets:
+                row_idx = b["row_idx"]
+                key_lens = b["key_lens"]
+                topk_idx = compressed_block_topk(
+                    query=q.index_select(0, row_idx),
+                    key_view=key_view,
+                    weights=weights.index_select(0, row_idx),
+                    flat_block_table=b["flat_block_table"],
+                    cu_seqlens_q=b["cu_seqlens_q"],
+                    key_lens_per_query=key_lens,
+                    topk=min(self.index_topk, b["nblk_max"]),
+                )
+                topk_idx.masked_fill_(topk_idx >= key_lens.unsqueeze(1), -1)
+                out[row_idx] = self._pad_topk(
+                    topk_idx.to(torch.long), self.index_topk
+                )
             return out
 
         starts = []
@@ -511,11 +534,10 @@ class GlmCsaIndexer(nn.Module):
                 key_lens_per_query=key_lens,
                 topk=min(self.index_topk, nblk_max),
             )
-            topk_idx = torch.where(
-                topk_idx < key_lens.unsqueeze(1),
-                topk_idx,
-                torch.full_like(topk_idx, -1),
-            )
+            # ``compressed_block_topk`` returns a fresh tensor, so the mask can
+            # be applied in place: this drops the ``full_like`` + ``where``
+            # pair (two extra kernels per bucket) for one ``masked_fill_``.
+            topk_idx.masked_fill_(topk_idx >= key_lens.unsqueeze(1), -1)
             out[row_idx] = self._pad_topk(
                 topk_idx.to(torch.long), self.index_topk
             )
