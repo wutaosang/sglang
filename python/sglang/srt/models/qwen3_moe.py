@@ -327,6 +327,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             not self.moe_a2a_backend.is_deepep_class()
             and not self.moe_a2a_backend.is_ascend_ops()
             and not self.moe_a2a_backend.is_ascend_fuseep()
+            and not self.moe_a2a_backend.is_zbal_fuseep()
         ):
             return self.forward_normal(hidden_states)
         else:
