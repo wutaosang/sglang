@@ -1452,6 +1452,7 @@ class GlmCsaAttnBackend:
             comp_idx,                                              # [T,K]
             float(layer.softmax_scale),
             layer.attn_sink.to(torch.float32).reshape(-1).contiguous(),
+            decode=True,
         )                                                          # [T,H,D]
 
         # Zero DP-padded ghost requests (seq_len == 0) without host sync.
@@ -1916,6 +1917,13 @@ class GlmCsaAttnBackend:
                 raw_kv, raw_idx = GlmCsaAttnBackend.raw_window_by_query_prefill(
                     layer, pos_i, prefix_len, offset, raw_chunk, ring_raw[req_i]
                 )
+                if pool.csa_kv_mxfp8:
+                    # Pack the per-query window so the packed-MX SFA kernel can
+                    # read it.  ``raw_chunk`` is the bf16 projection, and the
+                    # kernel wants ``uint8 [.., D + D/32]`` rows, so quantize
+                    # here.  The eager ``attend`` fallback dequantizes again
+                    # below, keeping that path on the same bf16 rows as before.
+                    raw_kv = mx_quant_rows(raw_kv, pool.csa_mx_block)
             else:
                 raw_kv_full, raw_idx = GlmCsaAttnBackend.raw_window_by_query(
                     layer, pool, rp, pos_i

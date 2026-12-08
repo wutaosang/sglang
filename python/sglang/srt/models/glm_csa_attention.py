@@ -936,7 +936,19 @@ class GlmCsaAttention(nn.Module):
         forward_batch,
         **kwargs,
     ) -> torch.Tensor:
-        if forward_batch.forward_mode.is_idle():
+        skip_decode_attn = os.environ.get("SKIP_DECODE_ATTN", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if forward_batch.forward_mode.is_idle() or (
+            skip_decode_attn
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+        ):
             return hidden_states.new_empty(
                 (hidden_states.shape[0], self.hidden_size)
             )
