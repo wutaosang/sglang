@@ -91,10 +91,19 @@ def _compressor_impl() -> str:
 
 
 def _dcp_decode_enabled(forward_batch) -> bool:
-    """Whether this batch should use the decode context-parallel path."""
+    """Whether this batch should use the DCP attention path.
+
+    Target verify uses the same per-query-row partial + cross-rank merge as
+    decode: the graph metadata is already unified over ``dn`` rows, and the
+    sharded comp/indexer caches must be merged across the DCP group in both
+    modes.
+    """
     return (
         get_parallel().dcp_enabled
-        and forward_batch.forward_mode.is_decode()
+        and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
     )
 
 
@@ -931,10 +940,16 @@ class GlmCsaAttnBackend:
         row_idx = offsets[:, None] + i[None, :]
         valid = i[None, :] < nblk[:, None]
         block_end = (b_start[:, None] + i[None, :] + 1) * ratio - 1
-        slots = req_to_token[
-            rp[:, None],
-            block_end.clamp(min=0, max=req_to_token.shape[1] - 1),
-        ]
+        # Flatten to a 1-D gather: a 2-D ``req_to_token[rp[:, None], block_end]``
+        # broadcasts a [B, 1] index against [B, N].  aclnn's AI Core Index
+        # kernel only handles equal-shape indices and falls back to the AI CPU
+        # kernel for the broadcast case (~2 us -> ~100-300 us per call).
+        ctx = req_to_token.shape[1]
+        lin = (
+            rp.to(torch.long)[:, None] * ctx
+            + block_end.clamp(min=0, max=ctx - 1)
+        ).reshape(-1)
+        slots = req_to_token.view(-1).gather(0, lin).view(block_end.shape)
         out = torch.full(
             (num_rows + 1,), -1, dtype=torch.long, device=start_pos.device
         )
@@ -1494,7 +1509,12 @@ class GlmCsaAttnBackend:
             if nblk > 0:
                 b = torch.arange(nblk, device=x.device)
                 block_end = ((b + 1) * layer.compress_ratio - 1).long()
-                comp_slots = req_to_token[rp, block_end].to(torch.long)
+                # 1-D gather instead of ``req_to_token[rp, block_end]``: the
+                # scalar rp broadcast against [nblk] forces aclnn Index onto
+                # its AI CPU kernel.
+                ctx = req_to_token.shape[1]
+                lin = int(rp) * ctx + block_end
+                comp_slots = req_to_token.view(-1).gather(0, lin).to(torch.long)
                 req_comp_slots[req_i] = comp_slots
                 req_block_ids[req_i] = (comp_slots // layer.compress_ratio).to(
                     torch.int32
@@ -1832,12 +1852,10 @@ class GlmCsaAttnBackend:
                     layer, q, x, q_lora, positions, forward_batch, pool,
                     dcp_decode=dcp_decode,
                 )
-            if (
-                forward_batch.forward_mode.is_target_verify()
-                and not dcp_decode
-            ):
+            if forward_batch.forward_mode.is_target_verify():
                 return GlmCsaAttnBackend.forward_graph(
-                    layer, q, x, q_lora, positions, forward_batch, pool
+                    layer, q, x, q_lora, positions, forward_batch, pool,
+                    dcp_decode=dcp_decode,
                 )
         return GlmCsaAttnBackend.forward_eager(
             layer, q, x, q_lora, positions, forward_batch, pool,
