@@ -66,7 +66,16 @@ def mx_quant_rows(rows: torch.Tensor, mx_block: int = DEFAULT_MX_BLOCK) -> torch
     xq = (blocks / descale.unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX)
     xq = xq.to(torch.float8_e4m3fn).view(torch.uint8).reshape(*lead, dim)
     sf = scale_biased.to(torch.uint8)
-    return torch.cat([xq, sf], dim=-1)
+    # Write payload and scales into one preallocated row instead of
+    # ``torch.cat``: the concat lowers to a TensorMove kernel (the largest
+    # single small op in the prefill profile), while two slice copies reuse
+    # the destination in place.
+    out = torch.empty(
+        *lead, dim + nb, dtype=torch.uint8, device=rows.device
+    )
+    out[..., :dim].copy_(xq)
+    out[..., dim:].copy_(sf)
+    return out
 
 
 def mx_dequant_rows(

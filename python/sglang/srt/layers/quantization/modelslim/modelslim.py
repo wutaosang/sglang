@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, Uni
 
 import torch
 
+from sglang.srt.hardware_backend.npu.moe.zbal_fuseep import ZbalPooledWeightsMixin
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     _NPULinearMethodBase,
 )
@@ -1097,7 +1098,7 @@ class ModelSlimLinearMethod(_NPULinearMethodBase):
         return scheme.apply_weights(layer, x, bias=bias)
 
 
-class ModelSlimFusedMoEMethod(FusedMoEMethodBase):
+class ModelSlimFusedMoEMethod(ZbalPooledWeightsMixin, FusedMoEMethodBase):
     """
     Fused MoE method for ModelSlim quantization on Ascend NPU.
 

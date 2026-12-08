@@ -55,6 +55,10 @@ from sglang.srt.models.glm_csa_sfa import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
+# Bucket width shared by ``_build_indexer_buckets`` (metadata) and the
+# ``forward_npu_batched`` fallback, so the two cannot drift apart.
+_INDEXER_BUCKET_SIZE = 8
+
 try:  # vendor name used when the wheel is built with --vendor_name=glmcsa
     from cann_ops_transformer_glmcsa import compressor_v2 as _compressor_v2
 except ImportError:  # default vendor name
@@ -332,6 +336,14 @@ class GlmCsaMetadata:
         self.real_lens = None
         self.total_real = 0
         self.raw_prefill = None
+        # Batched-indexer bucket plan (page table / key lens / row gather) and
+        # SFA sequence tensors + scratch buffers.  All layer independent, so
+        # ``update_prefill`` builds them once per forward.
+        self.indexer_buckets = None
+        self.sfa_lens_t = None
+        self.sfa_cu_seqlens = None
+        self.sfa_req_indices = None
+        self.sfa_bufs = {}
         # Attention output scratch, reused by every CSA layer of this forward
         # (the layer consumes it immediately and never holds it across layers).
         self.attn_out = None
@@ -646,7 +658,7 @@ class GlmCsaMetadata:
         )
         seq_lens_cpu = forward_batch.seq_lens_cpu
         seq_lens = (
-            [int(v) for v in seq_lens_cpu]
+            seq_lens_cpu.tolist()
             if seq_lens_cpu is not None
             else forward_batch.seq_lens.tolist()
         )
@@ -768,7 +780,9 @@ class GlmCsaMetadata:
                 req_comp_slots[req_i] = comp_slots
                 req_block_ids[req_i] = (comp_slots // ratio).to(torch.int32)
                 req_pages[req_i] = pool.indexer_page_table(
-                    comp_slots, check_align=True
+                    comp_slots,
+                    check_align=True,
+                    block_ids=req_block_ids[req_i],
                 )
             else:
                 req_comp_slots[req_i] = torch.empty(
@@ -845,6 +859,121 @@ class GlmCsaMetadata:
             offset += num_q
         self.raw_prefill = raw_prefill
 
+        # ---- SFA / batched-indexer per-forward inputs (layer independent) --
+        # These depend only on the batch, so build them once here instead of
+        # once per CSA layer (``run_sfa`` / ``forward_npu_batched``).
+        real_idx = [
+            i
+            for i, (total_len, length) in enumerate(zip(seq_lens, lens))
+            if length != 0 and total_len != 0
+        ]
+        nreal = len(real_idx)
+        if nreal:
+            # Slice the device ``lens`` buffer rather than re-uploading the
+            # host list: no synchronous H2D per forward.
+            real_mask = (self.lens > 0) & (self.seq_lens > 0)
+            self.sfa_lens_t = self.lens[real_mask].to(torch.int32)
+            self.sfa_cu_seqlens = torch.zeros(
+                nreal + 1, dtype=torch.int32, device=device
+            )
+            self.sfa_cu_seqlens[1:] = self.sfa_lens_t.cumsum(0)
+            # ``repeat_interleave`` reduces ``lens`` and reads the total back
+            # to the host to size its output (``aten::sum`` + ``aten::item``
+            # D2H); ``searchsorted`` maps every row to its request on device
+            # with the total already known from the host list.
+            total_real = sum(real_lens)
+            self.sfa_req_indices = (
+                torch.searchsorted(
+                    self.sfa_cu_seqlens,
+                    torch.arange(total_real, dtype=torch.int32, device=device),
+                    right=True,
+                ) - 1
+            ).to(torch.int32)
+        else:
+            self.sfa_lens_t = torch.empty(0, dtype=torch.int32, device=device)
+            self.sfa_cu_seqlens = torch.zeros(1, dtype=torch.int32, device=device)
+            self.sfa_req_indices = torch.empty(
+                0, dtype=torch.int32, device=device
+            )
+        self.sfa_bufs = {}
+        # Built lazily by ``_eager_batched_indexer`` on the first layer that
+        # needs it, so an eager/opentile indexer never pays for it.
+        self.indexer_buckets = None
+
+    def _build_indexer_buckets(
+        self,
+        req_pages,
+        req_nblk,
+        lens,
+        seq_lens,
+        positions,
+        device,
+        bucket_size: int = _INDEXER_BUCKET_SIZE,
+    ) -> list:
+        """Layer-independent bucket plan for ``forward_npu_batched``.
+
+        The page table / causal key length / row gather depend only on the
+        batch, so build them once per forward instead of once per CSA layer.
+        """
+        real = [
+            i
+            for i, (total_len, length) in enumerate(zip(seq_lens, lens))
+            if length != 0 and total_len != 0
+        ]
+        if not real:
+            return []
+        starts = []
+        off = 0
+        for i in real:
+            starts.append(off)
+            off += lens[i]
+        pos = positions[:off]
+        order = sorted(
+            range(len(real)), key=lambda k: req_pages[real[k]].shape[0]
+        )
+        buckets = []
+        for b0 in range(0, len(order), bucket_size):
+            bucket = order[b0 : b0 + bucket_size]
+            page_max = max(req_pages[real[k]].shape[0] for k in bucket)
+            nblk_max = max(req_nblk[real[k]] for k in bucket)
+            if page_max == 0 or nblk_max == 0:
+                continue
+            rows = []
+            row_idx = []
+            key_lens = []
+            for k in bucket:
+                i = real[k]
+                L = lens[i]
+                bt = req_pages[i]
+                p_i = bt.shape[0]
+                if p_i < page_max:
+                    bt = torch.cat([bt, bt.new_zeros(page_max - p_i)])
+                rows.append(bt.unsqueeze(0).expand(L, page_max))
+                row_idx.append(
+                    torch.arange(starts[k], starts[k] + L, device=device)
+                )
+                pos_i = pos[starts[k] : starts[k] + L]
+                key_lens.append(
+                    ((pos_i + 1) // self.ratio)
+                    .clamp(max=req_nblk[i])
+                    .to(torch.int32)
+                )
+            flat = torch.cat(rows, dim=0).contiguous()
+            ridx = torch.cat(row_idx)
+            kl = torch.cat(key_lens)
+            buckets.append(
+                {
+                    "flat_block_table": flat,
+                    "row_idx": ridx,
+                    "key_lens": kl,
+                    "cu_seqlens_q": torch.arange(
+                        1, ridx.numel() + 1, dtype=torch.int32, device=device
+                    ),
+                    "nblk_max": nblk_max,
+                }
+            )
+        return buckets
+
 
 class _RawWindowIndex:
     """Layer-independent index tensors for one request's prefill raw window."""
@@ -888,6 +1017,7 @@ class _EagerIndexMeta:
     key_view: Optional[torch.Tensor]
     batched: bool
     batched_opentile: bool
+    indexer_buckets: Optional[list] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1588,10 +1718,14 @@ class GlmCsaAttnBackend:
         ikv = ikv.float()
         isc = isc.float()
 
+        # One host read for the whole batch instead of two ``aten::item``
+        # calls per request.
+        seqused_l = seqused.tolist()
+        start_pos_l = start_pos.tolist()
         offset = 0
-        for i in range(len(seqused)):
-            n = int(seqused[i])
-            sp = int(start_pos[i])
+        for i in range(len(seqused_l)):
+            n = seqused_l[i]
+            sp = start_pos_l[i]
             if n <= 0:
                 continue
             if sp < 0:
@@ -2215,7 +2349,7 @@ class GlmCsaAttnBackend:
         )
         seq_lens_cpu = forward_batch.seq_lens_cpu
         seq_lens = (
-            [int(v) for v in seq_lens_cpu]
+            seq_lens_cpu.tolist()
             if seq_lens_cpu is not None
             else forward_batch.seq_lens.tolist()
         )
@@ -2436,7 +2570,11 @@ class GlmCsaAttnBackend:
                 # DCP decode path which ranks the full history through the
                 # fused indexer directly (``meta.pages``).
                 pages[req_i] = (
-                    pool.indexer_page_table(slots, check_align=True)
+                    pool.indexer_page_table(
+                        slots,
+                        check_align=True,
+                        block_ids=block_ids[req_i],
+                    )
                     if (batched or key_view is not None)
                     else None
                 )
@@ -2456,6 +2594,9 @@ class GlmCsaAttnBackend:
             key_view=key_view,
             batched=batched,
             batched_opentile=batched_opentile,
+            indexer_buckets=(
+                glm_meta.indexer_buckets if use_meta else None
+            ),
         )
 
     @staticmethod
@@ -2479,6 +2620,26 @@ class GlmCsaAttnBackend:
             real_pages = [meta.pages[i] for i in meta.real_reqs]
             real_counts = [meta.nblk[i] for i in meta.real_reqs]
             real_lens = [batch.lens[i] for i in meta.real_reqs]
+            # Build the bucket plan on the first layer that needs it; later
+            # layers reuse the cached copy on the shared metadata.
+            buckets = meta.indexer_buckets
+            if buckets is None:
+                glm_meta = GlmCsaAttnBackend._prefill_metadata
+                if (
+                    glm_meta is not None
+                    and glm_meta.is_prefill
+                    and glm_meta.bs == batch.batch_size
+                    and glm_meta.T == sum(batch.lens)
+                ):
+                    buckets = glm_meta._build_indexer_buckets(
+                        glm_meta.req_pages,
+                        glm_meta.req_nblk,
+                        glm_meta.lens_list,
+                        glm_meta.seq_lens_list,
+                        positions,
+                        x.device,
+                    )
+                    glm_meta.indexer_buckets = buckets
             idx_q_all, idx_w_all = layer.indexer._projections(
                 x[: meta.total_real], q_lora[: meta.total_real], fused=True
             )
@@ -2491,6 +2652,8 @@ class GlmCsaAttnBackend:
                 block_counts=real_counts,
                 lens=real_lens,
                 ratio=layer.compress_ratio,
+                bucket_size=_INDEXER_BUCKET_SIZE,
+                buckets=buckets,
             )
             for req_i in meta.real_reqs:
                 idx_is_local[req_i] = True
@@ -2931,6 +3094,18 @@ class GlmCsaAttnBackend:
         if use_sfa:
             # ``total_real`` is the layer-independent row count the metadata
             # already tracks, so no per-layer offset accumulation is needed.
+            # The sequence tensors and scratch buffers are prebuilt once per
+            # forward; pass them so ``run_sfa`` does not rebuild them per layer.
+            sfa_meta = (
+                glm_meta
+                if (
+                    glm_meta is not None
+                    and glm_meta.is_prefill
+                    and glm_meta.sfa_lens_t is not None
+                    and len(glm_meta.sfa_lens_t) == len(sfa_lens)
+                )
+                else None
+            )
             sfa_out = run_sfa(
                 q=q[: meta.total_real],
                 raw_windows=sfa_raw_windows,
@@ -2942,6 +3117,14 @@ class GlmCsaAttnBackend:
                 softmax_scale=layer.softmax_scale,
                 attn_sink=_local_attn_sink(layer),
                 decode=batch.is_decode,
+                lens_t=None if sfa_meta is None else sfa_meta.sfa_lens_t,
+                cu_seqlens=(
+                    None if sfa_meta is None else sfa_meta.sfa_cu_seqlens
+                ),
+                req_indices=(
+                    None if sfa_meta is None else sfa_meta.sfa_req_indices
+                ),
+                bufs=None if sfa_meta is None else sfa_meta.sfa_bufs,
             )
             if has_ghost:
                 out[: meta.total_real] = sfa_out

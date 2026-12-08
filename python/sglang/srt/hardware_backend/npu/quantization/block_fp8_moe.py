@@ -4,7 +4,9 @@ import torch
 
 from sglang.kernels.ops.gemm import npu_w8a8_block_fp8_grouped_matmul
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.moe import zbal_fuseep
 from sglang.srt.hardware_backend.npu.moe.standard_dispatch import set_dispatch_dtype
+from sglang.srt.hardware_backend.npu.moe.zbal_fuseep import ZbalPooledWeightsMixin
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _dequant_e4m3fn_to_float32,
 )
@@ -51,8 +53,10 @@ class _NPUBlockFp8MoEKernel:
         )
 
 
-class NPUBlockFp8MoEMethod(Fp8MoEMethod):
+class NPUBlockFp8MoEMethod(ZbalPooledWeightsMixin, Fp8MoEMethod):
     """Reuse checkpoint loading and select the Ascend execution format."""
+
+    zbal_weight_layouts = ("fp8", "fp8")
 
     DISPATCHER_QUANT_CONFIG = {
         "dispatcher_output_dtype": "mxfp8",  # Ascend Ops prefill / transport fallback
@@ -75,6 +79,11 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
             )
         super().__init__(quant_config)
         self.requant_block_fp8 = envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
+        if zbal_fuseep.use_zbal_fuseep() and not self.requant_block_fp8:
+            raise ValueError(
+                "ZBAL FuseEP block FP8 requires "
+                "SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1"
+            )
         self._weights_prepared = False
         self._force_bf16_dispatch = (
             dispatcher_dtype == "bf16" or envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
@@ -83,6 +92,11 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
     def create_weights(self, layer, *args, with_bias=False, **kwargs):
         if with_bias:
             raise ValueError("Ascend block FP8 MoE does not support expert bias")
+        if zbal_fuseep.use_zbal_fuseep():
+            # Peers prefetch expert weights through the symmetric window, so they have to come
+            # from the pool allocator instead of the shared path's torch.empty.
+            zbal_fuseep.create_block_fp8_weights(self, layer, *args, **kwargs)
+            return
         super().create_weights(layer, *args, with_bias=False, **kwargs)
 
     def create_moe_runner(self, layer, moe_runner_config):
@@ -129,6 +143,7 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
         if self._weights_prepared:
             return
         block_n, block_k = self.weight_block_size
+        use_zbal = zbal_fuseep.use_zbal_fuseep()
         for prefix in ("w13", "w2"):
             weight_param = getattr(layer, f"{prefix}_weight")
             scale_param = getattr(layer, f"{prefix}_weight_scale_inv")
@@ -138,25 +153,37 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
             scale = scale_param.data.to(weight.device)
             experts, n_dim, k_dim = weight.shape
 
-            # Pad K to 64-byte alignment for MXFP8 requant.
-            k_padded = ((k_dim + 63) // 64) * 64
-            pad_k = k_padded - k_dim
-
-            # Pad N (output dim) to 128 alignment for w13 so that
-            # swiglu_group_quant (which requires input dim % 128 == 0)
-            # works.  w2's K (input) must equal w13's N/2 after swiglu.
-            if prefix == "w13":
-                n_padded = ((n_dim + 127) // 128) * 128
+            if use_zbal:
+                # zbal sizes the symmetric pool and the DFC workspace from the
+                # unpadded ffn/hidden, so the weights must keep the checkpoint
+                # shape: padding would outgrow the reservation and disagree with
+                # the kernel's ffn_dim = weight1.size(1).
+                if k_dim % 64 != 0:
+                    raise ValueError(
+                        "ZBAL FuseEP block FP8 requires K divisible by 64 "
+                        f"(the MXFP8 scale pair layout), got K={k_dim} for {prefix}."
+                    )
+                n_padded = n_dim
+                k_padded = k_dim
             else:
-                # w2 K should match w13 swiglu output = w13_n_padded / 2
-                w13_n = getattr(layer, "_w13_n_padded", None)
-                if w13_n is not None:
-                    n_padded = n_dim  # w2 N is hidden_size, no pad needed
-                    k_padded = max(k_padded, w13_n // 2)
-                    pad_k = k_padded - k_dim
+                # Pad K to 64-byte alignment for MXFP8 requant.
+                k_padded = ((k_dim + 63) // 64) * 64
+
+                # Pad N (output dim) to 128 alignment for w13 so that
+                # swiglu_group_quant (which requires input dim % 128 == 0)
+                # works.  w2's K (input) must equal w13's N/2 after swiglu.
+                if prefix == "w13":
+                    n_padded = ((n_dim + 127) // 128) * 128
                 else:
-                    n_padded = n_dim
+                    # w2 K should match w13 swiglu output = w13_n_padded / 2
+                    w13_n = getattr(layer, "_w13_n_padded", None)
+                    if w13_n is not None:
+                        n_padded = n_dim  # w2 N is hidden_size, no pad needed
+                        k_padded = max(k_padded, w13_n // 2)
+                    else:
+                        n_padded = n_dim
             pad_n = n_padded - n_dim
+            pad_k = k_padded - k_dim
 
             # Dequant block-FP8 to BF16, then requant to MXFP8 per expert.
             # MoE w13 scale has a per-shard layout [E, num_shards, ceil(K/128)]
@@ -198,14 +225,26 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
                     sx = sx.reshape(sx.shape[0], sx.shape[1] // 2, 2)
                 w_scale[expert] = sx
 
-            weight_param.data = npu_format_cast(qw).transpose(1, 2)
-            scale_param.data = w_scale.transpose(1, 2)
-            if prefix == "w13":
-                layer._w13_n_padded = n_padded
-                if n_padded != n_dim:
-                    setattr(layer, f"{prefix}_orig_n", n_dim)
-            if k_padded != k_dim:
-                setattr(layer, f"{prefix}_orig_k", k_dim)
+            if use_zbal:
+                # Preserve the pool-resident checkpoint allocation and ND layout.
+                # zbal repack consumes the flat [E, N, K//32] e8m0 scale, while the
+                # requant produces the kernel pair layout [E, N, K//64, 2].
+                weight_param.data.copy_(qw)
+                layer.register_parameter(
+                    f"{prefix}_weight_scale",
+                    torch.nn.Parameter(w_scale.flatten(-2), requires_grad=False),
+                )
+                zbal_fuseep.prepare_weights(layer, prefix)
+                layer.register_parameter(f"{prefix}_weight_scale_inv", None)
+            else:
+                weight_param.data = npu_format_cast(qw).transpose(1, 2)
+                scale_param.data = w_scale.transpose(1, 2)
+                if prefix == "w13":
+                    layer._w13_n_padded = n_padded
+                    if n_padded != n_dim:
+                        setattr(layer, f"{prefix}_orig_n", n_dim)
+                if k_padded != k_dim:
+                    setattr(layer, f"{prefix}_orig_k", k_dim)
         self._weights_prepared = True
 
         layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))

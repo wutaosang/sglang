@@ -1,4 +1,5 @@
 import math
+import os
 from typing import Optional
 
 import torch
@@ -19,12 +20,115 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 _LOG2_E = math.log2(math.e)
 
+_CCE_LOAD_ATTEMPTED = False
+
+
+def _has_cce_flash_kda() -> bool:
+    """Whether the CCE FlashKDA v19 op is available and enabled."""
+    global _CCE_LOAD_ATTEMPTED
+    if os.environ.get("SGL_KDA_PREFILL_BACKEND", "auto").strip().lower() == "ascendc":
+        return False
+    if os.environ.get("SGL_KDA_FWD_IMPL", "").strip().lower() == "ascendc":
+        return False
+    cce_ns = getattr(torch.ops, "cce", None)
+    if cce_ns is not None and hasattr(cce_ns, "flash_kda_fwd"):
+        return True
+    if _CCE_LOAD_ATTEMPTED:
+        return False
+    _CCE_LOAD_ATTEMPTED = True
+    try:
+        import sgl_kernel_npu
+
+        so_path = os.path.join(
+            os.path.dirname(sgl_kernel_npu.__file__),
+            "lib",
+            "libflash_kda_cce.so",
+        )
+        if os.path.isfile(so_path):
+            torch.ops.load_library(so_path)
+    except Exception:
+        return False
+    cce_ns = getattr(torch.ops, "cce", None)
+    return cce_ns is not None and hasattr(cce_ns, "flash_kda_fwd")
+
+
+def _cce_flash_kda_extend(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    has_initial_state: Optional[torch.Tensor] = None,
+    a_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+    scale: float,
+    lower_bound: float = -5.0,
+    beta_preactivated: bool = False,
+    gate_preactivated: bool = False,
+    skip_qk_l2norm: bool = False,
+    inplace_final_state: bool = True,
+    track_state: Optional[torch.Tensor] = None,
+    track_chunk_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Thin keyword wrapper around torch.ops.cce.flash_kda_fwd (Scheme B)."""
+    if gate_preactivated:
+        a_log_c = None
+        dt_bias_c = None
+    else:
+        # The raw op is forward-only and rejects tensors that require grad, so
+        # detach the model parameters before normalizing their layouts.
+        a_log_c = a_log.detach().float().reshape(-1).contiguous()
+        dt_bias_c = (
+            dt_bias.detach()
+            .float()
+            .reshape(v.shape[2], v.shape[-1])
+            .contiguous()
+        )
+    with torch.no_grad():
+        out, _ = torch.ops.cce.flash_kda_fwd(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            g.to(torch.bfloat16).contiguous(),
+            beta.to(torch.bfloat16).contiguous(),
+            a_log_c,
+            dt_bias_c,
+            float(scale),
+            float(lower_bound),
+            ssm_states,
+            query_start_loc.contiguous(),
+            cache_indices.contiguous(),
+            has_initial_state.contiguous() if has_initial_state is not None else None,
+            bool(inplace_final_state),
+            False,
+            None,
+            0,
+            bool(beta_preactivated),
+            bool(gate_preactivated),
+            bool(skip_qk_l2norm),
+            None,
+            track_state,
+            track_chunk_idx.contiguous() if track_chunk_idx is not None else None,
+            None,
+        )
+    return out
+
 
 class _AscendKDAExtendKernel:
-    """Ascend-only KDA prefill decomposition backed by sgl-kernel-npu."""
+    """Ascend KDA prefill kernel backed by CCE FlashKDA (Scheme B) with AscendC fallback."""
 
     uses_state_checkpoints: bool = False
     wants_int64_query_start_loc: bool = False
+    supports_track_state_snapshot: bool = True
+    supports_safe_gate: bool = True
+
+    @staticmethod
+    def can_use_cce_fused(head_k_dim: int, head_v_dim: int) -> bool:
+        return head_k_dim == 128 and head_v_dim == 128 and _has_cce_flash_kda()
 
     def extend(
         self,
@@ -37,9 +141,96 @@ class _AscendKDAExtendKernel:
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        has_initial_state: Optional[torch.Tensor] = None,
+        A_log: Optional[torch.Tensor] = None,
+        dt_bias: Optional[torch.Tensor] = None,
+        lower_bound: Optional[float] = None,
+        beta_is_raw: bool = False,
         return_intermediate_states: bool = False,
+        track_state: Optional[torch.Tensor] = None,
+        track_chunk_idx: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        track_ssm_h_src = kwargs.get("track_ssm_h_src")
+        needs_h_snapshot = (
+            return_intermediate_states
+            and track_ssm_h_src is not None
+            and track_ssm_h_src.numel() > 0
+        )
+
+        # Scheme B fast path: one fused CCE kernel, native paged state pool,
+        # zero gather/scatter and zero D2H sync.
+        if (
+            self.can_use_cce_fused(q.shape[-1], v.shape[-1])
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+            and ssm_states.dtype in (torch.float32, torch.bfloat16)
+            and not (needs_h_snapshot and track_state is None)
+        ):
+            if q.shape[2] != v.shape[2]:
+                repeat = v.shape[2] // q.shape[2]
+                q = q.repeat_interleave(repeat, dim=2)
+                k = k.repeat_interleave(repeat, dim=2)
+
+            gate_preactivated = A_log is None
+            if not gate_preactivated and dt_bias is None:
+                dt_bias = torch.zeros(
+                    (v.shape[2], v.shape[-1]), dtype=torch.float32, device=q.device
+                )
+
+            num_seqs = query_start_loc.shape[0] - 1
+            init_mask = (
+                has_initial_state
+                if (
+                    has_initial_state is not None
+                    and has_initial_state.numel() >= num_seqs
+                )
+                else None
+            )
+
+            out = _cce_flash_kda_extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                has_initial_state=init_mask,
+                a_log=A_log,
+                dt_bias=dt_bias,
+                scale=k.shape[-1] ** -0.5,
+                lower_bound=lower_bound if lower_bound is not None else -5.0,
+                beta_preactivated=not beta_is_raw,
+                gate_preactivated=gate_preactivated,
+                skip_qk_l2norm=False,
+                inplace_final_state=True,
+                track_state=track_state,
+                track_chunk_idx=track_chunk_idx,
+            )
+            if return_intermediate_states:
+                # The parent reads h_track_buf when it exists; the all-aligned
+                # case reads the final state from the in-place pool.
+                return out, None
+            return out
+
+        # Fallback: original AscendC path (non-128 dims, non-BF16, forced
+        # AscendC, or a track batch whose single-point snapshot is unavailable).
+        if beta_is_raw:
+            beta = beta.float().sigmoid()
+        if A_log is not None:
+            if g.ndim == 3:
+                g = g.unflatten(-1, (-1, q.shape[-1]))
+            g = fused_kda_gate(
+                g.flatten(-2),
+                A_log,
+                q.shape[-1],
+                gate_bias=dt_bias,
+                lower_bound=lower_bound,
+            )
+
         chunk_size = 64
         q = l2norm_fwd(q.contiguous())
         k = l2norm_fwd(k.contiguous())
@@ -81,6 +272,9 @@ class _AscendKDAExtendKernel:
             use_gate_in_kernel=False,
             state_v_first=True,
             output_h=return_intermediate_states,
+            # This is the explicit AscendC fallback; do not let the v19
+            # auto dispatcher route it back to CCE.
+            impl="ascendc",
         )
         out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
         valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
@@ -283,10 +477,34 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
+        use_cce_fused = self._can_use_cce_fused_extend(layer)
         g, beta, extend_A_log, extend_dt_bias = self._prepare_extend_gate_inputs(
             layer, a, b
         )
         track_ssm = self.forward_metadata.has_mamba_track_mask
+        track_ssm_h_src = (
+            self.forward_metadata.track_ssm_h_src if track_ssm else None
+        )
+        track_chunk_idx = self.forward_metadata.track_chunk_idx
+
+        h_track_buf = None
+        if (
+            track_ssm
+            and use_cce_fused
+            and track_chunk_idx is not None
+            and track_ssm_h_src is not None
+            and track_ssm_h_src.numel() > 0
+            and getattr(
+                self.kernel_dispatcher.extend_kernel,
+                "supports_track_state_snapshot",
+                False,
+            )
+        ):
+            h_track_buf = torch.empty(
+                (track_chunk_idx.shape[0], *ssm_states.shape[1:]),
+                dtype=torch.float32,
+                device=ssm_states.device,
+            )
 
         core_attn_out = self.kernel_dispatcher.extend(
             q=q,
@@ -297,23 +515,34 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            has_initial_state=has_initial_state,
             A_log=extend_A_log,
             dt_bias=extend_dt_bias,
             lower_bound=layer.lower_bound,
+            beta_is_raw=use_cce_fused,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
             return_intermediate_states=track_ssm,
-            track_ssm_h_src=(
-                self.forward_metadata.track_ssm_h_src if track_ssm else None
-            ),
+            track_ssm_h_src=track_ssm_h_src,
+            track_state=h_track_buf,
+            track_chunk_idx=(track_chunk_idx if h_track_buf is not None else None),
         )
 
         if track_ssm:
             core_attn_out, h = core_attn_out
             self._track_mamba_state_extend(
-                forward_batch, h, ssm_states, self.forward_metadata
+                forward_batch,
+                h,
+                ssm_states,
+                self.forward_metadata,
+                h_track_buf=h_track_buf,
             )
         return core_attn_out
+
+    def _can_use_cce_fused_extend(self, layer: RadixLinearAttention) -> bool:
+        return _AscendKDAExtendKernel.can_use_cce_fused(
+            layer.head_k_dim, layer.head_v_dim
+        )
 
     def _prepare_extend_gate_inputs(
         self,
@@ -326,9 +555,24 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         Optional[torch.Tensor],
         Optional[torch.Tensor],
     ]:
-        """Activate raw gate and beta projections in FP32 for Ascend prefill."""
+        """Prepare gate/beta for Ascend prefill; CCE fuses activation in-kernel."""
         if g.ndim == 3:
             g = g.unflatten(-1, (-1, layer.head_k_dim))
+
+        if self._can_use_cce_fused_extend(layer):
+            if layer.lower_bound is not None:
+                # Safe gate and beta sigmoid are fused inside the CCE kernel.
+                return g, beta, layer.A_log, layer.dt_bias
+            # Standard softplus gate stays outside; beta sigmoid is fused.
+            preactivated_g = fused_kda_gate(
+                g.flatten(-2),
+                layer.A_log,
+                layer.head_k_dim,
+                gate_bias=layer.dt_bias,
+                lower_bound=None,
+            )
+            return preactivated_g, beta, None, None
+
         preactivated_g = fused_kda_gate(
             g.flatten(-2),
             layer.A_log,

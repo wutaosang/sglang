@@ -346,6 +346,10 @@ def run_sfa(
     softmax_scale: float,
     attn_sink: torch.Tensor,
     decode: bool,
+    lens_t: Optional[torch.Tensor] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    req_indices: Optional[torch.Tensor] = None,
+    bufs: Optional[dict] = None,
 ) -> torch.Tensor:
     """Run the SFA operator over one batch.
 
@@ -405,16 +409,45 @@ def run_sfa(
     else:
         raw_row_dtype = q.dtype
         raw_row_width = head_dim
-    raw_window = torch.zeros(
-        (batch, raw_width, raw_row_width), dtype=raw_row_dtype, device=device
-    )
+    # Reuse the caller's per-forward scratch buffers when given: the batch /
+    # window shape is layer independent, so every CSA layer would otherwise
+    # allocate and zero the same two tensors again.  Padding rows are never
+    # read (the indices point only at valid rows), but they are zeroed so a
+    # stale row can never leak into a later forward.
+    raw_shape = (batch, raw_width, raw_row_width)
+    if bufs is not None:
+        raw_key = ("raw", raw_shape, raw_row_dtype)
+        raw_window = bufs.get(raw_key)
+        if raw_window is None:
+            raw_window = torch.zeros(
+                raw_shape, dtype=raw_row_dtype, device=device
+            )
+            bufs[raw_key] = raw_window
+        else:
+            raw_window.zero_()
+    else:
+        raw_window = torch.zeros(
+            raw_shape, dtype=raw_row_dtype, device=device
+        )
     for i, t in enumerate(raw_windows):
         if t.shape[0]:
             raw_window[i, : t.shape[0]] = t
 
     max_blocks = max((t.numel() for t in block_tables), default=0)
     max_blocks = max(max_blocks, 1)
-    blk_table = torch.zeros((batch, max_blocks), dtype=torch.int32, device=device)
+    blk_shape = (batch, max_blocks)
+    if bufs is not None:
+        blk_key = ("blk", blk_shape)
+        blk_table = bufs.get(blk_key)
+        if blk_table is None:
+            blk_table = torch.zeros(
+                blk_shape, dtype=torch.int32, device=device
+            )
+            bufs[blk_key] = blk_table
+        else:
+            blk_table.zero_()
+    else:
+        blk_table = torch.zeros(blk_shape, dtype=torch.int32, device=device)
     for i, t in enumerate(block_tables):
         if t.numel():
             blk_table[i, : t.numel()] = t.to(torch.int32)
@@ -424,12 +457,18 @@ def run_sfa(
     raw_idx = _cat_pad(raw_indices, raw_topk, device)
     comp_idx = _cat_pad(comp_indices, comp_topk, device)
 
-    lens_t = torch.tensor(list(lens), dtype=torch.int32, device=device)
-    cu_seqlens = torch.zeros(batch + 1, dtype=torch.int32, device=device)
-    cu_seqlens[1:] = torch.cumsum(lens_t, dim=0)
-    req_indices = torch.repeat_interleave(
-        torch.arange(batch, dtype=torch.int32, device=device), lens_t
-    )
+    # The caller (``GlmCsaMetadata.update_prefill``) already built these once
+    # per forward; rebuilding them here costs a synchronous host->device copy
+    # per CSA layer (the trace's 40 ms ``aclrtSynchronizeStream``).
+    if lens_t is None:
+        lens_t = torch.tensor(list(lens), dtype=torch.int32, device=device)
+    if cu_seqlens is None:
+        cu_seqlens = torch.zeros(batch + 1, dtype=torch.int32, device=device)
+        cu_seqlens[1:] = torch.cumsum(lens_t, dim=0)
+    if req_indices is None:
+        req_indices = torch.repeat_interleave(
+            torch.arange(batch, dtype=torch.int32, device=device), lens_t
+        )
 
     # ``decode`` rides along as a keyword so a dispatcher can tell the two
     # callers apart from the arguments alone: after the padding above both
