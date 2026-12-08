@@ -24,7 +24,15 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=16
 export DEEPEP_HCCL_BUFFSIZE=600
 export SGLANG_SET_CPU_AFFINITY=1
 
-export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
+export SGLANG_GLM_CSA_SFA_IMPL=native
+#export SGLANG_GLM_CSA_SFA_NATIVE_DIR=/mnt/share/l00890003/codes/y_pcp/sglang/sfa_h128_prefill
+export SGLANG_GLM_CSA_SFA_NATIVE_DIR=/mnt/share/l00890003/codes/y/sglang/glm_ops
+export SGLANG_GLM_CSA_SFA_PREFILL=1
+export SKIP_DECODE_ATTN=1
+export SGLANG_ZBAL_DFC_MOE_LAYERS=10
+export SGLANG_PP_LAYER_PARTITION=10,10,10,10,9,10,9,10
+
+export PYTHONPATH=/mnt/share/l00890003/codes/y_pcp/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
 
 export SGLANG_ADMIN_API_KEY=123
@@ -55,11 +63,10 @@ do
             --node-rank ${i} \
             --tp-size 8 \
             --pp-size 8 \
-            --moe-a2a-backend ascend_ops \
-            --moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
+            --moe-a2a-backend zbal_fuseep \
             --attention-backend ascend \
             --device npu \
-            --chunked-prefill-size 16384 \
+            --chunked-prefill-size 2048 \
             --max-prefill-tokens 300000 \
             --max-total-tokens 300000 \
             --trust-remote-code \
@@ -67,10 +74,12 @@ do
             --max-running-requests 16 \
             --disable-prefill-cuda-graph \
             --cuda-graph-max-bs-decode 16 \
-            --skip-server-warmup
+            --skip-server-warmup \
+            --kv-cache-dtype mxfp8
     fi
 done
 
+            #--moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
 
 exit 1
 
@@ -83,9 +92,9 @@ python3 -m sglang.benchmark.serving \
     --model /mnt/share/h00990513/models/g123_mxfp8 \
     --dataset-name generated-shared-prefix \
     --gsp-num-groups 1 \
-    --gsp-prompts-per-group 1 \
-    --gsp-system-prompt-len 142500 \
-    --gsp-question-len 1 \
+    --gsp-prompts-per-group 128 \
+    --gsp-system-prompt-len 124518 \
+    --gsp-question-len 6554 \
     --gsp-output-len 1 \
     --cache-report \
     --warmup-requests 0
@@ -105,7 +114,7 @@ python3 -m sglang.benchmark.serving \
     --gsp-output-len 1 \
     --cache-report \
     --warmup-requests 0
-	
+
 export PYTHONPATH=/mnt/share/z00890001/sglang/python:$PYTHONPATH
 python3 -m sglang.benchmark.serving \
     --backend sglang \
