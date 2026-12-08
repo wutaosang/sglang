@@ -300,10 +300,20 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # Per-request ring: ``[num_request_slots * ring_size, 2*coff*D]``.
             # Each request owns ``ring_size`` contiguous rows; position ``p``
             # maps to row ``req_pool_idx * ring_size + p % ring_size``.
+            #
+            # One trailing zero row is appended so the non-mxfp8 graph path can
+            # redirect invalid gather lanes to it (``raw_read_loc``) instead of
+            # masking the gathered result with a per-layer ``torch.where`` +
+            # ``zeros_like``.  The ring rows are ``empty`` (the compressor fills
+            # them); only the trailing zero row is zeroed, and never written
+            # again.  Using ``zeros`` for the whole buffer would record a memset
+            # inside the decode graph that wipes the compressor's output on every
+            # replay.
             state_rows = self.csa_num_request_slots * self.csa_ring_size
+            self.csa_state_zero_row = state_rows
             self.csa_state = [
                 torch.empty(
-                    (state_rows, 2 * self.csa_coff * self.csa_head_dim),
+                    (state_rows + 1, 2 * self.csa_coff * self.csa_head_dim),
                     dtype=torch.float32,
                     device=device,
                 )
@@ -311,12 +321,18 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             ]
             self.csa_idx_state = [
                 torch.empty(
-                    (state_rows, 2 * self.csa_coff * self.csa_index_head_dim),
+                    (state_rows + 1, 2 * self.csa_coff * self.csa_index_head_dim),
                     dtype=torch.float32,
                     device=device,
                 )
                 for _ in range(num_layers)
             ]
+            # Zero only the trailing redirect row (graph-recordable, idempotent
+            # under replay -- it stays zero because nothing else writes to it).
+            for buf in self.csa_state:
+                buf[state_rows].zero_()
+            for buf in self.csa_idx_state:
+                buf[state_rows].zero_()
             # Compressed rows are addressed by the block index
             # ``block_end_slot // ratio``; one row per ``ratio`` tokens.  One
             # extra row is the dummy target for masked scatter writes, and the
@@ -342,12 +358,16 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                     for _ in range(num_layers)
                 ]
                 # Persistent packed raw window, one packed row per ring slot,
-                # plus one trailing scratch row that masked writes target.
-                # The scratch row keeps the scatter shape static so it can run
-                # inside a captured graph (no host-side ``keep.all()``).
+                # plus two trailing rows:
+                #   - ``state_rows``     : scratch row that masked writes target
+                #     (keeps the scatter shape static so it can run inside a
+                #     captured graph without a host-side ``keep.all()``).
+                #   - ``state_rows + 1`` : zero row, never written, stays all-zero
+                #     so invalid read lanes can be redirected here and gather a
+                #     zero payload without a per-layer ``torch.where`` mask.
                 self.csa_raw_packed = [
-                    torch.empty(
-                        (state_rows + 1, self.csa_comp_row_width),
+                    torch.zeros(
+                        (state_rows + 2, self.csa_comp_row_width),
                         dtype=torch.uint8,
                         device=device,
                     )
@@ -493,15 +513,18 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         Each bank is one request's ring; the cycle ``state_block_table`` the
         operator receives is just ``req_pool_indices`` (one bank id per
         request), and the in-bank offset comes from ``start_pos % ring_size``.
+
+        The trailing zero row (appended for the non-mxfp8 graph path's invalid
+        lane redirect) is sliced off so the bank/ring view is exact.
         """
         i = self.csa_index(layer_id)
-        return self.csa_state[i].view(
+        return self.csa_state[i][: self.csa_state_zero_row].view(
             self.csa_num_request_slots, self.csa_ring_size, -1
         )
 
     def get_csa_idx_state_view(self, layer_id: int) -> torch.Tensor:
         i = self.csa_index(layer_id)
-        return self.csa_idx_state[i].view(
+        return self.csa_idx_state[i][: self.csa_state_zero_row].view(
             self.csa_num_request_slots, self.csa_ring_size, -1
         )
 
@@ -535,6 +558,69 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         state_loc = self.csa_state_loc(req_pool_idx, positions)
         raw = self.csa_state[i][state_loc]
         return torch.where(valid.unsqueeze(-1), raw, torch.zeros_like(raw))
+
+    def get_csa_raw_unmasked(
+        self,
+        layer_id: int,
+        req_pool_idx: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Gather full ``[..., 2*coff*D]`` fp32 projections without masking.
+
+        Same as :meth:`get_csa_raw_by_pos` but skips the ``torch.where`` /
+        ``zeros_like`` mask: invalid lanes read whatever is at the clamped
+        ``state_loc`` (row 0 of bank 0, a scratch row overwritten every
+        forward).  Used by callers that discard invalid lanes anyway (e.g.
+        :meth:`write_csa_raw_packed` redirects them to the scratch row), so
+        the masked value would be thrown away -- paying for a ``ZerosLike``
+        plus a ``SelectV2`` per layer there is pure overhead.
+        """
+        i = self.csa_index(layer_id)
+        state_loc = self.csa_state_loc(req_pool_idx, positions)
+        return self.csa_state[i][state_loc]
+
+    def get_csa_raw_window_by_loc(
+        self,
+        layer_id: int,
+        state_loc: torch.Tensor,
+        valid: torch.Tensor,
+        start: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Gather only the raw-window half of the compressor state.
+
+        Equivalent to ``get_csa_raw_by_pos(...)`` followed by
+        ``raw_window``'s ``kv_full[..., start : start + width]`` slice: the ring
+        is indexed on the already-resolved ``state_loc`` (computed once per
+        forward in :class:`GlmCsaGraphMetadata`) and the gather keeps only
+        ``width`` of the ``2*coff*D`` columns.  ``raw_window`` uses
+        ``start = width = head_dim``.
+
+        Returns fp32 ``[..., width]``; the caller casts / normalises it.
+        """
+        i = self.csa_index(layer_id)
+        window = self.csa_state[i][state_loc][..., start : start + width]
+        return torch.where(valid.unsqueeze(-1), window, torch.zeros_like(window))
+
+    def get_csa_raw_window_unmasked(
+        self,
+        layer_id: int,
+        state_loc: torch.Tensor,
+        start: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Gather the raw-window half without masking (graph write path).
+
+        Same as :meth:`get_csa_raw_window_by_loc` but skips the
+        ``torch.where`` / ``zeros_like`` mask: invalid lanes read whatever is
+        at ``state_loc`` (row 0 of bank 0, a scratch row overwritten every
+        forward).  Used by :meth:`_write_raw_packed`, whose write redirect
+        discards invalid lanes anyway, so the masked value would be thrown
+        away -- paying for a ``ZerosLike`` + ``SelectV2`` per layer there is
+        pure overhead.
+        """
+        i = self.csa_index(layer_id)
+        return self.csa_state[i][state_loc][..., start : start + width]
 
     def get_csa_idx_raw_by_pos(
         self,
@@ -584,6 +670,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         positions: torch.Tensor,
         raw: torch.Tensor,
         valid: torch.Tensor,
+        write_loc: torch.Tensor = None,
     ) -> None:
         """Pack normalized raw-window rows and store them in the raw ring.
 
@@ -592,40 +679,53 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         broadcast to the gather shape (same convention as
         :meth:`get_csa_raw_by_pos`).  Rows outside the sequence (``valid``
         false) are skipped, matching the fp32 ring's zero-fill semantics.
+
+        ``write_loc`` is the pre-resolved packed-ring write address (layer
+        independent, built once per forward): valid lanes point at the real
+        ring slot, invalid lanes at the scratch row.  When supplied, the
+        per-call ``torch.where`` redirect is skipped -- the graph path builds
+        it once in :class:`GlmCsaGraphMetadata.update` instead of redoing it
+        per layer.
         """
         if not self.csa_kv_mxfp8:
             return
         i = self.csa_index(layer_id)
-        state_loc = self.csa_state_loc(req_pool_idx, positions)
         packed = mx_quant_rows(raw, self.csa_mx_block)
-        # Route invalid lanes to the trailing scratch row so the scatter keeps a
-        # static shape and never syncs to the host.  Both ``keep.all()`` and a
-        # boolean-mask index (``state_loc[keep]``) read the mask on the host,
-        # which is a stream sync and illegal inside graph capture.
-        scratch = self.csa_raw_packed[i].shape[0] - 1
-        loc = torch.where(
-            valid, state_loc, torch.full_like(state_loc, scratch)
-        )
+        if write_loc is None:
+            # Eager path: resolve the redirect here.  Route invalid lanes to
+            # the trailing scratch row so the scatter keeps a static shape and
+            # never syncs to the host.  Both ``keep.all()`` and a boolean-mask
+            # index (``state_loc[keep]``) read the mask on the host, which is a
+            # stream sync and illegal inside graph capture.
+            state_loc = self.csa_state_loc(req_pool_idx, positions)
+            scratch = self.csa_raw_packed[i].shape[0] - 2  # scratch is second-to-last
+            loc = torch.where(
+                valid, state_loc, torch.full_like(state_loc, scratch)
+            )
+        else:
+            # Graph path: ``write_loc`` already redirects invalid lanes to the
+            # scratch row (and is layer independent), so scatter directly.
+            loc = write_loc
         self.csa_raw_packed[i][loc.reshape(-1)] = packed.reshape(
             -1, packed.shape[-1]
         )
 
-    def get_csa_raw_packed_by_pos(
+    def get_csa_raw_packed_by_loc(
         self,
         layer_id: int,
-        req_pool_idx: torch.Tensor,
-        positions: torch.Tensor,
-        valid: torch.Tensor,
+        state_loc: torch.Tensor,
     ) -> torch.Tensor:
-        """Gather packed raw rows ``[..., row_width]`` uint8 from the ring.
+        """Gather packed raw rows by pre-resolved ring location (no mask).
 
-        Invalid positions read a zero row (all-zero payload and scales), which
-        the SFA operator masks out via the ``-1`` index anyway.
+        ``state_loc`` is the layer-independent ring address built once per
+        forward by :class:`GlmCsaGraphMetadata.update`: valid lanes point at
+        the real ring slot, invalid lanes point at the trailing zero row (kept
+        all-zero by never writing it), so the gather already returns a zero
+        payload for invalid lanes and no per-layer ``torch.where`` /
+        ``zeros_like`` mask is needed.
         """
         i = self.csa_index(layer_id)
-        state_loc = self.csa_state_loc(req_pool_idx, positions)
-        raw = self.csa_raw_packed[i][state_loc]
-        return torch.where(valid.unsqueeze(-1), raw, torch.zeros_like(raw))
+        return self.csa_raw_packed[i][state_loc]
 
     def raw_packed_view(self, layer_id: int) -> torch.Tensor:
         """``[num_banks, ring_size, row_width]`` uint8 view of the raw ring."""
@@ -657,7 +757,8 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         per_row_main = 2 * self.csa_coff * self.csa_head_dim * 4  # fp32
         per_row_idx = 2 * self.csa_coff * self.csa_index_head_dim * 4
         rows = self.csa_num_request_slots * self.csa_ring_size
-        total = rows * (per_row_main + per_row_idx) * num_layers
+        # +1 trailing zero row per layer (invalid-lane redirect target).
+        total = (rows + 1) * (per_row_main + per_row_idx) * num_layers
         if self.csa_kv_mxfp8:
             # Persistent packed raw ring: one uint8 row per slot, plus the
             # trailing scratch row that masked writes target.

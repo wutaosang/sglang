@@ -256,6 +256,15 @@ class GlmCsaCompressor(nn.Module):
         raw = kv_full[..., self.head_dim : 2 * self.head_dim]
         return self.norm(raw.to(torch.bfloat16))
 
+    def norm_window(self, raw: torch.Tensor) -> torch.Tensor:
+        """Finish :meth:`raw_window` when the caller already sliced ``[D:2D]``.
+
+        ``raw`` is the fp32 raw KV window (``[..., D]``), e.g. gathered
+        directly by ``GlmCsaTokenToKVPool.get_csa_raw_window_by_loc`` so the
+        full ``2*coff*D`` state row never materialises.
+        """
+        return self.norm(raw.to(torch.bfloat16))
+
 
 class GlmCsaIndexer(nn.Module):
     """Indexer weights for the sparse stage.
@@ -679,12 +688,10 @@ class GlmCsaIndexer(nn.Module):
             topk=width,
         )
         # Lanes past a token's visible block count are padding and must not
-        # index the KV pool.
-        topk_idx = torch.where(
-            topk_idx < key_lens.unsqueeze(1),
-            topk_idx,
-            torch.full_like(topk_idx, -1),
-        )
+        # index the KV pool.  ``topk_idx`` is the indexer operator's fresh
+        # output (no aliasing), so an in-place fill saves the ``FullLike`` +
+        # ``SelectV2`` a ``torch.where`` would cost per layer.
+        topk_idx.masked_fill_(topk_idx >= key_lens.unsqueeze(1), -1)
         return self._pad_topk(topk_idx.to(torch.long), self.index_topk)
 
     def forward_indexer_opentile(
