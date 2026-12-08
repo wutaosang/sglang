@@ -651,7 +651,7 @@ class GlmCsaIndexer(nn.Module):
         block would be wrong.
 
         ``key_lens`` and ``cu_seqlens_q`` are layer-independent per-forward
-        tensors the CSA backend builds once (``GlmCsaGraphMetadata``).  When
+        tensors the CSA backend builds once (``GlmCsaMetadata``).  When
         passed, they are used as-is instead of being rebuilt here for every
         CSA layer.
         """
@@ -918,6 +918,9 @@ class GlmCsaAttention(nn.Module):
             prefix=add_prefix("indexer", prefix),
         )
         self._wo_a_fp32_cache: Optional[torch.Tensor] = None
+        self._attn_sink_fp32_cache: Optional[torch.Tensor] = None
+        self._comp_cache_view_cache = None
+        self._comp_cache_view_pool = None
 
     def _wo_a_fp32(self) -> torch.Tensor:
         """fp32 ``wo_a`` view, cached to avoid a per-step bf16->fp32 copy."""
@@ -928,6 +931,27 @@ class GlmCsaAttention(nn.Module):
             ).float()
             self._wo_a_fp32_cache = cache
         return cache
+
+    def _attn_sink_fp32(self) -> torch.Tensor:
+        """fp32 contiguous ``attn_sink``, cached across steps.
+
+        The SFA operator wants a flat fp32 sink; converting it per layer is a
+        needless copy of a small but constant tensor.
+        """
+        cache = self._attn_sink_fp32_cache
+        if cache is None or cache.device != self.attn_sink.device:
+            cache = (
+                self.attn_sink.detach().to(torch.float32).reshape(-1).contiguous()
+            )
+            self._attn_sink_fp32_cache = cache
+        return cache
+
+    def _comp_cache_view(self, pool):
+        """Cached ``pool.comp_cache_view(layer_id)`` view (layer constant)."""
+        if self._comp_cache_view_pool is not pool:
+            self._comp_cache_view_cache = pool.comp_cache_view(self.layer_id)
+            self._comp_cache_view_pool = pool
+        return self._comp_cache_view_cache
 
     def forward(
         self,
