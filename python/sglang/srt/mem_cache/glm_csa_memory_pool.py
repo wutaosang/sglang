@@ -207,6 +207,14 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         parallel = get_parallel()
         self.csa_dcp_size = int(parallel.dcp_size) if parallel.dcp_enabled else 1
         self.csa_dcp_rank = int(parallel.dcp_rank) if parallel.dcp_enabled else 0
+        # DCP shards the SFA comp cache across ranks while MXFP8 packs the rows
+        # into bytes; the two are not combined.  Fail loud instead of silently
+        # taking one branch and producing wrong memory accounting.
+        if parallel.dcp_enabled and glm_csa_kv_mxfp8:
+            raise ValueError(
+                "GLM-CSA decode context parallelism (DCP) does not support "
+                "MXFP8 KV cache (glm_csa_kv_mxfp8).  Disable one of them."
+            )
         self.csa_blocks_per_page = max(int(page_size) // self.csa_ratio, 1)
         # MXFP8 KV: the compressed cache (and the persistent raw window) store
         # packed ``uint8`` rows ``[fp8_e4m3 data | E8M0 scales]``.  The indexer
