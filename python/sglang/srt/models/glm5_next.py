@@ -628,6 +628,12 @@ class Glm5NextLinearAttention(nn.Module):
         self.attn._k3_fused_decode_args = None
         self._kda_fused_decode_max_tokens = 0
         self._direct_weight_update_error = None
+        # Upstream 28835ce MegaKDA target-verify handoff (env-gated, NPU only):
+        # the vendored cannbot kernel consumes the raw pre-projection hidden
+        # states plus the full weight bundle, so the projections / o_norm /
+        # o_proj below are skipped on the covered path.
+        self.attn._megakda_weights = None
+        self.attn._megakda_prepared = False
 
     def _prepare_fused_decode(self) -> None:
         """Static inputs of the fused KDA decode kernel, stashed on the attention
@@ -679,6 +685,15 @@ class Glm5NextLinearAttention(nn.Module):
             "load_format='direct' does not refresh the GLM-5.3-Flash fused KDA "
             "decode buffers; update weights with the default load format."
         )
+
+    def _prepare_mega_kda(self) -> None:
+        """Deprecated: upstream MegaKDA prepares weights lazily.
+
+        Kept as a no-op for callers that still invoke it; the weight bundle is
+        built on the first eligible verify step by
+        ``megakda_verify.megakda_verify_eligible``.
+        """
+        return
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -732,6 +747,30 @@ class Glm5NextLinearAttention(nn.Module):
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
         )
+
+        # Fused target-verify path: one megakernel replaces the projections,
+        # conv1d, recurrence, gated norm and output projection. It needs the
+        # raw attention input, so it must run before any interleave reshape.
+        # This is the upstream 28835ce handoff: it returns rank-local projected
+        # hidden states, so the Radix preallocated-output contract is bypassed
+        # deliberately (see the interleave round-trip below).
+        if is_npu() and forward_batch.forward_mode.is_target_verify():
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                active_megakda_backend,
+                megakda_verify_eligible,
+            )
+
+            if megakda_verify_eligible(self, forward_batch, hidden_states):
+                gathered_rows = hidden_states.shape[0]
+                hidden_states = cp_interleave_to_sequence_order(
+                    hidden_states, forward_batch
+                )
+                output = active_megakda_backend().forward_megakda_verify(
+                    self.attn, forward_batch, hidden_states, self.attn._megakda_weights
+                )
+                return cp_sequence_to_interleave_order(
+                    output, forward_batch, gathered_rows
+                )
 
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
@@ -2280,6 +2319,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
+                # Reset the upstream MegaKDA weight bundle so a later weight
+                # load rebuilds it; the bundle itself is prepared lazily on the
+                # first eligible verify step (see megakda_verify_eligible).
+                layer.self_attn.attn._megakda_weights = None
+                layer.self_attn.attn._megakda_prepared = False
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:
