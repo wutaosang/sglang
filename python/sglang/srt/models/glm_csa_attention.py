@@ -847,7 +847,11 @@ class GlmCsaAttention(nn.Module):
         # ratio / raw_width.
         from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
 
-        GlmCsaAttnBackend.configure(self.compress_ratio, self.raw_width)
+        GlmCsaAttnBackend.configure(
+            self.compress_ratio,
+            self.raw_width,
+            int(os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")),
+        )
 
         parallel = get_parallel()
         self.tp_size = parallel.attn_tp_size
@@ -959,7 +963,7 @@ class GlmCsaAttention(nn.Module):
         # CSA attention backend. Returns [T, n_local_heads, head_dim].
         from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
 
-        out = GlmCsaAttnBackend.active().forward(
+        out = GlmCsaAttnBackend.forward(
             self, q, x, q_lora, positions, forward_batch, pool
         )
 
