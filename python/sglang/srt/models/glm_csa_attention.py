@@ -37,12 +37,10 @@ from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
-from sglang.srt.models.glm_csa_indexer_opentile_ops import (
+from sglang.kernels.ops.attention.csa import (
+    compressed_block_topk,
     compressed_block_topk_indexer_opentile,
     indexer_opentile_unavailable_reason,
-)
-from sglang.srt.models.glm_csa_indexer_ops import (
-    compressed_block_topk,
     lightning_indexer_unavailable_reason,
 )
 from sglang.srt.runtime_context import get_parallel

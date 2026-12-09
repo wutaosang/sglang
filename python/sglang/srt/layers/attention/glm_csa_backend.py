@@ -35,16 +35,16 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
-from sglang.srt.mem_cache.glm_csa_mxfp8 import mx_quant_rows
+from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import mx_quant_rows
 from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
-from sglang.srt.models.glm_csa_dcp_remap import (
+from sglang.kernels.ops.attention.csa.glm_csa_dcp_remap import (
     mask_empty_partial,
     remap_comp_indices_graph,
 )
-from sglang.srt.models.glm_csa_sfa import (
+from sglang.kernels.ops.attention.csa.glm_csa_sfa import (
     dcp_merge_sfa,
     localize_dcp_comp_indices,
     require_sfa_dcp,
@@ -3066,7 +3066,9 @@ class GlmCsaAttnBackend:
                 # (``get_csa_comp`` already returns bf16).  The loop path only
                 # packs when ``use_sfa``, so this is a safety net.
                 if raw_kv.dtype == torch.uint8:
-                    from sglang.srt.mem_cache.glm_csa_mxfp8 import mx_dequant_rows
+                    from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
+                        mx_dequant_rows,
+                    )
 
                     raw_kv = mx_dequant_rows(
                         raw_kv, layer.head_dim, pool.csa_mx_block

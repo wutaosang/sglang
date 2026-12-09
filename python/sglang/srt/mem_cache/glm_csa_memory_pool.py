@@ -32,7 +32,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.mem_cache.glm_csa_mxfp8 import (
+from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     DEFAULT_MX_BLOCK,
     mx_dequant_rows,
     mx_quant_rows,
