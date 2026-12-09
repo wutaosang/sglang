@@ -22,7 +22,7 @@ NODE_IPS=(
 )
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
-MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
+MODEL_PATH=/mnt/share/h00990513/models/g123_w4a8_experts_ceilx
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
 #export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_OP_EXPANSION_MODE="CCU_SCHED"

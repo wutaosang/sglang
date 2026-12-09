@@ -33,7 +33,7 @@ export SGLANG_ZBAL_DFC_MOE_LAYERS=10
 export SGLANG_PP_LAYER_PARTITION=10,10,10,10,9,10,9,10
 
 export PYTHONPATH=/mnt/share/l00890003/codes/y_pcp/sglang/python:$PYTHONPATH
-MODEL_PATH=/mnt/share/h00990513/models/g123_mxfp8
+MODEL_PATH=/mnt/share/h00990513/models/g123_w4a8_experts_ceilx
 
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile

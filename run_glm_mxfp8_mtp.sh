@@ -1,5 +1,5 @@
 export PYTHONPATH=/mnt/share/l01000686/glm/sglang_glm55/sglang/python:$PYTHONPATH
-MODEL_PATH=/mnt/share/l01000686/weights/GLM-5.x_mxfp8
+MODEL_PATH=/mnt/share/h00990513/models/g123_w4a8_experts_ceilx
 
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \

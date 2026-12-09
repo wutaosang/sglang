@@ -1,10 +1,6 @@
 #!/bin/bash
 set -e
 
-NODE_IPS=(
-    '141.61.141.26'
-)
-
 # Run the tree this script lives in; the previous hard-coded deepinfer path
 # silently shadowed local edits to the MegaKDA adapter.
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -36,47 +32,39 @@ export HCCL_BUFFSIZE=1000
 
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
-for i in "${!NODE_IPS[@]}"; do
-    if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]]; then
-        echo "Starting DP1TP8 as node-rank ${i}"
-        python3 -m sglang.launch_server \
-            --model-path ${MODEL_PATH} \
-            --quantization modelslim \
-            --host 0.0.0.0 \
-            --port 8000 \
-            --nnodes 1 \
-            --dist-init-addr ${NODE_IPS[0]}:5000 \
-            --node-rank ${i} \
-            --tp-size 8 \
-            --attn-dp-size ${DP_SIZE} \
-            --moe-a2a-backend ascend_ops \
-            --moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
-            --attention-backend ascend \
-            --device npu \
-            --chunked-prefill-size 8192 \
-            --max-prefill-tokens 160000 \
-            --trust-remote-code \
-            --mem-fraction-static 0.8 \
-            --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
-            --disable-prefill-cuda-graph \
-            --cuda-graph-max-bs-decode ${PER_RANK_BS} \
-            --speculative-algorithm NEXTN \
-            --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
-            --weight-loader-prefetch-checkpoints \
-            --weight-loader-prefetch-num-threads 8 \
-            --skip-server-warmup
-    fi
-done
-
-            # --moe-ascend-ops-config '{"prefill": "allgather", "decode": "deepgemm"}' \
-
+python3 -m sglang.launch_server \
+    --model-path ${MODEL_PATH} \
+    --quantization modelslim \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --nnodes 1 \
+    --dist-init-addr 127.0.0.1:5000 \
+    --node-rank 0 \
+    --tp-size 8 \
+    --attn-dp-size ${DP_SIZE} \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill": "allgather", "decode": "low_latency"}' \
+    --attention-backend ascend \
+    --device npu \
+    --chunked-prefill-size 8192 \
+    --max-prefill-tokens 160000 \
+    --trust-remote-code \
+    --mem-fraction-static 0.8 \
+    --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
+    --disable-prefill-cuda-graph \
+    --cuda-graph-max-bs-decode ${PER_RANK_BS} \
+    --speculative-algorithm NEXTN \
+    --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
+    --weight-loader-prefetch-checkpoints \
+    --weight-loader-prefetch-num-threads 8 \
+    --skip-server-warmup
 exit
 
 # 压测命令
 export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
 python3 -m sglang.benchmark.serving \
     --backend sglang \
-    --host 141.61.141.26 \
+    --host 127.0.0.1 \
     --port 8000 \
     --model /mnt/share/fy/weights_mxfp8 \
     --dataset-name generated-shared-prefix \
