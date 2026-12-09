@@ -1,7 +1,11 @@
 """Unit tests for sglang.srt.environ: EnvField semantics and the deprecated-env registry."""
 
+import importlib
 import os
 import re
+import shutil
+import sys
+import tempfile
 import unittest
 import warnings
 
@@ -11,6 +15,7 @@ from sglang.srt.environ import (
     _DeprecatedEnv,
     envs,
     freeze_env_reads,
+    select_deep_gemm_build,
     validate_env_values,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -194,6 +199,63 @@ class TestFreezeEnvReads(unittest.TestCase):
             self.assertIs(field.get(), True)
             field.clear()
             self.assertIs(field.get(), field.default)
+
+
+class TestSelectDeepGemmBuild(unittest.TestCase):
+    """SGLANG_DEEPGEMM_PATH: the named build is the one `import deep_gemm` finds."""
+
+    def setUp(self):
+        field = envs.SGLANG_DEEPGEMM_PATH
+        self.sys_path = sys.path[:]
+        # Another test may have a deep_gemm imported, real or a stub: keep it out of the way.
+        self.imported = sys.modules.pop("deep_gemm", None)
+        field.clear()
+
+    def tearDown(self):
+        envs.SGLANG_DEEPGEMM_PATH.clear()
+        sys.path[:] = self.sys_path
+        sys.modules.pop("deep_gemm", None)
+        if self.imported is not None:
+            sys.modules["deep_gemm"] = self.imported
+        importlib.invalidate_caches()
+
+    def make_build(self, name):
+        """A directory holding nothing but a deep_gemm package, which tells its name."""
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top, ignore_errors=True)
+        os.mkdir(os.path.join(top, "deep_gemm"))
+        with open(os.path.join(top, "deep_gemm", "__init__.py"), "w") as f:
+            f.write(f'build = "{name}"\n')
+        return top
+
+    def test_registered_and_unset_by_default(self):
+        self.assertIsNone(envs.SGLANG_DEEPGEMM_PATH.get())
+
+    def test_unset_leaves_sys_path_alone(self):
+        select_deep_gemm_build()
+        self.assertEqual(sys.path, self.sys_path)
+
+    def test_build_is_the_one_imported(self):
+        build = self.make_build("selected")
+        with envs.SGLANG_DEEPGEMM_PATH.override(build):
+            select_deep_gemm_build()
+            self.assertEqual(sys.path[0], os.path.abspath(build))
+            self.assertEqual(importlib.import_module("deep_gemm").build, "selected")
+
+    def test_directory_without_the_package_raises(self):
+        with tempfile.TemporaryDirectory() as empty:
+            with envs.SGLANG_DEEPGEMM_PATH.override(empty):
+                with self.assertRaisesRegex(FileNotFoundError, "SGLANG_DEEPGEMM_PATH"):
+                    select_deep_gemm_build()
+        self.assertEqual(sys.path, self.sys_path)
+
+    def test_build_imported_before_sglang_raises(self):
+        installed, selected = self.make_build("installed"), self.make_build("selected")
+        sys.path.insert(0, installed)
+        self.assertEqual(importlib.import_module("deep_gemm").build, "installed")
+        with envs.SGLANG_DEEPGEMM_PATH.override(selected):
+            with self.assertRaisesRegex(RuntimeError, "before sglang"):
+                select_deep_gemm_build()
 
 
 if __name__ == "__main__":

@@ -11,8 +11,11 @@ from sglang.srt.debug_utils.rocprofiler_register import torch_built_with_hip as 
 from sglang.srt.environ import (
     redirect_third_party_caches as _redirect_third_party_caches,
 )
+from sglang.srt.environ import select_deep_gemm_build as _select_deep_gemm_build
 
 _redirect_third_party_caches()
+# Before any sglang module can import deep_gemm: the build named by SGLANG_DEEPGEMM_PATH.
+_select_deep_gemm_build()
 
 from sglang._logging_once import install_logging_once as _install_logging_once
 

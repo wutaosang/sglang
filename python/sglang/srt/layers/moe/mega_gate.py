@@ -112,17 +112,40 @@ def mega_gate_supported(moe) -> bool:
     )
 
 
+@functools.cache
+def _check_npu_deep_gemm() -> None:
+    """Ascend, the switch on: fail at the first use, not inside the first kernel, when no
+    DeepGEMM build imports."""
+    try:
+        import deep_gemm  # noqa: F401
+    except (ImportError, OSError) as e:
+        raise ImportError(
+            "SGLANG_NPU_ENABLE_MEGA_GATE is on, but deep_gemm does not import "
+            f"({e}); SGLANG_DEEPGEMM_PATH names the directory of a DeepGEMM build"
+        ) from e
+
+
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
     if forward_batch is None:
         return False
     if _is_npu:
-        # Ascend: the fused gate is the default router of the MC2 dispatch path (decode and
-        # target-verify), without an opt-in flag. Prefill keeps the regular router.
+        # Ascend: opt-in through SGLANG_NPU_ENABLE_MEGA_GATE. The fused gate serves the batches
+        # of the MC2 dispatch path (decode and target-verify); prefill keeps the regular router.
+        if not envs.SGLANG_NPU_ENABLE_MEGA_GATE.get():
+            return False
         mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return False
+        # Once asked for, the gate has to run: a MoE it does not serve, or a DeepGEMM build
+        # that does not import, is an error rather than a silent regular router.
+        if not moe.mega_gate_supported:
+            raise RuntimeError(
+                "SGLANG_NPU_ENABLE_MEGA_GATE is on, but the fused gate does not serve this "
+                "MoE (mega_gate_supported); unset it to run the regular router"
+            )
+        _check_npu_deep_gemm()
         return (
-            (mode.is_decode() or mode.is_target_verify())
-            and moe.mega_gate_supported
-            and 0 < hidden_states.shape[0]
+            0 < hidden_states.shape[0]
             and not get_forward().sp_active
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
