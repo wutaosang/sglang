@@ -38,8 +38,13 @@ from sglang.srt.mem_cache.glm_csa_mxfp8 import (
     mx_quant_rows,
     mx_row_width,
 )
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    MambaPool,
+    NoOpMHATokenToKVPool,
+    NoOpMLATokenToKVPool,
+)
+from sglang.srt.runtime_context import get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +207,21 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         self.csa_head_dim = int(head_dim)
         self.csa_index_head_dim = int(glm_csa_index_head_dim)
         self.csa_ratio = int(glm_csa_ratio)
+        # Decode context parallelism: compressed blocks are page-interleaved
+        # across the DCP ranks exactly like the full KV pages (owner =
+        # page % dcp_size).  ``dcp_size == 1`` keeps the global ids.
+        parallel = get_parallel()
+        self.csa_dcp_size = int(parallel.dcp_size) if parallel.dcp_enabled else 1
+        self.csa_dcp_rank = int(parallel.dcp_rank) if parallel.dcp_enabled else 0
+        # DCP shards the SFA comp cache across ranks while MXFP8 packs the rows
+        # into bytes; the two are not combined.  Fail loud instead of silently
+        # taking one branch and producing wrong memory accounting.
+        if parallel.dcp_enabled and glm_csa_kv_mxfp8:
+            raise ValueError(
+                "GLM-CSA decode context parallelism (DCP) does not support "
+                "MXFP8 KV cache (glm_csa_kv_mxfp8).  Disable one of them."
+            )
+        self.csa_blocks_per_page = max(int(page_size) // self.csa_ratio, 1)
         # MXFP8 KV: the compressed cache (and the persistent raw window) store
         # packed ``uint8`` rows ``[fp8_e4m3 data | E8M0 scales]``.  The indexer
         # key cache is unaffected (it has its own format).
@@ -273,6 +293,20 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         self.csa_idx_state = []
         self.csa_comp_kv = []
         self.csa_idx_comp_kv = []
+        # The CSA full-attention layers have no K/V projections in the
+        # checkpoint (only compressor/indexer/wq/wo); they never read or write
+        # a per-token full KV cache.  ``HybridLinearKVPool`` would otherwise
+        # allocate a real pool for every full-attention layer, which is pure
+        # dead memory.  Use the no-op placeholder pool instead: it keeps the
+        # base-class interfaces working while reporting zero KV bytes.
+        # The pool class must match the branch ``HybridLinearKVPool`` takes:
+        # with the MLA backend it indexes the full pool by ``kv_lora_rank`` /
+        # ``qk_rope_head_dim``, so a NoOp MHA pool would reject the constructor.
+        kwargs["full_kv_pool_class"] = (
+            NoOpMLATokenToKVPool
+            if kwargs.get("use_mla", False)
+            else NoOpMHATokenToKVPool
+        )
         # Persistent packed raw window (MXFP8 only): one packed row per ring
         # slot, mirroring the fp32 ``csa_state`` ring.  Written after the
         # compressor runs (see ``write_csa_raw_packed``) and read back by the
@@ -344,57 +378,84 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # extra row is the dummy target for masked scatter writes, and the
             # count is padded up to a whole number of indexer key pages so
             # ``indexer_key_view`` can reshape the buffer without a copy.
-            comp_rows = size // self.csa_ratio + 2
             try:
                 block = indexer_block_size(self.csa_page_size, self.csa_ratio)
             except ValueError:
                 # Page size cannot serve the operator (eager path only); no
                 # padding to do.
                 block = 1
-            comp_rows = -(-comp_rows // block) * block
-            if self.csa_kv_mxfp8:
-                # Packed rows are bytes; the pool dtype is the compute dtype,
-                # so allocate uint8 explicitly.
-                self.csa_comp_kv = [
-                    torch.empty(
-                        (comp_rows, self.csa_comp_row_width),
-                        dtype=torch.uint8,
-                        device=device,
-                    )
-                    for _ in range(num_layers)
-                ]
-                # Persistent packed raw window, one packed row per ring slot,
-                # plus two trailing rows:
-                #   - ``state_rows``     : scratch row that masked writes target
-                #     (keeps the scatter shape static so it can run inside a
-                #     captured graph without a host-side ``keep.all()``).
-                #   - ``state_rows + 1`` : zero row, never written, stays all-zero
-                #     so invalid read lanes can be redirected here and gather a
-                #     zero payload without a per-layer ``torch.where`` mask.
-                self.csa_raw_packed = [
-                    torch.zeros(
-                        (state_rows + 2, self.csa_comp_row_width),
-                        dtype=torch.uint8,
-                        device=device,
-                    )
-                    for _ in range(num_layers)
-                ]
-            else:
+            if self.csa_dcp_size > 1:
+                # Decode context parallelism (bf16 only; not combined with
+                # MXFP8).  ``size`` is this rank's token rows while the logical
+                # block ids span all DCP ranks, so allocate one page-interleaved
+                # share here.  Pad the global count to a whole number of page
+                # groups first so every rank owns the same number of pages.
+                global_comp_rows = size * self.csa_dcp_size // self.csa_ratio + 2
+                group_span = block * self.csa_dcp_size
+                global_comp_rows = -(-global_comp_rows // group_span) * group_span
+                comp_rows = global_comp_rows // self.csa_dcp_size
                 self.csa_comp_kv = [
                     alloc(comp_rows, self.csa_head_dim) for _ in range(num_layers)
                 ]
-            # The indexer key cache has its own format and is never packed: it
-            # keeps the compute dtype (bf16) even under MXFP8.  Using the pool
-            # dtype here would make it fp8, which NPU ``index_put_`` rejects.
-            idx_comp_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
-            self.csa_idx_comp_kv = [
-                torch.empty(
-                    (comp_rows, self.csa_index_head_dim),
-                    dtype=idx_comp_dtype,
-                    device=device,
-                )
-                for _ in range(num_layers)
-            ]
+                # The indexer key cache stays full/replicated under DCP (each
+                # rank holds a copy) so the indexer can rank the whole
+                # compressed history without a cross-rank merge; only the SFA
+                # comp cache is sharded.
+                indexer_rows = global_comp_rows
+                self.csa_idx_comp_kv = [
+                    alloc(indexer_rows, self.csa_index_head_dim)
+                    for _ in range(num_layers)
+                ]
+            else:
+                comp_rows = size // self.csa_ratio + 2
+                comp_rows = -(-comp_rows // block) * block
+                if self.csa_kv_mxfp8:
+                    # Packed rows are bytes; the pool dtype is the compute
+                    # dtype, so allocate uint8 explicitly.
+                    self.csa_comp_kv = [
+                        torch.empty(
+                            (comp_rows, self.csa_comp_row_width),
+                            dtype=torch.uint8,
+                            device=device,
+                        )
+                        for _ in range(num_layers)
+                    ]
+                    # Persistent packed raw window, one packed row per ring
+                    # slot, plus two trailing rows:
+                    #   - ``state_rows``     : scratch row that masked writes
+                    #     target (keeps the scatter shape static so it can run
+                    #     inside a captured graph without a host-side
+                    #     ``keep.all()``).
+                    #   - ``state_rows + 1`` : zero row, never written, stays
+                    #     all-zero so invalid read lanes can be redirected here
+                    #     and gather a zero payload without a per-layer
+                    #     ``torch.where`` mask.
+                    self.csa_raw_packed = [
+                        torch.zeros(
+                            (state_rows + 2, self.csa_comp_row_width),
+                            dtype=torch.uint8,
+                            device=device,
+                        )
+                        for _ in range(num_layers)
+                    ]
+                else:
+                    self.csa_comp_kv = [
+                        alloc(comp_rows, self.csa_head_dim)
+                        for _ in range(num_layers)
+                    ]
+                # The indexer key cache has its own format and is never packed:
+                # it keeps the compute dtype (bf16) even under MXFP8.  Using the
+                # pool dtype here would make it fp8, which NPU ``index_put_``
+                # rejects.
+                idx_comp_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
+                self.csa_idx_comp_kv = [
+                    torch.empty(
+                        (comp_rows, self.csa_index_head_dim),
+                        dtype=idx_comp_dtype,
+                        device=device,
+                    )
+                    for _ in range(num_layers)
+                ]
         self.mem_usage = self.get_kv_size_bytes() / (1024**3)
 
     def csa_index(self, layer_id: int) -> int:
@@ -402,6 +463,32 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
 
     # Backwards-compatible alias used by the indexer key helpers.
     _csa_index = csa_index
+
+    def csa_block_is_local(self, block: torch.Tensor) -> torch.Tensor:
+        """Whether each global compressed block id belongs to this DCP rank.
+
+        Blocks are page-interleaved like the full KV pages: block ``b`` lives
+        in token page ``b // blocks_per_page``, which rotates across the DCP
+        ranks.  ``-1`` padding is never local.
+        """
+        if self.csa_dcp_size == 1:
+            return block >= 0
+        return (block >= 0) & (
+            (block // self.csa_blocks_per_page) % self.csa_dcp_size
+            == self.csa_dcp_rank
+        )
+
+    def csa_block_to_local(self, block: torch.Tensor) -> torch.Tensor:
+        """Map a global compressed block id to this rank's local block id.
+
+        Inverse of the page-interleaved ownership above; ``dcp_size == 1`` is
+        the identity.
+        """
+        if self.csa_dcp_size == 1:
+            return block
+        bpp = self.csa_blocks_per_page
+        span = bpp * self.csa_dcp_size
+        return (block // span) * bpp + block % bpp
 
     def indexer_block_size(self) -> int:
         """Rows per indexer key page, ``page_size // ratio`` (cached).
@@ -508,6 +595,35 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # ``block_slots // ratio`` (int64) needs the cast.
         page = block[..., ::block_size] // block_size
         return page if page.dtype == torch.int32 else page.to(torch.int32)
+
+    def csa_block_table(self, block_slots: torch.Tensor) -> torch.Tensor:
+        """Physical compressed block ids for the SFA ``blk_table``.
+
+        Non-DCP: the global block id ``slot // ratio``.  DCP: the compacted
+        local physical block ids of this rank's owned blocks.  The SFA's
+        ``comp_idx`` indexes this table, so it must map a request-relative
+        block index to the pool row the operator reads.
+        """
+        block = (block_slots // self.csa_ratio).to(torch.int64)
+        if self.csa_dcp_size == 1:
+            return block.to(torch.int32)
+        bpp = self.csa_blocks_per_page
+        d = self.csa_dcp_size
+        if block.dim() == 1:
+            p0 = block[0] // bpp
+            off = (self.csa_dcp_rank - p0) % d
+            first_local = (p0 + off) // d * bpp
+            num_pages = max(block.numel() // bpp, 1)
+            local_width = ((num_pages + d - 1) // d) * bpp
+            idx = torch.arange(local_width, device=block.device)
+            return (first_local + idx).to(torch.int32)
+        p0 = block[:, 0] // bpp
+        off = (self.csa_dcp_rank - p0) % d
+        first_local = (p0 + off) // d * bpp
+        num_pages = max(block.shape[1] // bpp, 1)
+        local_width = ((num_pages + d - 1) // d) * bpp
+        idx = torch.arange(local_width, device=block.device)
+        return (first_local[:, None] + idx[None, :]).to(torch.int32)
 
     def indexer_block_table(
         self, block_slots: torch.Tensor, *, check_align: bool = False
@@ -664,18 +780,63 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     ) -> None:
         i = self.csa_index(layer_id)
         block = loc // self.csa_ratio
-        if self.csa_kv_mxfp8 and comp.dtype != torch.uint8:
-            comp = mx_quant_rows(comp, self.csa_mx_block)
-        self.csa_comp_kv[i][block] = comp
+        if self.csa_kv_mxfp8:
+            if comp.dtype != torch.uint8:
+                comp = mx_quant_rows(comp, self.csa_mx_block)
+            self.csa_comp_kv[i][block] = comp
+        else:
+            # The SFA comp cache is sharded under DCP: only the owning rank
+            # stores a block, at its page-interleaved local row.  With
+            # ``dcp_size == 1`` every block is owned and this is identity.
+            owned = self.csa_block_is_local(block)
+            local = self.csa_block_to_local(block)[owned]
+            if local.numel():
+                self.csa_comp_kv[i][local] = comp[owned]
+        # The indexer key cache is full: write every block at its global id.
         self.csa_idx_comp_kv[i][block] = idx_comp
 
     def get_csa_comp(self, layer_id: int, loc: torch.Tensor):
+        """Local SFA comp rows + the indexer key rows for ``loc``.
+
+        The comp rows are this rank's shard; callers that need the full comp
+        history for prefill must use :meth:`gather_csa_comp`.  The indexer key
+        cache is full, so its rows are read at the global block id.
+        """
         i = self.csa_index(layer_id)
         block = loc // self.csa_ratio
-        comp = self.csa_comp_kv[i][block]
         if self.csa_kv_mxfp8:
+            comp = self.csa_comp_kv[i][block]
             comp = mx_dequant_rows(comp, self.csa_head_dim, self.csa_mx_block)
-        return comp, self.csa_idx_comp_kv[i][block]
+            return comp, self.csa_idx_comp_kv[i][block]
+        local = self.csa_block_to_local(block)
+        comp = self.csa_comp_kv[i][local]
+        idx = self.csa_idx_comp_kv[i][block]
+        return comp, idx
+
+    def gather_csa_comp(
+        self, layer_id: int, loc: torch.Tensor, group
+    ) -> torch.Tensor:
+        """Gather the full SFA comp rows for ``loc`` across the DCP group.
+
+        Prefill runs replicated compute over the whole compressed history while
+        each rank stores only its page-interleaved shard.  Each rank places its
+        owned rows at their global position and the group all-reduces the sum;
+        every block has exactly one owner, so the result is the full ``comp``.
+        """
+        i = self.csa_index(layer_id)
+        block = (loc // self.csa_ratio).to(torch.long)
+        if self.csa_dcp_size == 1:
+            return self.csa_comp_kv[i][block]
+        owned = self.csa_block_is_local(block)
+        local = self.csa_block_to_local(block)
+        send = torch.zeros(
+            (block.numel(), self.csa_head_dim),
+            dtype=self.csa_comp_kv[i].dtype,
+            device=block.device,
+        )
+        if bool(owned.any()):
+            send[owned] = self.csa_comp_kv[i][local[owned]]
+        return group.all_reduce(send)
 
     # ------------------------------------------------------------------
     # packed raw window (MXFP8, scheme A)
@@ -763,7 +924,12 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         This is a pure view of the kv-pool's buffer, so it follows the pool's
         block addressing and is independent of the token ``page_size``: a
         server run with ``--page-size 128`` still has one row per compressed
-        block, and the block table still holds global compressed rows.
+        block.
+
+        Under DCP this view is this rank's page-interleaved shard, and the
+        block table passed alongside it (``csa_block_table``) holds the
+        compacted local physical block ids.  Prefill needs the full history and
+        uses :meth:`gather_csa_comp` instead of this view.
         """
         i = self._csa_index(layer_id)
         return self.csa_comp_kv[i].view(-1, 1, 1, self.csa_comp_row_width)

@@ -137,6 +137,26 @@ def maybe_dcp_kernel_indices(
     return indices[dcp_rank::dcp_size] // dcp_size
 
 
+def dcp_block_is_local(
+    block_ids: torch.Tensor,
+    blocks_per_page: int,
+    dcp_size: int,
+    dcp_rank: int,
+) -> torch.Tensor:
+    """Whether each compressed block belongs to this DCP rank.
+
+    GLM-CSA's compressed block ``b`` lives in the token page ``b // blocks_per_page``
+    (``blocks_per_page = page_size // ratio``), and pages rotate across the DCP
+    ranks exactly like the KV pages do.  ``-1`` padding is never local.
+    """
+    if dcp_size == 1:
+        return block_ids >= 0
+    if blocks_per_page < 1:
+        raise ValueError(f"blocks_per_page must be positive, got {blocks_per_page}")
+    owner = torch.div(block_ids, blocks_per_page, rounding_mode="floor") % dcp_size
+    return (block_ids >= 0) & (owner == dcp_rank)
+
+
 def filter_dcp_local_kv_indices(kv_indices: torch.Tensor):
     """Keep this rank's share of a read-index tensor, still WIDENED.
 

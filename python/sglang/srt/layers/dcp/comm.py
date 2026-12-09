@@ -39,6 +39,10 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.models.glm_csa_dcp_remap import (
+    merge_dcp_partials_triton,
+    use_merge_triton,
+)
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
@@ -61,6 +65,129 @@ def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tens
     return cp_group.all_gather(cp_attn_lse, dim=0).view(
         (cp_group.world_size,) + cp_attn_lse.shape
     )
+
+
+_DCP_COMM_STREAM = None
+
+
+def _dcp_comm_stream():
+    """Dedicated NPU stream for DCP indexer collectives (PR 18665 pattern)."""
+    global _DCP_COMM_STREAM
+    if _DCP_COMM_STREAM is None:
+        import torch_npu  # noqa: F401  (registers torch.npu)
+
+        _DCP_COMM_STREAM = torch.npu.Stream()
+    return _DCP_COMM_STREAM
+
+
+def _all_gather_heads(tensor: torch.Tensor, out: torch.Tensor, group) -> None:
+    """All-gather ``[T, H, D]`` into ``[T, H*world, D]``.
+
+    ``all_gather_into_tensor`` concatenates along dim 0, which matches the
+    head-gather layout only when ``T == 1`` (decode).  For ``T > 1`` (target
+    verify) gather ``[H, T, D]`` and permute back so each token keeps the
+    heads from every rank contiguous.
+    """
+    _t = tensor.contiguous()
+    if (
+        _t.dim() == 3
+        and _t.shape[0] > 1
+        and out.shape == (_t.shape[0], _t.shape[1] * group.world_size, _t.shape[2])
+    ):
+        world = group.world_size
+        T, H, D = _t.shape
+        tp = _t.permute(1, 0, 2).contiguous()
+        tmp = torch.empty((H * world, T, D), dtype=_t.dtype, device=_t.device)
+        group.all_gather_into_tensor(tmp, tp)
+        out.copy_(
+            tmp.view(world, H, T, D).permute(2, 0, 1, 3).reshape(T, H * world, D)
+        )
+    else:
+        group.all_gather_into_tensor(out, _t)
+
+
+def all_gather_dcp_async(
+    tensors: tuple[torch.Tensor, ...],
+    group: GroupCoordinator,
+    out_buffers: Optional[tuple[torch.Tensor, ...]] = None,
+    use_async: bool = True,
+) -> tuple[torch.Tensor, ...]:
+    """All-gather ``tensors`` along dim 0 on a dedicated comm stream.
+
+    Mirrors vLLM-Ascend PR 18665: issue the collectives on a side stream so
+    they overlap with main-stream work, with ``record_stream``/events keeping
+    the buffers alive and preserving collective ordering.  Falls back to the
+    synchronous group call off-NPU, for a single rank, or when ``use_async``
+    is false (graph capture keeps the collectives on the main stream).
+    """
+    if not _is_npu or group.world_size == 1:
+        gathered = tuple(group.all_gather(t, dim=0) for t in tensors)
+        if out_buffers is None:
+            return gathered
+        for out, buf in zip(gathered, out_buffers):
+            buf.copy_(out)
+        return tuple(out_buffers)
+
+    import torch_npu  # noqa: F401
+
+    if out_buffers is None:
+        out_buffers = tuple(
+            torch.empty(
+                (t.shape[0] * group.world_size, *t.shape[1:]),
+                dtype=t.dtype,
+                device=t.device,
+            )
+            for t in tensors
+        )
+    if not use_async:
+        for tensor, out in zip(tensors, out_buffers):
+            _all_gather_heads(tensor, out, group)
+        return tuple(out_buffers)
+    main_stream = torch.npu.current_stream()
+    comm_stream = _dcp_comm_stream()
+    ready = main_stream.record_event()
+    with torch.npu.stream(comm_stream):
+        comm_stream.wait_event(ready)
+        for tensor, out in zip(tensors, out_buffers):
+            tensor.record_stream(comm_stream)
+            _all_gather_heads(tensor, out, group)
+        complete = comm_stream.record_event()
+    for out in out_buffers:
+        out.record_stream(main_stream)
+    main_stream.wait_event(complete)
+    return tuple(out_buffers)
+
+
+def all_gather_dcp_async_start(
+    tensors: tuple[torch.Tensor, ...],
+    group: GroupCoordinator,
+    out_buffers: tuple[torch.Tensor, ...],
+):
+    """Enqueue an all-gather on the side comm stream and return its event.
+
+    The caller keeps running on the main stream (e.g. computing the indexer)
+    and calls :func:`all_gather_dcp_async_wait` before reading ``out_buffers``.
+    """
+    import torch_npu  # noqa: F401
+
+    main_stream = torch.npu.current_stream()
+    comm_stream = _dcp_comm_stream()
+    ready = main_stream.record_event()
+    with torch.npu.stream(comm_stream):
+        comm_stream.wait_event(ready)
+        for tensor, out in zip(tensors, out_buffers):
+            tensor.record_stream(comm_stream)
+            _all_gather_heads(tensor, out, group)
+        complete = comm_stream.record_event()
+    for out in out_buffers:
+        out.record_stream(main_stream)
+    return complete
+
+
+def all_gather_dcp_async_wait(event) -> None:
+    import torch_npu  # noqa: F401
+
+    torch.npu.current_stream().wait_event(event)
 
 
 def cp_lse_ag_out_rs_mha(
@@ -137,18 +264,44 @@ def cp_lse_ag_out_rs_mla_npu(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
     cp_group: GroupCoordinator,
+    attn_sink: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Merge NPU DCP partial outputs and return the local head slice."""
-    if cp_group.world_size == 1:
+    """Merge NPU DCP partial outputs and return the local head slice.
+
+    ``attn_sink`` (full group head vector, fp32) is folded in as one extra
+    partition with a zero output, so it contributes to the softmax denominator
+    only.
+    """
+    if cp_group.world_size == 1 or cp_attn_out.shape[0] == 0:
         return cp_attn_out
 
     batch_size, total_heads, head_dim = cp_attn_out.shape
     world_size = cp_group.world_size
     local_heads = total_heads // world_size
+    rank = cp_group.rank_in_group
+
+    sink_full = None
+    if attn_sink is not None:
+        sink_full = attn_sink.float().reshape(-1)
+    sink_is_full = sink_full is not None and sink_full.numel() == total_heads
+    fused = sink_is_full and use_merge_triton(cp_attn_out)
+
     packed = torch.cat([cp_attn_out.float(), cp_attn_lse.float().unsqueeze(-1)], dim=-1)
     packed = packed.permute(1, 2, 0).contiguous()
     gathered = torch.empty_like(packed)
     cp_group.all_to_all_single(gathered, packed)
+
+    if fused:
+        sink_local = sink_full[rank * local_heads : (rank + 1) * local_heads]
+        return merge_dcp_partials_triton(
+            gathered,
+            sink_local,
+            world_size,
+            local_heads,
+            head_dim,
+            cp_attn_out.dtype,
+        )
+
     # all_to_all_single splits the leading head dimension. After the exchange,
     # the heads are grouped by source rank inside every token. Move that source
     # rank in front before flattening tokens and local heads for the update op.
@@ -160,7 +313,23 @@ def cp_lse_ag_out_rs_mla_npu(
         .view(world_size, batch_size * local_heads, head_dim + 1)
     )
     out_flat, lse_flat = torch.split(gathered, [head_dim, 1], dim=-1)
-    merged, _ = attention_update(lse_flat.squeeze(-1).unbind(0), out_flat.unbind(0), 0)
+    lse_terms = lse_flat.squeeze(-1).unbind(0)
+    out_terms = out_flat.unbind(0)
+    if sink_full is not None:
+        if sink_full.numel() == local_heads:
+            sink_local = sink_full
+        else:
+            sink_local = sink_full[
+                rank * local_heads : (rank + 1) * local_heads
+            ]
+        sink_rows = (
+            sink_local.view(1, local_heads)
+            .expand(batch_size, local_heads)
+            .reshape(-1)
+        )
+        lse_terms = lse_terms + (sink_rows,)
+        out_terms = out_terms + (torch.zeros_like(out_flat[0]),)
+    merged, _ = attention_update(lse_terms, out_terms, 0)
     return merged.view(batch_size, local_heads, head_dim).to(cp_attn_out.dtype)
 
 
