@@ -257,3 +257,82 @@ def merge_dcp_partials_triton(
         BLOCK_D=block,
     )
     return out
+
+
+def _use_remap_triton(tensor: torch.Tensor) -> bool:
+    if not _HAS_TRITON or tensor.device.type != "npu":
+        return False
+    return os.environ.get(
+        "SGLANG_GLM_CSA_DCP_REMAP_TRITON", "1"
+    ).strip().lower() not in ("0", "false", "no", "off")
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _remap_comp_kernel(
+        comp_ptr,
+        first_ptr,
+        out_ptr,
+        K: tl.constexpr,
+        BPP: tl.constexpr,
+        DCP: tl.constexpr,
+        RANK: tl.constexpr,
+        SPAN: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused global compressed-block id -> this rank's relative local id.
+
+        One program per query row: owner check, page-interleaved global->local
+        mapping and the ``-1`` mask in a single pass.
+        """
+        t = tl.program_id(0)
+        first = tl.load(first_ptr + t).to(tl.int64)
+        offs = tl.arange(0, BLOCK_K)
+        mask = offs < K
+        ci = tl.load(comp_ptr + t * K + offs, mask=mask, other=-1).to(tl.int64)
+        keep = (ci >= 0) & (((ci // BPP) % DCP) == RANK)
+        local = (ci // SPAN) * BPP + (ci % BPP)
+        out = tl.where(keep, local - first, -1)
+        tl.store(out_ptr + t * K + offs, out.to(tl.int32), mask=mask)
+
+
+def remap_comp_indices_graph(
+    comp_idx: torch.Tensor,
+    first_local: torch.Tensor,
+    blocks_per_page: int,
+    dcp_size: int,
+    dcp_rank: int,
+) -> torch.Tensor:
+    """Graph-path remap of global compressed block ids to local relative ids.
+
+    ``comp_idx``: ``[T, K]`` global block ids (``-1`` padding).
+    ``first_local``: ``[T]`` (or ``[T, 1]``) first local physical block id of
+    each row's compacted local block table.
+    """
+    if dcp_size == 1:
+        return comp_idx.to(torch.int32)
+    if _use_remap_triton(comp_idx):
+        T, K = comp_idx.shape
+        out = torch.empty((T, K), dtype=torch.int32, device=comp_idx.device)
+        if T > 0 and K > 0:
+            _remap_comp_kernel[(T,)](
+                comp_idx.contiguous(),
+                first_local.reshape(-1).contiguous(),
+                out,
+                K,
+                blocks_per_page,
+                dcp_size,
+                dcp_rank,
+                blocks_per_page * dcp_size,
+                triton.next_power_of_2(K),
+            )
+        return out
+    ci = comp_idx.to(torch.long)
+    first = first_local.reshape(-1, 1)
+    keep = (ci >= 0) & ((ci // blocks_per_page) % dcp_size == dcp_rank)
+    span = blocks_per_page * dcp_size
+    local = (ci // span) * blocks_per_page + (ci % blocks_per_page)
+    return torch.where(
+        keep, local - first, torch.full_like(ci, -1)
+    ).to(torch.int32)

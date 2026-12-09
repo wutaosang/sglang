@@ -109,7 +109,10 @@ def localize_dcp_indices(
     if interleave_size < 1:
         raise ValueError(f"interleave_size must be positive, got {interleave_size}")
 
-    interleave_block = torch.div(indices, interleave_size, rounding_mode="floor")
+    # ``torch.floor_divide`` rather than ``torch.div(rounding_mode="floor")``:
+    # on Ascend the latter issues a host sync (``aten::item``) per call, which
+    # stalls the draft stage behind the whole device pipeline at long context.
+    interleave_block = torch.floor_divide(indices, interleave_size)
     is_local = (indices >= 0) & (interleave_block % dcp_size == dcp_rank)
     local_indices = dcp_local_row(indices, dcp_size, interleave_size)
     return torch.where(is_local, local_indices, torch.full_like(indices, -1))
@@ -119,8 +122,8 @@ def dcp_local_row(
     indices: torch.Tensor, dcp_size: int, interleave_size: int = 1
 ) -> torch.Tensor:
     """The row each index occupies in its owner's pool, whichever rank that is."""
-    interleave_block = torch.div(indices, interleave_size, rounding_mode="floor")
-    local_block = torch.div(interleave_block, dcp_size, rounding_mode="floor")
+    interleave_block = torch.floor_divide(indices, interleave_size)
+    local_block = torch.floor_divide(interleave_block, dcp_size)
     return local_block * interleave_size + indices % interleave_size
 
 
@@ -153,7 +156,7 @@ def dcp_block_is_local(
         return block_ids >= 0
     if blocks_per_page < 1:
         raise ValueError(f"blocks_per_page must be positive, got {blocks_per_page}")
-    owner = torch.div(block_ids, blocks_per_page, rounding_mode="floor") % dcp_size
+    owner = torch.floor_divide(block_ids, blocks_per_page) % dcp_size
     return (block_ids >= 0) & (owner == dcp_rank)
 
 

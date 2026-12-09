@@ -99,9 +99,9 @@ def _all_gather_heads(tensor: torch.Tensor, out: torch.Tensor, group) -> None:
         tp = _t.permute(1, 0, 2).contiguous()
         tmp = torch.empty((H * world, T, D), dtype=_t.dtype, device=_t.device)
         group.all_gather_into_tensor(tmp, tp)
-        out.copy_(
-            tmp.view(world, H, T, D).permute(2, 0, 1, 3).reshape(T, H * world, D)
-        )
+        # ``tmp`` rows are rank-major heads, so transposing dim 0/1 yields
+        # ``[T, world*H, D]`` with each token's heads contiguous.
+        out.copy_(tmp.transpose(0, 1))
     else:
         group.all_gather_into_tensor(out, _t)
 

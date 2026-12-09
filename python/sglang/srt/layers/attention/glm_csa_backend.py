@@ -40,7 +40,10 @@ from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
-from sglang.srt.models.glm_csa_dcp_remap import mask_empty_partial
+from sglang.srt.models.glm_csa_dcp_remap import (
+    mask_empty_partial,
+    remap_comp_indices_graph,
+)
 from sglang.srt.models.glm_csa_sfa import (
     dcp_merge_sfa,
     localize_dcp_comp_indices,
@@ -2150,17 +2153,16 @@ class GlmCsaAttnBackend:
 
         # ``comp_idx`` holds global block ids (the indexer cache is full).
         # Keep the blocks this rank owns and map them to local relative ids
-        # into ``block_table`` (the compacted local shard).
+        # into ``block_table`` (the compacted local shard).  The owner check,
+        # page-interleaved remap and ``-1`` mask are fused into one kernel.
         bpp = pool.csa_page_size // layer.compress_ratio
-        ci = comp_idx.to(torch.long)
-        keep = (ci >= 0) & ((ci // bpp) % dcp_size == dcp_rank)
-        first_local = block_table[:, :1].to(torch.long)
-        local_phys = pool.csa_block_to_local(ci.clamp(min=0))
-        comp_idx_local = torch.where(
-            keep,
-            local_phys - first_local,
-            torch.full_like(ci, -1),
-        ).to(torch.int32)
+        comp_idx_local = remap_comp_indices_graph(
+            comp_idx,
+            block_table[:, :1].to(torch.long),
+            bpp,
+            dcp_size,
+            dcp_rank,
+        )
 
         # The raw window is replicated; count it on rank 0 only, otherwise the
         # merge would add the raw contribution once per rank.

@@ -334,6 +334,9 @@ class Envs:
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
+    # Opt in to the backend-neutral vocab-shard verify path (local int64 key +
+    # small all-gather) on NPU, without enabling the NV-only megakernel path.
+    SGLANG_ENABLE_SHARDED_VERIFY_NPU = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
 

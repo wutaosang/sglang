@@ -132,7 +132,12 @@ _autotune_run_lm_head: Optional[bool] = None
 
 
 def _runtime_optimized_vocab_shards_enabled() -> bool:
-    return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+    # The NV master switch enables the megakernel path; the NPU switch enables
+    # only the backend-neutral int64-key exchange (local argmax + small gather).
+    return (
+        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+        or envs.SGLANG_ENABLE_SHARDED_VERIFY_NPU.get()
+    )
 
 
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.

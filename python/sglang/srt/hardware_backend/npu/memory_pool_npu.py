@@ -61,7 +61,9 @@ def _mla_fia_nz_scatter_indices(
         raise ValueError(f"page_size must be positive, got {page_size}.")
 
     num_tiles = head_dim // tile_size
-    page = torch.div(loc, page_size, rounding_mode="floor")
+    # ``floor_divide`` avoids the host sync ``torch.div(rounding_mode="floor")``
+    # issues on Ascend.
+    page = torch.floor_divide(loc, page_size)
     slot = torch.remainder(loc, page_size)
     tiles = torch.arange(num_tiles, dtype=loc.dtype, device=loc.device)
     # Flatten [token, tile] in the same order as source.view(T, tiles, tile_size).
