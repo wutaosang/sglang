@@ -18,9 +18,22 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
+
+# Expert-count ceilings of the two DeepGEMM builds (layout::kNumMaxExperts on Ascend).
+_NUM_MAX_EXPERTS_NPU = 1024
+_NUM_MAX_EXPERTS_CUDA = 512
+
+# Ascend: DeepGEMM-Ascend's gate implements the two scoring functions of the NPU router's
+# biased noaux_tc path, sqrt(softplus) and sigmoid, for GLM-5.5's model types (glm5_next_text;
+# the GLM-CSA checkpoints route with sigmoid).
+_NPU_MODEL_TYPES = ("glm5_next_text", "glm_csa_text")
+_NPU_SCORING_FUNCS = ("sqrtsoftplus", "sigmoid")
 
 
 class MegaGateRouting(NamedTuple):
@@ -32,21 +45,26 @@ class MegaGateRouting(NamedTuple):
 
 def mega_gate_supported(moe) -> bool:
     if (
-        _device_sm // 10 != 10
-        or moe.config.model_type != "deepseek_v41"
-        or moe.topk.enable_waterfill
+        moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
     ):
         return False
+    if _is_npu:
+        # Ascend: DeepGEMM-Ascend's gate serves the noaux_tc routers of GLM-5.5's model types.
+        if moe.config.model_type not in _NPU_MODEL_TYPES or moe.is_hash:
+            return False
+    elif _device_sm // 10 != 10 or moe.config.model_type != "deepseek_v41":
+        return False
     weight = moe.gate.weight
     num_experts, hidden = weight.shape
     top_k = moe.config.num_experts_per_tok
+    num_max_experts = _NUM_MAX_EXPERTS_NPU if _is_npu else _NUM_MAX_EXPERTS_CUDA
     if (
         weight.dtype != torch.bfloat16
         or not weight.is_contiguous()
         or hidden % 256 != 0
-        or not 0 < num_experts <= 512
+        or not 0 < num_experts <= num_max_experts
         or num_experts % 4 != 0
         or not 0 < top_k <= min(32, num_experts)
     ):
@@ -66,6 +84,21 @@ def mega_gate_supported(moe) -> bool:
             and moe.topk.topk == top_k
         )
     config = moe.topk.topk_config
+    if _is_npu:
+        # GLM routes through grouped noaux_tc; a single group is a plain biased top-k, which
+        # is what the kernel computes: the pick ranks score + fp32 bias, the weights are the
+        # unbiased scores renormalized (score = sqrt(softplus(x)) or sigmoid(x)).
+        return (
+            config.scoring_func in _NPU_SCORING_FUNCS
+            and config.renormalize
+            and config.num_shared_topk_slots == 0
+            and config.top_k == top_k
+            and (not config.use_grouped_topk or config.num_expert_group == 1)
+            and config.topk_group in (None, 1)
+            and bias_vl is None
+            and config.custom_routing_function is None
+            and not config.torch_native
+        )
     return (
         config.scoring_func == "sqrtsoftplus"
         and config.sqrtsoftplus_log1p
@@ -80,7 +113,21 @@ def mega_gate_supported(moe) -> bool:
 
 
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
-    if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get() or forward_batch is None:
+    if forward_batch is None:
+        return False
+    if _is_npu:
+        # Ascend: the fused gate is the default router of the MC2 dispatch path (decode and
+        # target-verify), without an opt-in flag. Prefill keeps the regular router.
+        mode = forward_batch.forward_mode
+        return (
+            (mode.is_decode() or mode.is_target_verify())
+            and moe.mega_gate_supported
+            and 0 < hidden_states.shape[0]
+            and not get_forward().sp_active
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+        )
+    if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
         return False
     # Prefill, decode and verify; draft extend keeps the regular router.
     mode = forward_batch.forward_mode
@@ -189,14 +236,19 @@ def run_mega_gate(
         and moe.gate.e_score_correction_bias_vl is not None
         and input_ids is not None
     )
-    valid, image = _gate_row_masks(
-        moe,
-        num_tokens,
-        bound,
-        input_ids if use_image else None,
-        hidden_states.device,
-        forward_batch,
-    )
+    # Ascend: the regular NPU router leaves graph-padding rows with valid ids and zeroes only
+    # their weights (_finalize_topk_npu); MC2 dispatch is unverified for -1 ids, so the gate
+    # is not masked and _post_process_topk_ids below keeps that padding contract.
+    valid = image = None
+    if not _is_npu:
+        valid, image = _gate_row_masks(
+            moe,
+            num_tokens,
+            bound,
+            input_ids if use_image else None,
+            hidden_states.device,
+            forward_batch,
+        )
     hash_ids = None
     if moe.is_hash:
         token_ids = input_ids[:num_tokens]
@@ -220,6 +272,7 @@ def run_mega_gate(
             routed_scaling_factor if in_buffer or fused_in_topk else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
+        scoring_func=moe.topk.topk_config.scoring_func,
         bias=moe.gate.e_score_correction_bias,
         image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
         image_token_mask=image,
@@ -232,6 +285,9 @@ def run_mega_gate(
             if in_buffer
             else None
         ),
+        # Ascend's MatMulV3 gate materializes bf16 logits; MC2 dispatch takes int32 ids.
+        ids_dtype=torch.int32 if _is_npu else torch.int64,
+        round_logits_to_bf16=_is_npu,
     )
     if not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]

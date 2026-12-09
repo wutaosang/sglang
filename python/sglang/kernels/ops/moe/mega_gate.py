@@ -20,18 +20,31 @@ def bf16_mega_gate(
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
     out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    ids_dtype: torch.dtype = torch.int64,
+    round_logits_to_bf16: bool = False,
+    scoring_func: str = "sqrtsoftplus",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import deep_gemm
 
     if out is None:
         ids = torch.empty(
             (hidden_states.shape[0], top_k),
-            dtype=torch.int64,
+            dtype=ids_dtype,
             device=hidden_states.device,
         )
         weights = torch.empty_like(ids, dtype=torch.float32)
     else:
         ids, weights = out
+        assert ids.dtype == ids_dtype, (ids.dtype, ids_dtype)
+    # DeepGEMM-Ascend options: int32 ids skip the cast the MC2 dispatch would need, and
+    # bf16-rounded logits match a gate GEMM that materializes bf16 logits. The CUDA build
+    # has no such keyword arguments, so they are only passed when requested.
+    ascend_options = {}
+    if ids_dtype != torch.int64 or round_logits_to_bf16:
+        ascend_options = dict(
+            ids_dtype="int32" if ids_dtype == torch.int32 else "int64",
+            round_logits_to_bf16=round_logits_to_bf16,
+        )
     deep_gemm.bf16_mega_gate(
         hidden_states,
         weight,
@@ -40,7 +53,7 @@ def bf16_mega_gate(
         num_shared_experts=0,
         routed_scaling_factor=routed_scaling_factor,
         ep_rank=ep_rank,
-        scoring_func="sqrtsoftplus",
+        scoring_func=scoring_func,
         mask=valid_token_mask,
         bias=bias,
         image_bias=image_bias,
@@ -54,5 +67,6 @@ def bf16_mega_gate(
         to_physical_map=to_physical_map,
         logical_count=logical_count,
         out=(ids, weights),
+        **ascend_options,
     )
     return weights, ids
