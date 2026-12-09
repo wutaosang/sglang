@@ -357,6 +357,22 @@ def validate_ascend_ops_config(view: Any) -> dict:
         raise ValueError(
             f"Invalid --moe-ascend-ops-config for ascend_ops MoE backend: {exc}"
         ) from exc
+    if parsed_moe_ascend_ops_config.uses_deep_gemm:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35():
+            raise ValueError(
+                "ascend_ops decode=deepgemm requires Ascend 950 (arch35); "
+                "DeepGEMM-Ascend's fp8_fp4_mega_moe kernel is 950-only."
+            )
+        capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        if capacity <= 0 or capacity > 4096:
+            raise ValueError(
+                "ascend_ops decode=deepgemm requires "
+                "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK in (0, 4096]; "
+                f"got {capacity}."
+            )
+
     logger.info(
         "ascend_ops MoE backend enabled for main=%s, draft=%s with "
         "prefill=%s, decode=%s, low_latency comm_alg dispatch=%r combine=%r.",

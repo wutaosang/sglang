@@ -68,6 +68,8 @@ for i in "${!NODE_IPS[@]}"; do
     fi
 done
 
+            # --moe-ascend-ops-config '{"prefill": "allgather", "decode": "deepgemm"}' \
+
 exit
 
 # 压测命令

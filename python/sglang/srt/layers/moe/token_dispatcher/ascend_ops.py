@@ -153,7 +153,21 @@ class _MegaMoEState:
     buffer_capacity: int
 
 
-AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
+@dataclass
+class _DeepGemmMegaMoEState:
+    """Per-forward metadata for DeepGEMM-Ascend's fused ``fp8_fp4_mega_moe``."""
+
+    group: Any
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+    buffer_capacity: int
+    # Shared experts stay outside the kernel on this path, so this is 0.
+    num_shared_experts: int = 0
+
+
+AscendOpsForwardState = (
+    _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState | _DeepGemmMegaMoEState
+)
 
 
 class AscendOpsDispatcher(BaseDispatcher):
@@ -166,6 +180,7 @@ class AscendOpsDispatcher(BaseDispatcher):
     ) -> None:
         super().__init__()
         self.moe_ascend_ops_config = moe_ascend_ops_config or AscendOpsConfig()
+        self.moe_runner_config = moe_runner_config
         parallel = get_parallel()
         self.tp_group = parallel.tp_group.device_group
         self.ep_coordinator = parallel.moe_ep_group
@@ -182,8 +197,12 @@ class AscendOpsDispatcher(BaseDispatcher):
         # Resolved once per layer: the symmetric EP buffer identity is the
         # process group and the model geometry is fixed at load time.
         self._mega_moe_symm_buffer: Any = None
+        self._deep_gemm_decode_capacity: Optional[int] = None
+        self._deep_gemm_ready = False
         if self.moe_ascend_ops_config.uses_fused_op:
             self._init_fused_op(moe_runner_config)
+        if self.moe_ascend_ops_config.uses_deep_gemm:
+            self._init_deep_gemm(moe_runner_config)
         if self.moe_ascend_ops_config.prefill == "allgather":
             if not (
                 parallel.tp_size == parallel.moe_ep_size
@@ -244,6 +263,45 @@ class AscendOpsDispatcher(BaseDispatcher):
             if capacity
         )
 
+    def _init_deep_gemm(self, config: MoeRunnerConfig) -> None:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if self.ep_size < 2 or self.num_local_experts * self.ep_size != self.num_experts:
+            raise ValueError(
+                "ascend_ops decode=deepgemm requires EP >= 2 and evenly "
+                "partitioned, contiguously placed experts"
+            )
+        if config.apply_router_weight_on_input or config.no_combine:
+            raise ValueError(
+                "ascend_ops decode=deepgemm applies routing weights to expert "
+                "outputs and returns a combined result"
+            )
+        if not config.is_gated:
+            raise ValueError("ascend_ops decode=deepgemm requires a gated expert FFN")
+        if config.num_fused_shared_experts:
+            raise ValueError(
+                "ascend_ops decode=deepgemm keeps the shared expert outside the "
+                "kernel; disable --enforce-shared-experts-fusion"
+            )
+        if not is_npu_arch35():
+            raise ValueError("ascend_ops decode=deepgemm requires Ascend 950 (arch35)")
+
+        capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        if capacity <= 0 or capacity > 4096:
+            raise ValueError(
+                "ascend_ops decode=deepgemm requires "
+                " in (0, 4096]; "
+                f"got {capacity}"
+            )
+        self._deep_gemm_decode_capacity = capacity
+
+    def _deep_gemm_layer_enabled(self) -> bool:
+        """Whether this layer has the DeepGEMM-layout expert weights built.
+
+        Set by the weight-loading hook; a plain bool keeps the check graph-safe.
+        """
+        return self._deep_gemm_ready
+
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
 
@@ -265,6 +323,14 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._dispatch_fused_op(
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
+        if mode == "deepgemm":
+            if self._deep_gemm_layer_enabled():
+                return self._dispatch_deep_gemm(
+                    hidden_states, topk_weights, topk_ids
+                )
+            # Layers without a DeepGEMM weight copy (e.g. an unquantized draft
+            # layer) keep the MC2 path.
+            return self._dispatch_low_latency(hidden_states, topk_weights, topk_ids)
         if is_prefill:
             if self.moe_ascend_ops_config.prefill == "allgather":
                 return self._dispatch_allgather(
@@ -291,6 +357,8 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._combine_mc2(combine_input.hidden_states, state)
         if isinstance(state, _MegaMoEState):
             return self._combine_fused_op(combine_input.hidden_states, state)
+        if isinstance(state, _DeepGemmMegaMoEState):
+            return combine_input.hidden_states
         raise TypeError(f"unknown Ascend Ops forward state: {type(state)!r}")
 
     def _dispatch_fused_op(self, hidden_states, topk_weights, topk_ids, is_prefill):
@@ -327,6 +395,32 @@ class AscendOpsDispatcher(BaseDispatcher):
     ) -> torch.Tensor:
         """Return the output already combined by MegaMoE."""
         return hidden_states
+
+    def _dispatch_deep_gemm(self, hidden_states, topk_weights, topk_ids):
+        capacity = self._deep_gemm_decode_capacity
+        num_tokens = hidden_states.shape[0]
+        dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
+        max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        if max_rows > capacity:
+            raise ValueError(
+                f"ascend_ops deepgemm decode received up to {max_rows} tokens "
+                f"per rank, exceeding the MegaMoE capacity of {capacity}"
+            )
+        return AscendOpsDispatchOutput(
+            hidden_states=hidden_states,
+            hidden_states_scale=None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_tokens=None,
+            group_list_type=1,
+            exec_mode="deepgemm",
+            forward_state=_DeepGemmMegaMoEState(
+                self.ep_group,
+                topk_ids,
+                topk_weights,
+                buffer_capacity=capacity,
+            ),
+        )
 
     # Decode (MC2 low latency)
 

@@ -136,7 +136,9 @@ class AscendOpsConfig:
     - ``prefill``: ``allgather`` (TP AllGather -> local compute -> TP ReduceScatter)
       or ``alltoallv`` (TP AllToAllv -> compute -> TP AllToAllv).
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
-      gmm -> combine_v2).
+      gmm -> combine_v2) or ``deepgemm`` (DeepGEMM-Ascend's fused
+      ``fp8_fp4_mega_moe`` kernel; requires MXFP4 routed experts and FP8
+      activations).
     - Either phase can select ``fused_op`` (MegaMoE dispatch, FFN and combine).
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
@@ -145,7 +147,7 @@ class AscendOpsConfig:
     """
 
     PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
-    DECODE_CHOICES = ("low_latency", "fused_op")
+    DECODE_CHOICES = ("low_latency", "fused_op", "deepgemm")
 
     prefill: str = "alltoallv"
     decode: str = "low_latency"
@@ -167,6 +169,10 @@ class AscendOpsConfig:
     @property
     def uses_fused_op(self) -> bool:
         return "fused_op" in (self.prefill, self.decode)
+
+    @property
+    def uses_deep_gemm(self) -> bool:
+        return self.decode == "deepgemm"
 
     @classmethod
     def from_json_str(cls, s: Optional[str]) -> AscendOpsConfig:

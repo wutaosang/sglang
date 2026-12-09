@@ -337,6 +337,18 @@ class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
             )
 
         weight_scale = getattr(layer, f"{weight_prefix}_weight_scale")
+        if weight_prefix in ("w13", "w2"):
+            from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+                build_deep_gemm_mega_moe_weights,
+                deep_gemm_decode_enabled,
+            )
+
+            if deep_gemm_decode_enabled():
+                # Snapshot the checkpoint layout before the CANN transform
+                # rewrites it in place.
+                build_deep_gemm_mega_moe_weights(
+                    layer, weight_prefix, weight.data, weight_scale.data
+                )
         weight.data, weight_scale.data = prepare_w4a8_mxfp_weight(
             weight.data, weight_scale.data
         )
