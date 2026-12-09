@@ -128,6 +128,9 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+    allocate_deep_gemm_mega_moe_buffers,
+)
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
     create_offloader,
@@ -893,6 +896,7 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        allocate_deep_gemm_mega_moe_buffers(self.model)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
