@@ -261,15 +261,15 @@ def preload_indexer_opentile_kernels(
     device: int | torch.device | None = None
 ) -> int:
     """Pre-resolve all ``csa_indexer.o`` handles (e.g. before NPUGraph capture)."""
+    # ``_load_indexer_native_from_dir`` imports ``csa_indexer_o`` from
+    # ``CSA_INDEXER_O_DIR`` as a top-level module, so a successfully resolved
+    # op always has its module registered in ``sys.modules``.  There is no
+    # bundled ``csa_indexer_o.py`` in the tree to fall back to.
     op_module = sys.modules.get("csa_indexer_o")
     if op_module is None:
-        # Try the bundled module.
-        try:
-            from sglang.srt.models import csa_indexer_o as op_module
-        except ImportError:
-            raise RuntimeError(
-                "csa_indexer.o module is not loaded; the operator is unavailable"
-            )
+        raise RuntimeError(
+            "csa_indexer.o module is not loaded; the operator is unavailable"
+        )
     preload = getattr(op_module, "preload_indexer_kernels", None)
     if preload is None:
         raise RuntimeError("csa_indexer_o module has no preload_indexer_kernels")

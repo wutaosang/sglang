@@ -26,7 +26,6 @@ from typing import Optional, Sequence
 
 import torch
 
-from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu
 
 _DEFAULT_ROOT = "/mnt/share/z00890001/codeagent/opentile"
 # Directory holding the torch-native reference ops (``torch_native_sfa.py`` and
@@ -525,7 +524,15 @@ def dcp_merge_sfa(
     One all-to-all of ``(out, lse)`` plus a fused Triton LSE merge with the
     sink folded in.  A rank that owns none of the global top-k contributes an
     exact empty partial (see :func:`mask_empty_partial`), so it adds no weight.
+
+    ``sglang.srt.layers.dcp.comm`` imports this package's
+    ``glm_csa_dcp_remap`` at module scope, so importing ``comm`` here at module
+    scope would close a cycle back into ``csa/__init__.py``.  Resolve it inside
+    the call instead: by the time a merge actually runs, ``comm`` is fully
+    initialised.
     """
+    from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu
+
     return cp_lse_ag_out_rs_mla_npu(out_r, lse_r, group, attn_sink=sink)
 
 

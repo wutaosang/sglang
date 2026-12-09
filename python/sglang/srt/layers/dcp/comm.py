@@ -39,10 +39,6 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.distributed.parallel_state import GroupCoordinator
-from sglang.srt.models.glm_csa_dcp_remap import (
-    merge_dcp_partials_triton,
-    use_merge_triton,
-)
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
@@ -284,6 +280,14 @@ def cp_lse_ag_out_rs_mla_npu(
     if attn_sink is not None:
         sink_full = attn_sink.float().reshape(-1)
     sink_is_full = sink_full is not None and sink_full.numel() == total_heads
+    # ``sglang.kernels.ops.attention.csa`` re-exports the SFA helpers, which
+    # call back into this module (``dcp_merge_sfa``); importing the package at
+    # module scope would close that cycle.  Resolve the two helpers here.
+    from sglang.kernels.ops.attention.csa.glm_csa_dcp_remap import (
+        merge_dcp_partials_triton,
+        use_merge_triton,
+    )
+
     fused = sink_is_full and use_merge_triton(cp_attn_out)
 
     packed = torch.cat([cp_attn_out.float(), cp_attn_lse.float().unsqueeze(-1)], dim=-1)

@@ -1,0 +1,69 @@
+"""GLM-CSA (compressed sparse attention) operator bindings.
+
+This package is the single home for every NPU operator that the GLM-CSA
+attention layer dispatches to, so the model / backend / memory-pool code only
+depends on ``sglang.kernels.ops.attention.csa`` instead of reaching into
+``sglang.srt.models`` and ``sglang.srt.mem_cache``:
+
+* ``glm_csa_indexer_ops`` — ``lightning_indexer`` binding: ranks the
+  *pre-compressed* blocks read out of the paged pool (decode / chunked prefill).
+* ``glm_csa_indexer_opentile_ops`` — ``csa_indexer.o`` binding: self-contained
+  projection + compression + scoring + top-k from raw hidden states (fused
+  prefill).
+* ``glm_csa_sfa`` — OpenTileAgent sparse-flash-attention (SFA) prefill / decode
+  / DCP partial bindings, including the packed-MXFP8 decode op.
+* ``glm_csa_mxfp8`` — MXFP8 row pack / unpack used by the compressed-KV cache
+  and the raw-window cache.
+* ``glm_csa_dcp_remap`` — DCP decode helpers (empty-rank masking, LSE merge,
+  compressed-index remap).
+
+``compressor_tilelang_d512_quant_prefill`` is a tilelang prefill compressor
+kernel kept alongside for the prefill fast path; it is not imported here
+because it requires a tilelang / NPU build, so import it directly.
+"""
+
+from .glm_csa_indexer_ops import (
+    compressed_block_topk,
+    lightning_indexer_unavailable_reason,
+)
+from .glm_csa_indexer_opentile_ops import (
+    compressed_block_topk_indexer_opentile,
+    indexer_opentile_unavailable_reason,
+    preload_indexer_opentile_kernels,
+)
+from .glm_csa_mxfp8 import (
+    DEFAULT_MX_BLOCK,
+    mx_dequant_rows,
+    mx_quant_rows,
+    mx_row_width,
+)
+from .glm_csa_sfa import (
+    run_sfa,
+    sfa_available,
+    sfa_decode_op,
+    sfa_dcp_ready,
+    sfa_partial_op,
+    sfa_prefill_available,
+)
+
+__all__ = [
+    # indexer (lightning_indexer)
+    "compressed_block_topk",
+    "lightning_indexer_unavailable_reason",
+    # indexer (csa_indexer.o)
+    "compressed_block_topk_indexer_opentile",
+    "indexer_opentile_unavailable_reason",
+    "preload_indexer_opentile_kernels",
+    # SFA
+    "run_sfa",
+    "sfa_available",
+    "sfa_decode_op",
+    "sfa_dcp_ready",
+    "sfa_partial_op",
+    "sfa_prefill_available",
+    # MXFP8 row pack / unpack
+    "DEFAULT_MX_BLOCK",
+    "mx_quant_rows",
+    "mx_dequant_rows",
+    "mx_row_width",
+]
