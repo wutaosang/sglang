@@ -43,16 +43,20 @@ from sglang.kernels.ops.attention.csa import (
     indexer_opentile_unavailable_reason,
     lightning_indexer_unavailable_reason,
 )
+from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
 
 def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
-    y = x.float()
-    # Scale in place: the rsqrt is derived from ``y`` before it is modified,
-    # so this matches ``y * rsqrt(...)`` while skipping one fp32 temporary.
-    y.mul_(torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + eps))
-    return y.to(x.dtype)
+    """Pre-compressor RMS unit norm.
+
+    Routes to the fused CCE kernel by default (see
+    :mod:`sglang.srt.layers.pre_compress_unit_norm`); the eager reference is
+    used when the kernel is unavailable or disabled.  Both keep the FP32
+    reduction, so the two paths are bit-identical on the GLM-CSA shapes.
+    """
+    return pre_compress_unit_norm(x, eps)
 
 
 _INDEXER_IMPL_ENV = "SGLANG_GLM_CSA_INDEXER_IMPL"
