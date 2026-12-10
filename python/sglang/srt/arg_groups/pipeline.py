@@ -199,6 +199,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # resolution (the declarative registry materializes too late to affect
     # it). Inkling opts into full-graph prefill capture here.
     from sglang.srt.arg_groups.cuda_graph_hook import (
+        apply_glm_csa_nonfused_decode_graph_default,
         apply_inkling_prefill_cuda_graph_default,
         apply_muse_glimmer_prefill_cuda_graph_max_bs_default,
         apply_prefill_cp_cuda_graph_default,
@@ -214,6 +215,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(apply_inkling_prefill_cuda_graph_default, server_args)
     run_hook(apply_muse_glimmer_prefill_cuda_graph_max_bs_default, server_args)
     run_hook(apply_unlimited_ocr_v2_cuda_graph_default, server_args)
+    # GLM-CSA with a non-fused compressor (eager / tilelang) has no graph-safe
+    # decode path; turn decode graphs off before they are resolved so capture
+    # never drives a host-side device->host read (aclrtMemcpy 107030).
+    run_hook(apply_glm_csa_nonfused_decode_graph_default, server_args)
 
     # must run before _handle_cuda_graph_config and _handle_data_parallelism
     run_hook(handle_dwdp, server_args)

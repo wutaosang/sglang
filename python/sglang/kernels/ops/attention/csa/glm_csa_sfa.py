@@ -482,14 +482,17 @@ def run_sfa(
     """Run the SFA operator over one batch.
 
     ``q``:             ``[T, H, D]`` bf16, already normed and RoPE-free.
-    ``raw_windows``:   one ``[raw_len_i, D]`` bf16 tensor per request (the
-                       normalised raw-window KV).
+    ``raw_windows``:   one ``[slab, D]`` tensor per request: the raw window that
+                       request's ``raw_idx`` indexes into.  GLM-CSA passes the
+                       same flat slab to every request (decode: the ring;
+                       prefill: ``[chunk ; ring]``), so it is copied into each
+                       batch row unchanged; all slabs must share one height.
     ``comp_cache``:    ``[num_blocks, 1, 1, D]`` bf16, the pool's
                        ``comp_cache_view``.
     ``block_tables``:  one ``[nblk_i]`` int tensor per request, each entry the
                        compressed block id (``block_end_slot // ratio``).
-    ``raw_indices``:   one ``[L_i, raw_topk]`` int tensor per request, local
-                       indices into that request's raw window, ``-1`` padded.
+    ``raw_indices``:   one ``[L_i, raw_topk]`` int tensor per request, rows into
+                       that request's raw slab, ``-1`` padded.
     ``comp_indices``:  one ``[L_i, comp_topk]`` int tensor per request, local
                        block ids (0..nblk_i-1), ``-1`` padded.
     ``lens``:          query rows per request, in ``q`` order.
@@ -566,8 +569,14 @@ def run_sfa(
         raise ValueError("SFA per-request inputs must all have one entry per request")
 
     head_dim = q.shape[2]
-    raw_width = max((t.shape[0] for t in raw_windows), default=0)
-    raw_width = max(raw_width, 1)
+    # ``raw_windows`` may hand in, per request, either that request's own window
+    # (prefill's per-request chunk) or the *same* flat slab shared by all
+    # requests (the ring / ``[chunk ; ring]`` buffer), in which case ``raw_idx``
+    # already holds global rows into that slab.  Either way the operator wants a
+    # padded ``[batch, slab_rows, row]`` tensor, so we copy each request's slab
+    # into its row (equal slabs land identical, which is exactly right).
+    slab_rows = max((t.shape[0] for t in raw_windows), default=0)
+    slab_rows = max(slab_rows, 1)
     # The raw window keeps whatever row width the caller hands in: ``head_dim``
     # bf16 for the unquantized path, or a packed ``uint8`` row (head_dim +
     # head_dim/mx_block) under MXFP8.  Allocate in the caller's dtype/width so
@@ -581,9 +590,9 @@ def run_sfa(
     # Reuse the caller's per-forward scratch buffers when given: the batch /
     # window shape is layer independent, so every CSA layer would otherwise
     # allocate and zero the same two tensors again.  Padding rows are never
-    # read (the indices point only at valid rows); the bf16 paths still zero
-    # them defensively, while the packed-MX prefill path skips the memset.
-    raw_shape = (batch, raw_width, raw_row_width)
+    # read (the indices point only at valid rows), but they are zeroed so a
+    # stale row can never leak into a later forward.
+    raw_shape = (batch, slab_rows, raw_row_width)
     if bufs is not None:
         raw_key = ("raw", raw_shape, raw_row_dtype)
         raw_window = bufs.get(raw_key)
@@ -601,9 +610,16 @@ def run_sfa(
         raw_window = torch.zeros(
             raw_shape, dtype=raw_row_dtype, device=device
         )
-    for i, t in enumerate(raw_windows):
-        if t.shape[0]:
-            raw_window[i, : t.shape[0]] = t
+    # Prefill hands every request the *same* ``[chunk ; ring]`` slab, so broadcast
+    # it in a single copy instead of B identical copies of the whole buffer.
+    shared = bool(raw_windows) and all(t is raw_windows[0] for t in raw_windows)
+    if shared:
+        raw_window[:] = raw_windows[0]
+    else:
+        for i, t in enumerate(raw_windows):
+            n = t.shape[0]
+            if n:
+                raw_window[i, :n] = t
 
     if blk_table_t is not None:
         # Prebuilt once per forward by ``update_prefill`` (layer independent).

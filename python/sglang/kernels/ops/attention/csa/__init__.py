@@ -1,21 +1,25 @@
-"""GLM-CSA (compressed sparse attention) operator bindings.
+﻿"""GLM-CSA (compressed sparse attention) operator bindings.
 
 This package is the single home for every NPU operator that the GLM-CSA
 attention layer dispatches to, so the model / backend / memory-pool code only
 depends on ``sglang.kernels.ops.attention.csa`` instead of reaching into
 ``sglang.srt.models`` and ``sglang.srt.mem_cache``:
 
-* ``glm_csa_indexer_ops`` — ``lightning_indexer`` binding: ranks the
+* ``glm_csa_indexer_ops`` 鈥?``lightning_indexer`` binding: ranks the
   *pre-compressed* blocks read out of the paged pool (decode / chunked prefill).
-* ``glm_csa_indexer_opentile_ops`` — ``csa_indexer.o`` binding: self-contained
+* ``glm_csa_indexer_opentile_ops`` 鈥?``csa_indexer.o`` binding: self-contained
   projection + compression + scoring + top-k from raw hidden states (fused
   prefill).
-* ``glm_csa_sfa`` — OpenTileAgent sparse-flash-attention (SFA) prefill / decode
+* ``glm_csa_sfa`` 鈥?OpenTileAgent sparse-flash-attention (SFA) prefill / decode
   / DCP partial bindings, including the packed-MXFP8 decode op.
-* ``glm_csa_mxfp8`` — MXFP8 row pack / unpack used by the compressed-KV cache
+* ``glm_csa_mxfp8`` 鈥?MXFP8 row pack / unpack used by the compressed-KV cache
   and the raw-window cache.
-* ``glm_csa_dcp_remap`` — DCP decode helpers (empty-rank masking, LSE merge,
+* ``glm_csa_dcp_remap`` 鈥?DCP decode helpers (empty-rank masking, LSE merge,
   compressed-index remap).
+* ``glm_csa_compressor_tilelang`` 鈥?the experimental TileLang / DeepGEMM
+  compressor integration (``SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang``); it wraps
+  the full-in-kernel ``compress_prefill/csa_dim.py`` (``csa_compress``) for the
+  prefill / verify path and ``compressor-decode-q6-mxfp8`` for decode.
 
 ``compressor_tilelang_d512_quant_prefill`` is a tilelang prefill compressor
 kernel kept alongside for the prefill fast path; it is not imported here

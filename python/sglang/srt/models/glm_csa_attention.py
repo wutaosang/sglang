@@ -206,7 +206,7 @@ class GlmCsaCompressor(nn.Module):
 
     def op_weights(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """bf16 ``[coff*D, H]`` weights consumed by ``compressor_v2``."""
-        self._ensure_bf16_weights()
+        # self._ensure_bf16_weights()
         return self.wkv.weight, self.wgate.weight
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -260,12 +260,8 @@ class GlmCsaCompressor(nn.Module):
         return self.norm(raw.to(torch.bfloat16))
 
     def norm_window(self, raw: torch.Tensor) -> torch.Tensor:
-        """Finish :meth:`raw_window` when the caller already sliced ``[D:2D]``.
-
-        ``raw`` is the fp32 raw KV window (``[..., D]``), e.g. gathered
-        directly by ``GlmCsaTokenToKVPool.get_csa_raw_window_by_loc`` so the
-        full ``2*coff*D`` state row never materialises.
-        """
+        """Finish :meth:`raw_window` when the caller already has the ``[D:2D]``
+        half as bf16/fp32 (e.g. the compressor's ``kv_raw`` / ``raw_kv_ring``)."""
         return self.norm(raw.to(torch.bfloat16))
 
 

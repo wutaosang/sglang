@@ -11,7 +11,7 @@ sleep 3
 
 
 NODE_IPS=(
-    '141.61.141.62'
+    '141.61.45.121'
 )
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
@@ -36,7 +36,7 @@ PER_RANK_BS=4
 VERIFY_TOKENS=6
 ATTN_TP_SIZE=1
 
-export HCCL_SOCKET_IFNAME=enp35s0f2
+export HCCL_SOCKET_IFNAME=enp34s0f1
 export GLOO_SOCKET_IFNAME=data0.3001
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((PER_RANK_BS * VERIFY_TOKENS))  # 2 *
 export DEEPEP_HCCL_BUFFSIZE=600
@@ -53,6 +53,10 @@ export SGLANG_GLM_CSA_SFA_PREFILL=1
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8=1
 #export ASCEND_FAKE_TOPK=1
+
+ 
+export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang  # compressor_v2
+export SGLANG_GLM_CSA_INDEXER_P128=1
 
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
@@ -88,7 +92,7 @@ for i in "${!NODE_IPS[@]}"; do
             --kv-cache-dtype mxfp8 \
             --mamba-full-memory-ratio 20 \
             --page-size 256 \
-            --mamba-ssm-dtype bfloat16
+            --mamba-ssm-dtype bfloat16 \
 
     fi
 done
