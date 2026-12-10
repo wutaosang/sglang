@@ -57,6 +57,7 @@ from sglang.kernels.ops.attention.csa.glm_csa_sfa import (
     sfa_decode_op,
     sfa_partial_op,
     sfa_prefill_available,
+    sfa_prefill_mxfp8_available,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
@@ -368,6 +369,14 @@ class GlmCsaMetadata:
         self.sfa_lens_t = None
         self.sfa_cu_seqlens = None
         self.sfa_req_indices = None
+        # Layer-independent SFA index tensors, built once per forward:
+        # ``raw_idx_local`` is the per-request-local concatenation (bf16 path),
+        # ``raw_idx_flat`` additionally shifts each request into the flat 2-D
+        # packed-MX window (global row ids), and ``block_table`` is the padded
+        # physical block table shared by both paths.
+        self.sfa_raw_idx_local = None
+        self.sfa_raw_idx_flat = None
+        self.sfa_block_table = None
         self.sfa_bufs = {}
         # Attention output scratch, reused by every CSA layer of this forward
         # (the layer consumes it immediately and never holds it across layers).
@@ -985,6 +994,45 @@ class GlmCsaMetadata:
             self.sfa_cu_seqlens = torch.zeros(1, dtype=torch.int32, device=device)
             self.sfa_req_indices = torch.empty(
                 0, dtype=torch.int32, device=device
+            )
+
+        # Hoist the layer-independent SFA index tensors.  Building them inside
+        # ``run_sfa`` would repeat a cat/pad (raw_idx) and a block-table fill
+        # once per CSA layer; ``comp_idx`` stays per layer because the indexer
+        # output is layer dependent.
+        raw_rows_max = max(
+            (raw_prefill[i].num_b * width for i in real_idx), default=0
+        )
+        raw_rows_max = max(raw_rows_max, 1)
+        if nreal:
+            local_rows = []
+            flat_rows = []
+            for req_pos, req_i in enumerate(real_idx):
+                t = raw_prefill[req_i].raw_idx.to(torch.int32)
+                local_rows.append(t)
+                shift = req_pos * raw_rows_max
+                flat_rows.append(torch.where(t >= 0, t + shift, t))
+            self.sfa_raw_idx_local = torch.cat(local_rows, dim=0)
+            self.sfa_raw_idx_flat = torch.cat(flat_rows, dim=0)
+            max_blocks = max((req_nblk[i] for i in real_idx), default=0)
+            max_blocks = max(max_blocks, 1)
+            blk = torch.zeros(
+                (nreal, max_blocks), dtype=torch.int32, device=device
+            )
+            for req_pos, req_i in enumerate(real_idx):
+                ids = req_block_ids[req_i]
+                if ids.numel():
+                    blk[req_pos, : ids.numel()] = ids
+            self.sfa_block_table = blk
+        else:
+            self.sfa_raw_idx_local = torch.empty(
+                (0, width), dtype=torch.int32, device=device
+            )
+            self.sfa_raw_idx_flat = torch.empty(
+                (0, width), dtype=torch.int32, device=device
+            )
+            self.sfa_block_table = torch.empty(
+                (0, 1), dtype=torch.int32, device=device
             )
         self.sfa_bufs = {}
         # Built lazily by ``_eager_batched_indexer`` on the first layer that
@@ -2406,8 +2454,25 @@ class GlmCsaAttnBackend:
         # the SFA comp cache is sharded, so the prefill operator would only see
         # this rank's slice; prefill instead uses the eager path over the
         # gathered full comp history.
+        if pool.csa_kv_mxfp8:
+            # The packed-MX prefill runtime only accepts H in {16,64,128},
+            # head_dim 512 and MX32 rows; anything else falls back to eager.
+            prefill_sfa = (
+                sfa_prefill_mxfp8_available()
+                and pool.csa_mx_block == 32
+                and q.shape[2] == 512
+                and q.shape[1] in (16, 64, 128)
+                # Kernel budget: comp_idx width <= 1024 and
+                # raw_idx(3) + comp_idx(index_topk) <= 1056.
+                and getattr(getattr(layer, "indexer", None), "index_topk", 0)
+                <= 1024
+                and getattr(getattr(layer, "indexer", None), "index_topk", 0) + 3
+                <= 1056
+            )
+        else:
+            prefill_sfa = sfa_prefill_available()
         use_sfa = (sfa_available() and batch.is_decode) or (
-            sfa_prefill_available()
+            prefill_sfa
             and batch.is_prefill
             and not get_parallel().dcp_enabled
         )
@@ -3382,6 +3447,24 @@ class GlmCsaAttnBackend:
                 ),
                 req_indices=(
                     None if sfa_meta is None else sfa_meta.sfa_req_indices
+                ),
+                # Layer-independent index tensors built once in
+                # ``update_prefill``: the packed-MX path uses the global flat
+                # raw_idx, the bf16 path the request-local one.
+                raw_idx_t=(
+                    None
+                    if sfa_meta is None
+                    else (
+                        sfa_meta.sfa_raw_idx_flat
+                        if pool.csa_kv_mxfp8
+                        else sfa_meta.sfa_raw_idx_local
+                    )
+                ),
+                blk_table_t=(
+                    None if sfa_meta is None else sfa_meta.sfa_block_table
+                ),
+                raw_idx_global=bool(
+                    pool.csa_kv_mxfp8 and sfa_meta is not None
                 ),
                 bufs=None if sfa_meta is None else sfa_meta.sfa_bufs,
             )

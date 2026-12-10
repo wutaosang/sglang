@@ -13,8 +13,15 @@ The operator directories live outside the sglang tree.  Set
 ``/mnt/share/z00890001/codeagent/opentile``).  ``ascend_o_runtime`` must be
 installed in the environment.  If the decode import fails, :func:`sfa_available`
 returns ``False`` and the caller keeps the eager ``_attend`` path.  The prefill
-operator is opt-in via ``SGLANG_GLM_CSA_SFA_PREFILL=1``; by default prefill
-uses the eager ``_attend`` path, which is much faster on the current kernel.
+operator is opt-in via ``SGLANG_GLM_CSA_SFA_PREFILL=1``; when the KV cache is
+packed MXFP8 the ``sfa_mx.o`` runtime is the preferred prefill operator,
+otherwise prefill falls back to the eager ``_attend`` path.
+
+Packed-MX prefill (``sfa_mx.o``) is a separate, prefill-only runtime.  The
+framework-owned wrapper lives in
+:mod:`sglang.srt.models.glm_csa_sfa_mxfp8`; this adapter only converts the
+framework's padded 3-D window into the operator's flat 2-D ``[T_kv, 528]`` form
+at the call boundary.  Decode keeps using the existing decode operator.
 """
 
 from __future__ import annotations
@@ -26,6 +33,15 @@ from typing import Optional, Sequence
 
 import torch
 
+from sglang.srt.models.glm_csa_sfa_decode_mxfp8 import (
+    available as _mxfp8_decode_available,
+    decode_op as _mxfp8_decode_op,
+    run_decode as _mxfp8_decode_run,
+)
+from sglang.srt.models.glm_csa_sfa_mxfp8 import (
+    available as _mxfp8_prefill_available,
+    run_prefill as _mxfp8_prefill_run,
+)
 
 _DEFAULT_ROOT = "/mnt/share/z00890001/codeagent/opentile"
 # Directory holding the torch-native reference ops (``torch_native_sfa.py`` and
@@ -37,6 +53,28 @@ _DEFAULT_NATIVE_ROOT = "/mnt/share/chenxu/codes/hangzhou/glm_ops"
 # forces the reference ``GlmCsaAttention._attend`` path.
 _SFA_IMPL_ENV = "SGLANG_GLM_CSA_SFA_IMPL"
 _SFA_IMPLS = ("opentile", "native", "eager")
+
+# Independent A/B switches for the two packed-MX CCE operators.  Each only
+# gates its own operator: turning one off falls back to the previously selected
+# implementation for that phase without affecting the other phase.
+#   SGLANG_GLM_CSA_SFA_PREFILL_MXFP8   default follows SGLANG_GLM_CSA_SFA_PREFILL
+#   SGLANG_GLM_CSA_SFA_DECODE_MXFP8    default on when the decode object resolves
+_PREFILL_MXFP8_ENV = "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8"
+_DECODE_MXFP8_ENV = "SGLANG_GLM_CSA_SFA_DECODE_MXFP8"
+
+
+def _env_toggle(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _mxfp8_decode_enabled() -> bool:
+    """Whether the packed-MX decode operator may be selected."""
+    return _env_toggle(_DECODE_MXFP8_ENV, True) and _mxfp8_decode_available()
 
 
 def _sfa_impl() -> str:
@@ -129,16 +167,6 @@ _PREFILL, _DECODE = _load_ops()
 _NATIVE_BF16, _NATIVE_MXFP8 = _load_native_ops()
 _OPENTILE_MXFP8, _OPENTILE_MXFP8_REASON = _load_opentile_mxfp8()
 
-print(
-    f"GLM-CSA SFA: impl={_sfa_impl()} "
-    f"bf16_decode={'ok' if _DECODE is not None else 'none'} "
-    f"prefill={'ok' if _PREFILL is not None else 'none'} "
-    f"native_bf16={'ok' if _NATIVE_BF16 is not None else 'none'} "
-    f"native_mxfp8={'ok' if _NATIVE_MXFP8 is not None else 'none'} "
-    f"fused_mxfp8={'ok' if _OPENTILE_MXFP8 is not None else _OPENTILE_MXFP8_REASON}",
-    flush=True,
-)
-
 # One-shot trace so a run confirms the packed MXFP8 fused op is actually used
 # instead of the bf16 / native fallbacks.  Printed once per process.
 _MXFP8_FUSED_LOGGED = False
@@ -157,7 +185,10 @@ def _opentile_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
     """
     if _OPENTILE_MXFP8 is None:
         raise RuntimeError(
-            f"opentile MXFP8 SFA op unavailable: {_OPENTILE_MXFP8_REASON}"
+            f"opentile MXFP8 SFA op unavailable: {_OPENTILE_MXFP8_REASON}. "
+            "For packed-MX KV set SGLANG_GLM_CSA_SFA_DECODE_MXFP8_DIR (or "
+            "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_DIR) to the directory holding "
+            "sfa_decode_o.py + sfa_decode.o"
         )
     if comp_cache.dim() == 4:
         comp_cache = comp_cache.squeeze(-2)
@@ -206,6 +237,67 @@ def _native_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
     )
 
 
+def _prefill_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
+                            blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
+                            decode=False, cache=None, raw_idx_global=False):
+    """Packed-MX prefill entry: flatten the 3-D window and globalize raw_idx.
+
+    ``run_sfa`` builds one padded ``[batch, raw_width, 528]`` window per layer,
+    while the operator takes the flat 2-D form with global row ids.  The
+    conversion is a zero-copy ``reshape`` plus an index shift by the request
+    base; ``-1`` padding is preserved.  When ``update_prefill`` already built
+    the global ``sfa_raw_idx_flat`` (``raw_idx_global``) the shift is skipped.
+    This path is prefill-only: decode keeps using the existing decode operator.
+    """
+    if not _mxfp8_prefill_available():
+        raise RuntimeError(
+            "packed-MX prefill SFA unavailable; set "
+            "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_DIR (or "
+            "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_SO) and enable "
+            "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1 (or the legacy "
+            "SGLANG_GLM_CSA_SFA_PREFILL=1)"
+        )
+    if decode:
+        raise RuntimeError("packed-MX prefill SFA cannot serve decode")
+    if raw_window.dtype != torch.uint8 or comp_cache.dtype != torch.uint8:
+        raise RuntimeError(
+            "packed-MX prefill SFA requires uint8 packed KV "
+            f"(got raw={raw_window.dtype}, comp={comp_cache.dtype})"
+        )
+    if raw_window.dim() == 3:
+        batch, raw_width, row_width = raw_window.shape
+        raw_window = raw_window.reshape(batch * raw_width, row_width)
+        if not raw_idx_global:
+            shift = req_indices.to(torch.int32)[:, None] * raw_width
+            raw_idx = torch.where(raw_idx >= 0, raw_idx + shift, raw_idx)
+    elif raw_window.dim() != 2:
+        raise ValueError(
+            f"raw_window must be [batch, W, row] or [T_kv, row], got {raw_window.dim()}-D"
+        )
+    return _mxfp8_prefill_run(
+        q, req_indices, raw_window, comp_cache, blk_table,
+        raw_idx, comp_idx, float(softmax_scale), attn_sink, cache=cache,
+    )
+
+
+def _decode_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
+                           blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
+                           decode=True):
+    """Packed-MX decode entry: pass the framework tensors straight through.
+
+    The operator already takes the padded 3-D window ``[T, W, 528]``, the
+    per-token block table and request-local ``raw_idx``, which is exactly what
+    the graph path and ``run_sfa`` build.  ``decode`` is accepted only so the
+    generic dispatcher can share one signature; the operator has no such kwarg.
+    """
+    if not decode:
+        raise RuntimeError("packed-MX decode SFA cannot serve prefill")
+    return _mxfp8_decode_run(
+        q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+        raw_idx, comp_idx, float(softmax_scale), attn_sink,
+    )
+
+
 def sfa_available() -> bool:
     """Whether the selected decode SFA implementation is usable.
 
@@ -218,6 +310,10 @@ def sfa_available() -> bool:
     impl = _sfa_impl()
     if impl == "eager":
         return False
+    # The framework-owned packed-MX decode op is independent of the legacy
+    # bf16 op; a packed-only install must not be reported unavailable.
+    if _mxfp8_decode_enabled():
+        return True
     if impl == "native":
         return _NATIVE_BF16 is not None
     return _DECODE is not None or _OPENTILE_MXFP8 is not None
@@ -296,6 +392,41 @@ def sfa_partial_op(
     )
 
 
+def _prefill_opted_in() -> bool:
+    return os.environ.get("SGLANG_GLM_CSA_SFA_PREFILL", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _prefill_mxfp8_enabled() -> bool:
+    """Whether the packed-MX prefill CCE operator may be selected.
+
+    Defaults to the legacy ``SGLANG_GLM_CSA_SFA_PREFILL`` opt-in; the dedicated
+    switch overrides it so prefill and decode can be A/B'd independently.
+    """
+    return _env_toggle(_PREFILL_MXFP8_ENV, _prefill_opted_in())
+
+
+def sfa_prefill_mxfp8_available() -> bool:
+    """Whether a packed-MX prefill operator is usable.
+
+    Prefers the framework-owned ``sfa_mx.o`` runtime; the ``native``
+    implementation's MXFP8 op is accepted as a fallback.  Independent of decode
+    availability.  ``SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=0`` disables only the CCE
+    operator, leaving the native fallback unchanged.
+    """
+    if _sfa_impl() == "eager":
+        return False
+    if _prefill_mxfp8_enabled() and _mxfp8_prefill_available():
+        return True
+    if not _prefill_opted_in():
+        return False
+    return _sfa_impl() == "native" and _NATIVE_MXFP8 is not None
+
+
 def sfa_prefill_available() -> bool:
     """Whether the prefill SFA operator may serve prefill.
 
@@ -305,12 +436,7 @@ def sfa_prefill_available() -> bool:
     pre-SFA baseline.  Set ``SGLANG_GLM_CSA_SFA_PREFILL=1`` to enable it once
     the kernel is fast enough.
     """
-    if os.environ.get("SGLANG_GLM_CSA_SFA_PREFILL", "").strip().lower() not in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
+    if not _prefill_opted_in() or _sfa_impl() == "eager":
         return False
     return (_PREFILL is not None or _NATIVE_BF16 is not None) and sfa_available()
 
@@ -349,6 +475,9 @@ def run_sfa(
     cu_seqlens: Optional[torch.Tensor] = None,
     req_indices: Optional[torch.Tensor] = None,
     bufs: Optional[dict] = None,
+    raw_idx_t: Optional[torch.Tensor] = None,
+    blk_table_t: Optional[torch.Tensor] = None,
+    raw_idx_global: bool = False,
 ) -> torch.Tensor:
     """Run the SFA operator over one batch.
 
@@ -369,14 +498,38 @@ def run_sfa(
                        prefill operator (variable-length rows).
     """
     impl = _sfa_impl()
+    # Packed-MX prefill has its own runtime (prefill-only).  Decode stays on the
+    # existing decode operator, so this branch is gated on ``not decode``.
+    packed_prefill = (
+        not decode
+        and comp_cache.dtype == torch.uint8
+        and _prefill_mxfp8_enabled()
+        and _mxfp8_prefill_available()
+        and impl != "eager"
+    )
+    # Packed-MX decode has its own framework-owned runtime (sfa_decode.o).  It
+    # already accepts the framework's padded 3-D window, so it takes precedence
+    # over the legacy opentile fused op and the torch-native reference.
+    packed_decode = (
+        decode
+        and comp_cache.dtype == torch.uint8
+        and impl != "eager"
+        and _mxfp8_decode_enabled()
+    )
     # ``decode`` is a keyword on the dispatch wrappers (they use it to pick a
-    # kernel) but NOT on the bare ``sfa_native`` ops the wrappers stand in for:
-    # both the prefill and decode bare ops are already selected by ``decode``
-    # above and take the ten positional arguments only.  Passing ``decode`` to a
-    # bare op raises ``unexpected keyword argument`` on the shipped operator, so
-    # forward it only to the wrappers.
+    # kernel / select a runtime) but NOT on the bare ``sfa_native`` ops the
+    # wrappers stand in for: both bare prefill and decode ops are already
+    # mode-selected and take the ten positional arguments only.  Passing
+    # ``decode`` to a bare op raises ``unexpected keyword argument`` on the
+    # shipped operator, so ``pass_decode`` marks whether ``op`` is a wrapper.
     pass_decode = False
-    if impl == "native":
+    if packed_prefill:
+        op = _prefill_mxfp8_dispatch
+        pass_decode = True
+    elif packed_decode:
+        op = _decode_mxfp8_dispatch
+        pass_decode = True
+    elif impl == "native":
         op = _native_dispatch
         pass_decode = True
     elif impl == "opentile" and decode and comp_cache.dtype == torch.uint8:
@@ -392,6 +545,14 @@ def run_sfa(
             "SFA operators are unavailable; install ascend_o_runtime and point "
             "SGLANG_GLM_CSA_SFA_DIR at the OpenTileAgent directory (or set "
             "SGLANG_GLM_CSA_SFA_IMPL=native + SGLANG_GLM_CSA_SFA_NATIVE_DIR)"
+        )
+    if not decode and comp_cache.dtype == torch.uint8 and op is _PREFILL:
+        raise RuntimeError(
+            "packed-MX prefill needs the sfa_mx.o runtime; set "
+            "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_DIR (or "
+            "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_SO) and enable "
+            "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1 (or the legacy "
+            "SGLANG_GLM_CSA_SFA_PREFILL=1)"
         )
 
     device = q.device
@@ -420,8 +581,8 @@ def run_sfa(
     # Reuse the caller's per-forward scratch buffers when given: the batch /
     # window shape is layer independent, so every CSA layer would otherwise
     # allocate and zero the same two tensors again.  Padding rows are never
-    # read (the indices point only at valid rows), but they are zeroed so a
-    # stale row can never leak into a later forward.
+    # read (the indices point only at valid rows); the bf16 paths still zero
+    # them defensively, while the packed-MX prefill path skips the memset.
     raw_shape = (batch, raw_width, raw_row_width)
     if bufs is not None:
         raw_key = ("raw", raw_shape, raw_row_dtype)
@@ -431,7 +592,10 @@ def run_sfa(
                 raw_shape, dtype=raw_row_dtype, device=device
             )
             bufs[raw_key] = raw_window
-        else:
+        elif not packed_prefill:
+            # The packed-MX prefill op only reads rows named by ``raw_idx``
+            # (written for this layer) and treats ``-1`` lanes as invalid, so
+            # stale padding rows can never be read.  Skip the per-layer memset.
             raw_window.zero_()
     else:
         raw_window = torch.zeros(
@@ -441,28 +605,41 @@ def run_sfa(
         if t.shape[0]:
             raw_window[i, : t.shape[0]] = t
 
-    max_blocks = max((t.numel() for t in block_tables), default=0)
-    max_blocks = max(max_blocks, 1)
-    blk_shape = (batch, max_blocks)
-    if bufs is not None:
-        blk_key = ("blk", blk_shape)
-        blk_table = bufs.get(blk_key)
-        if blk_table is None:
+    if blk_table_t is not None:
+        # Prebuilt once per forward by ``update_prefill`` (layer independent).
+        blk_table = blk_table_t
+    else:
+        max_blocks = max((t.numel() for t in block_tables), default=0)
+        max_blocks = max(max_blocks, 1)
+        blk_shape = (batch, max_blocks)
+        if bufs is not None:
+            blk_key = ("blk", blk_shape)
+            blk_table = bufs.get(blk_key)
+            if blk_table is None:
+                blk_table = torch.zeros(
+                    blk_shape, dtype=torch.int32, device=device
+                )
+                bufs[blk_key] = blk_table
+            elif not packed_prefill:
+                # Padded block ids are never referenced (``comp_idx`` stays
+                # below ``nblk``), so the packed-MX prefill path can reuse it.
+                blk_table.zero_()
+        else:
             blk_table = torch.zeros(
                 blk_shape, dtype=torch.int32, device=device
             )
-            bufs[blk_key] = blk_table
-        else:
-            blk_table.zero_()
-    else:
-        blk_table = torch.zeros(blk_shape, dtype=torch.int32, device=device)
-    for i, t in enumerate(block_tables):
-        if t.numel():
-            blk_table[i, : t.numel()] = t.to(torch.int32)
+        for i, t in enumerate(block_tables):
+            if t.numel():
+                blk_table[i, : t.numel()] = t.to(torch.int32)
 
-    raw_topk = max((t.shape[1] for t in raw_indices), default=1)
     comp_topk = max((t.shape[1] for t in comp_indices), default=1)
-    raw_idx = _cat_pad(raw_indices, raw_topk, device)
+    if raw_idx_t is not None:
+        # Prebuilt once per forward (layer independent).  ``raw_idx_global``
+        # says whether it is already shifted into the flat 2-D window.
+        raw_idx = raw_idx_t
+    else:
+        raw_topk = max((t.shape[1] for t in raw_indices), default=1)
+        raw_idx = _cat_pad(raw_indices, raw_topk, device)
     comp_idx = _cat_pad(comp_indices, comp_topk, device)
 
     # The caller (``GlmCsaMetadata.update_prefill``) already built these once
@@ -483,7 +660,7 @@ def run_sfa(
     # padding above both arrive as a 3-D ``[batch, W, width]`` raw window, so
     # the rank no longer identifies the mode).  The bare ``sfa_native`` ops are
     # already mode-selected and take the ten positional arguments only (see
-    # ``pass_decode`` above).
+    # ``pass_decode`` above), so they get no keyword.
     args = (
         q.contiguous(),
         cu_seqlens,
@@ -496,9 +673,15 @@ def run_sfa(
         float(softmax_scale),
         attn_sink.to(torch.float32).reshape(-1).contiguous(),
     )
-    if pass_decode:
-        return op(*args, decode=decode)
-    return op(*args)
+    if not pass_decode:
+        return op(*args)
+    kwargs = {"decode": decode}
+    if op is _prefill_mxfp8_dispatch:
+        # Reuse meta/scale/out across the ~40 CSA layers of this forward, and
+        # tell the dispatcher whether raw_idx is already global.
+        kwargs["cache"] = bufs
+        kwargs["raw_idx_global"] = raw_idx_global
+    return op(*args, **kwargs)
 
 
 def localize_dcp_comp_indices(
@@ -556,6 +739,7 @@ __all__ = [
     "require_sfa_dcp",
     "sfa_partial_op",
     "sfa_prefill_available",
+    "sfa_prefill_mxfp8_available",
     "run_sfa",
     "sfa_decode_op",
     "localize_dcp_comp_indices",
@@ -586,6 +770,32 @@ def _opentile_decode_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache
     )
 
 
+def _decode_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
+                     blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
+                     decode=True):
+    """Dtype-aware decode entry used by the graph path.
+
+    Packed MXFP8 KV goes to the framework-owned ``sfa_decode.o`` runtime; a
+    bf16 KV cache keeps the selected legacy implementation (torch-native or
+    opentile).  ``decode`` is forwarded only to the implementations that take
+    it; the packed-MX operator has no such kwarg.
+    """
+    if comp_cache.dtype == torch.uint8 and _mxfp8_decode_enabled():
+        return _decode_mxfp8_dispatch(
+            q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+            raw_idx, comp_idx, softmax_scale, attn_sink,
+        )
+    if _sfa_impl() == "native":
+        return _native_dispatch(
+            q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+            raw_idx, comp_idx, softmax_scale, attn_sink, decode=decode,
+        )
+    return _opentile_decode_dispatch(
+        q, cu_seqlens, req_indices, raw_window, comp_cache, blk_table,
+        raw_idx, comp_idx, softmax_scale, attn_sink,
+    )
+
+
 def sfa_decode_op():
     """The raw decode operator callable, or ``None``.
 
@@ -593,11 +803,34 @@ def sfa_decode_op():
     tensors, bypassing :func:`run_sfa`'s per-request python padding loop.
     Returns the torch-native dispatcher under ``SGLANG_GLM_CSA_SFA_IMPL=native``;
     under ``opentile`` it returns a dtype-aware dispatcher that routes packed
-    MXFP8 KV to the fused MXFP8 op.
+    MXFP8 KV to the fused MXFP8 op.  When the framework-owned packed-MX decode
+    runtime is configured it is preferred for uint8 KV.
     """
     impl = _sfa_impl()
+    if impl == "eager":
+        return None
+    if _mxfp8_decode_enabled():
+        return _decode_dispatch
     if impl == "native":
         return _native_dispatch if _NATIVE_BF16 is not None else None
     if _DECODE is None and _OPENTILE_MXFP8 is None:
         return None
     return _opentile_decode_dispatch
+
+
+# Startup capability print, after every predicate is defined so the effective
+# (toggle-aware) state is visible.  ``on``/``off`` separates "switch disabled"
+# from "not installed".
+print(
+    f"GLM-CSA SFA: impl={_sfa_impl()} "
+    f"bf16_decode={'ok' if _DECODE is not None else 'none'} "
+    f"prefill={'ok' if _PREFILL is not None else 'none'} "
+    f"prefill_mxfp8={'on' if sfa_prefill_mxfp8_available() else 'off'} "
+    f"(switch={_env_toggle(_PREFILL_MXFP8_ENV, _prefill_opted_in())}) "
+    f"decode_mxfp8={'on' if _mxfp8_decode_enabled() else 'off'} "
+    f"(switch={_env_toggle(_DECODE_MXFP8_ENV, True)}) "
+    f"native_bf16={'ok' if _NATIVE_BF16 is not None else 'none'} "
+    f"native_mxfp8={'ok' if _NATIVE_MXFP8 is not None else 'none'} "
+    f"fused_mxfp8={'ok' if _OPENTILE_MXFP8 is not None else _OPENTILE_MXFP8_REASON}",
+    flush=True,
+)
