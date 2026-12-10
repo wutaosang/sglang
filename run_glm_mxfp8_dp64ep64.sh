@@ -1,0 +1,103 @@
+#!/bin/bash
+# cpu高性能
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+sysctl -w kernel.sched_migration_cost_ns=50000
+
+pkill -9 python
+pkill -9 sglang
+sleep 3
+
+
+NODE_IPS=(
+    '141.61.141.22'
+    '141.61.141.66'
+    '141.61.141.26'
+    '141.61.141.54'
+    '141.61.141.14'
+    '141.61.141.18'
+    '141.61.141.58'
+    '141.61.141.62'
+)
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export PYTHONPATH=//mnt/share/t00882532/Code1210/sglang/python:$PYTHONPATH
+MODEL_PATH=/mnt/share/t00882532/weight/glmx-w4a8
+#MODEL_PATH=/mnt/jfs/g123_mxfp8
+#export HCCL_OP_EXPANSION_MODE="AIV"
+export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+export SGLANG_SET_CPU_AFFINITY=1
+# megakda会多内存，待量化分析
+#export SGLANG_NPU_MEGAKDA_VERIFY=1
+export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=262144
+export SGLANG_ADMIN_API_KEY=123
+export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
+
+LOCAL_HOST1=$(hostname -I | awk '{print $1}')
+LOCAL_HOST2=$(hostname -I | awk '{print $2}')
+echo "${LOCAL_HOST1}"
+echo "${LOCAL_HOST2}"
+
+DP_SIZE=64
+PER_RANK_BS=16
+VERIFY_TOKENS=6
+ATTN_TP_SIZE=1
+
+export HCCL_SOCKET_IFNAME=enp35s0f2
+export GLOO_SOCKET_IFNAME=data0.3001
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((PER_RANK_BS * VERIFY_TOKENS))  # 2 *
+export DEEPEP_HCCL_BUFFSIZE=1200
+#export SGLANG_ZBAL_DFC_MOE_LAYERS=75
+
+# Packed-MX operators (framework-owned wrappers load these by file path).
+export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_DIR=/mnt/share/t00882532/Code1209/sfaop
+export SGLANG_GLM_CSA_SFA_DECODE_MXFP8_DIR=/mnt/share/t00882532/Code1209/sfaop
+# Independent A/B switches: set either to 0 to fall back to the previous impl.
+export SGLANG_GLM_CSA_SFA_PREFILL=1
+export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1
+export SGLANG_GLM_CSA_SFA_DECODE_MXFP8=1
+export ASCEND_FAKE_TOPK=1
+
+source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
+
+for i in "${!NODE_IPS[@]}"; do
+    if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]]; then
+        echo "Starting DP8TP8 as node-rank ${i}"
+        python3 -m sglang.launch_server \
+            --model-path ${MODEL_PATH} \
+            --quantization modelslim \
+            --host 0.0.0.0 \
+            --port 8000 \
+            --nnodes 8 \
+            --dist-init-addr ${NODE_IPS[0]}:5000 \
+            --node-rank ${i} \
+            --tp-size 64 \
+            --attn-dp-size ${DP_SIZE} \
+            --enable-dense-mlp-attn-tp \
+            --moe-a2a-backend ascend_ops \
+            --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
+            --attention-backend ascend \
+            --device npu \
+            --chunked-prefill-size $((256 * DP_SIZE)) \
+            --max-prefill-tokens 160000 \
+            --trust-remote-code \
+            --mem-fraction-static 0.79 \
+            --disable-prefill-cuda-graph \
+            --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
+            --cuda-graph-bs-decode 2 4 8 \
+            --speculative-algorithm NEXTN \
+            --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
+            --weight-loader-prefetch-checkpoints \
+            --weight-loader-prefetch-num-threads 8 \
+            --skip-server-warmup \
+            --kv-cache-dtype mxfp8 \
+            --mamba-full-memory-ratio 38 \
+            --mamba-ssm-dtype bfloat16
+
+    fi
+done
+# --cuda-graph-max-bs-decode $((PER_RANK_BS * ATTN_TP_SIZE)) \
+#/mnt/share/t00882532/weight/glmx-w4a8
+# --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
+#            --enable-linear-replayssm-spec \
+#            --linear-replayssm-cache-len 16
