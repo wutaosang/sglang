@@ -25,18 +25,6 @@ from typing import Optional, Tuple
 import torch
 from torch import nn
 
-from sglang.srt.distributed.utils import divide
-from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
-from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
-from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
-from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.kernels.ops.attention.csa import (
     compressed_block_topk,
     compressed_block_topk_indexer_opentile,
@@ -44,7 +32,18 @@ from sglang.kernels.ops.attention.csa import (
     indexer_opentile_unavailable_reason,
     lightning_indexer_unavailable_reason,
 )
+from sglang.srt.distributed.utils import divide
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
+from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
@@ -947,6 +946,8 @@ class GlmCsaAttention(nn.Module):
     :class:`sglang.srt.layers.attention.glm_csa_backend.GlmCsaAttnBackend`,
     following the same split as the upstream ``sglang-glm-5.5`` patch.
 
+    Before the instance-based refactor:
+
     The backend is stateless aside from a class-level graph-metadata cache, so
     every CSA layer in the process shares one metadata buffer per
     ``(batch_size, dn)`` shape.  CSA layers call the static compute methods
@@ -976,17 +977,11 @@ class GlmCsaAttention(nn.Module):
         self.eps = config.rms_norm_eps
         self.softmax_scale = self.head_dim**-0.5
 
+        # Before the instance-based refactor:
         # Publish the (config-wide) constants to the CSA attention backend so
         # its prepare_graph_metadata classmethod can build the shared metadata
         # without a layer instance. All CSA layers share the same
         # ratio / raw_width.
-        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
-
-        GlmCsaAttnBackend.configure(
-            self.compress_ratio,
-            self.raw_width,
-            int(os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")),
-        )
 
         parallel = get_parallel()
         self.tp_size = parallel.attn_tp_size
@@ -1153,19 +1148,17 @@ class GlmCsaAttention(nn.Module):
         # rms_norm shifts the attention logits enough to change greedy output.
         q = _rms_unit_norm(q, self.eps)
 
-        pool = get_token_to_kv_pool()
-        assert isinstance(pool, GlmCsaTokenToKVPool), (
-            "GLM-CSA requires the GlmCsaTokenToKVPool; got "
-            f"{type(pool).__name__}"
-        )
-
         # Delegate the attention compute (compressor dispatch, indexer call,
         # raw-window gather, SFA / torch attention, graph metadata) to the
         # CSA attention backend. Returns [T, n_local_heads, head_dim].
-        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
-
-        out = GlmCsaAttnBackend.forward(
-            self, q, x, q_lora, positions, forward_batch, pool
+        backend = get_attn_backend().full_attn_backend
+        out = backend.forward_csa(
+            q,
+            layer=self,
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
         )
 
         # Output projection (shared by the graph and eager paths).

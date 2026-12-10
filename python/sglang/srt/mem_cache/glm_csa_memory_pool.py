@@ -703,6 +703,14 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         page = block[..., ::block_size] // block_size
         return page if page.dtype == torch.int32 else page.to(torch.int32)
 
+    def csa_block_table_width(self, num_blocks: int) -> int:
+        """Number of SFA table columns on this rank."""
+        if self.csa_dcp_size == 1:
+            return num_blocks
+        blocks_per_page = self.csa_blocks_per_page
+        pages = max(num_blocks // blocks_per_page, 1)
+        return ((pages + self.csa_dcp_size - 1) // self.csa_dcp_size) * blocks_per_page
+
     def csa_block_table(self, block_slots: torch.Tensor) -> torch.Tensor:
         """Physical compressed block ids for the SFA ``blk_table``.
 
@@ -720,15 +728,13 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             p0 = block[0] // bpp
             off = (self.csa_dcp_rank - p0) % d
             first_local = (p0 + off) // d * bpp
-            num_pages = max(block.numel() // bpp, 1)
-            local_width = ((num_pages + d - 1) // d) * bpp
+            local_width = self.csa_block_table_width(block.numel())
             idx = torch.arange(local_width, device=block.device)
             return (first_local + idx).to(torch.int32)
         p0 = block[:, 0] // bpp
         off = (self.csa_dcp_rank - p0) % d
         first_local = (p0 + off) // d * bpp
-        num_pages = max(block.shape[1] // bpp, 1)
-        local_width = ((num_pages + d - 1) // d) * bpp
+        local_width = self.csa_block_table_width(block.shape[1])
         idx = torch.arange(local_width, device=block.device)
         return (first_local[:, None] + idx[None, :]).to(torch.int32)
 
