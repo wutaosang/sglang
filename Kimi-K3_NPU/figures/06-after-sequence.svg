@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="478" viewBox="0 0 1120 478" role="img" aria-labelledby="title desc">
+<title id="title">优化后 Host 与 NPU 执行时序</title><desc id="desc">CPU 提交图回放，NPU 使用当前 Device seq_lens 和稳定 metadata buffer 执行后续 Attention，跳过 host length rebinding。</desc>
+<defs>
+<marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#1956B5"/></marker>
+<marker id="a-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#087C84"/></marker>
+<marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#6345A5"/></marker>
+<marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#B76312"/></marker>
+<marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#C34D32"/></marker>
+<marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#536579"/></marker>
+<marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#187A54"/></marker>
+<marker id="a-navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#142640"/></marker>
+</defs>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<rect x="1" y="1" width="1118" height="476" rx="15" fill="#FFFFFF" stroke="#CDD8E3" stroke-width="1.2"/>
+<text x="29" y="33" fill="#142640" font-size="28" font-weight="700" text-anchor="start" dominant-baseline="middle">优化后 · Device Metadata 直接驱动执行</text>
+<rect x="29" y="53" width="64" height="4" rx="2" fill="#1956B5" stroke="none" stroke-width="0"/>
+<rect x="120" y="82" width="240" height="58" rx="10" fill="#F3F0FC" stroke="#6345A5" stroke-width="1.5"/>
+<path d="M150.0 87 L150.0 94" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M150.0 128 L150.0 135" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M133 104.0 L140 104.0" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M174 104.0 L181 104.0" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M154.66666666666666 87 L154.66666666666666 94" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M154.66666666666666 128 L154.66666666666666 135" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M133 108.66666666666667 L140 108.66666666666667" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M174 108.66666666666667 L181 108.66666666666667" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M159.33333333333334 87 L159.33333333333334 94" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M159.33333333333334 128 L159.33333333333334 135" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M133 113.33333333333334 L140 113.33333333333334" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M174 113.33333333333334 L181 113.33333333333334" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M164.0 87 L164.0 94" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M164.0 128 L164.0 135" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M133 118.0 L140 118.0" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M174 118.0 L181 118.0" fill="none" stroke="#6345A5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="140" y="94" width="34" height="34" rx="9" fill="#FFFFFF" stroke="#6345A5" stroke-width="3"/>
+<rect x="147" y="101" width="20" height="20" rx="5" fill="#6345A5" stroke="none" stroke-width="0"/>
+<text x="157.0" y="111.0" fill="#FFFFFF" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">CPU</text>
+<text x="267" y="111" fill="#6345A5" font-size="18" font-weight="700" text-anchor="middle" dominant-baseline="middle">Scheduler / CPU</text>
+<rect x="760" y="82" width="240" height="58" rx="10" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.5"/>
+<path d="M791.0 87 L791.0 94" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M791.0 128 L791.0 135" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M774 104.0 L781 104.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M815 104.0 L822 104.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M795.6666666666666 87 L795.6666666666666 94" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M795.6666666666666 128 L795.6666666666666 135" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M774 108.66666666666667 L781 108.66666666666667" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M815 108.66666666666667 L822 108.66666666666667" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M800.3333333333334 87 L800.3333333333334 94" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M800.3333333333334 128 L800.3333333333334 135" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M774 113.33333333333334 L781 113.33333333333334" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M815 113.33333333333334 L822 113.33333333333334" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M805.0 87 L805.0 94" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M805.0 128 L805.0 135" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M774 118.0 L781 118.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M815 118.0 L822 118.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="781" y="94" width="34" height="34" rx="9" fill="#FFFFFF" stroke="#1956B5" stroke-width="3"/>
+<rect x="788" y="101" width="20" height="20" rx="5" fill="#1956B5" stroke="none" stroke-width="0"/>
+<text x="798.0" y="111.0" fill="#FFFFFF" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">NPU</text>
+<text x="891" y="111" fill="#1956B5" font-size="20" font-weight="700" text-anchor="middle" dominant-baseline="middle">NPU Device</text>
+<path d="M240 140 L240 415" fill="none" stroke="#6345A5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 6"/>
+<path d="M880 140 L880 415" fill="none" stroke="#1956B5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 6"/>
+<path d="M240 168 L880 168" fill="none" stroke="#536579" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-gray)"/>
+<text x="560" y="152" fill="#536579" font-size="18" font-weight="700" text-anchor="middle" dominant-baseline="middle">提交本轮计算</text>
+<rect x="756" y="182" width="248" height="46" rx="8" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="880" y="205" fill="#1956B5" font-size="18" font-weight="700" text-anchor="middle" dominant-baseline="middle">更新 Device seq_lens</text>
+<rect x="103" y="242" width="274" height="77" rx="9" fill="#F6F8FA" stroke="#CDD8E3" stroke-width="1.5" stroke-dasharray="5 5"/>
+<text x="240" y="264" fill="#536579" font-size="18" font-weight="700" text-anchor="middle" dominant-baseline="middle">不再等待 CPU Mirror</text>
+<text x="240" y="294" fill="#536579" font-size="17" font-weight="400" text-anchor="middle" dominant-baseline="middle">跳过 Host Length 绑定</text>
+<path d="M240 330 L880 330" fill="none" stroke="#087C84" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<rect x="394" y="307" width="332" height="35" rx="4" fill="#FFFFFF" stroke="none" stroke-width="0"/>
+<text x="560" y="324" fill="#087C84" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="middle">直接提交 Graph Replay</text>
+<rect x="728" y="251" width="304" height="54" rx="8" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="880" y="269" fill="#1956B5" font-size="18" font-weight="700" text-anchor="middle" dominant-baseline="middle">原地刷新 Device Metadata</text>
+<text x="880" y="289" fill="#536579" font-size="15" font-weight="400" text-anchor="middle" dominant-baseline="middle">稳定 Buffer 地址</text>
+<path d="M880 228 L880 251" fill="none" stroke="#1956B5" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+<rect x="756" y="350" width="248" height="50" rx="9" fill="#EDF8F7" stroke="#087C84" stroke-width="1.5"/>
+<text x="880" y="375" fill="#087C84" font-size="18" font-weight="700" text-anchor="middle" dominant-baseline="middle">FlashMLA / Paged MTP</text>
+<path d="M880 305 L880 350" fill="none" stroke="#087C84" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<path d="M44 150 L44 409" fill="none" stroke="#536579" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-gray)"/>
+<text x="44" y="132" fill="#536579" font-size="15" font-weight="400" text-anchor="middle" dominant-baseline="middle">时间</text>
+<text x="30" y="448" fill="#536579" font-size="16" font-weight="400" text-anchor="start" dominant-baseline="middle">示意：Host 仍负责调度和提交；移除的是序列长度 D2H 同步及对应 Host 参数更新。</text>
+</g></svg>

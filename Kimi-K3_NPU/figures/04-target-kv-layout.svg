@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="400" viewBox="0 0 1120 400" role="img" aria-labelledby="title desc">
+<title id="title">Target FlashMLA KV Cache 布局适配</title><desc id="desc">原来 Latent 和 RoPE 分开存储，优化后两部分合并为单一分页 KV buffer；FlashMLA 直接读取合并缓存。</desc>
+<defs>
+<marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#1956B5"/></marker>
+<marker id="a-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#087C84"/></marker>
+<marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#6345A5"/></marker>
+<marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#B76312"/></marker>
+<marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#C34D32"/></marker>
+<marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#536579"/></marker>
+<marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#187A54"/></marker>
+<marker id="a-navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#142640"/></marker>
+</defs>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<rect x="1" y="1" width="1118" height="398" rx="15" fill="#FFFFFF" stroke="#CDD8E3" stroke-width="1.2"/>
+<text x="29" y="33" fill="#142640" font-size="28" font-weight="700" text-anchor="start" dominant-baseline="middle">Target · MLA KV Cache 布局适配</text>
+<rect x="29" y="53" width="64" height="4" rx="2" fill="#1956B5" stroke="none" stroke-width="0"/>
+<rect x="30" y="86" width="450" height="227" rx="12" fill="#F6F8FA" stroke="#CDD8E3" stroke-width="1.5"/>
+<text x="52" y="112" fill="#536579" font-size="22" font-weight="700" text-anchor="start" dominant-baseline="middle">原有：分离存储</text>
+<text x="53" y="153" fill="#1956B5" font-size="18" font-weight="700" text-anchor="start" dominant-baseline="middle">Latent KV</text>
+<rect x="53" y="174" width="44" height="37" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="105" y="174" width="44" height="37" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="157" y="174" width="44" height="37" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="209" y="174" width="44" height="37" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="261" y="174" width="44" height="37" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="313" y="174" width="44" height="37" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="365" y="174" width="44" height="37" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<text x="443" y="193" fill="#1956B5" font-size="17" font-weight="700" text-anchor="end" dominant-baseline="middle">512</text>
+<text x="53" y="239" fill="#6345A5" font-size="18" font-weight="700" text-anchor="start" dominant-baseline="middle">RoPE KV</text>
+<rect x="53" y="257" width="44" height="31" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="105" y="257" width="44" height="31" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="157" y="257" width="44" height="31" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="209" y="257" width="44" height="31" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="261" y="257" width="44" height="31" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="313" y="257" width="44" height="31" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="365" y="257" width="44" height="31" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<text x="443" y="273" fill="#6345A5" font-size="17" font-weight="700" text-anchor="end" dominant-baseline="middle">64</text>
+<path d="M492 200 L569 200" fill="none" stroke="#087C84" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<text x="530" y="176" fill="#087C84" font-size="18" font-weight="700" text-anchor="middle" dominant-baseline="middle">合并</text>
+<rect x="582" y="86" width="508" height="227" rx="12" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="606" y="112" fill="#1956B5" font-size="22" font-weight="700" text-anchor="start" dominant-baseline="middle">优化后：Combined KV Buffer</text>
+<text x="606" y="153" fill="#536579" font-size="17" font-weight="400" text-anchor="start" dominant-baseline="middle">单 Token 存储结构</text>
+<rect x="606" y="173" width="398" height="54" rx="5" fill="#427CD6" stroke="#1956B5" stroke-width="1.2"/>
+<rect x="960" y="173" width="44" height="54" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1.2"/>
+<text x="783" y="200" fill="#FFFFFF" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="middle">Latent 512</text>
+<text x="982" y="200" fill="#6345A5" font-size="16" font-weight="700" text-anchor="middle" dominant-baseline="middle">64</text>
+<text x="606" y="253" fill="#1956B5" font-size="19" font-weight="700" text-anchor="start" dominant-baseline="middle">Paged KV Layout：PA_BBND</text>
+<text x="606" y="283" fill="#536579" font-size="18" font-weight="400" text-anchor="start" dominant-baseline="middle">[Pages, PageSize, 1, 576]</text>
+<rect x="582" y="334" width="508" height="43" rx="8" fill="#EDF8F7" stroke="#087C84" stroke-width="1.5"/>
+<text x="836" y="355" fill="#087C84" font-size="20" font-weight="700" text-anchor="middle" dominant-baseline="middle">FlashMLA 直接读取 Combined KV</text>
+<path d="M836 313 L836 334" fill="none" stroke="#087C84" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<text x="30" y="353" fill="#536579" font-size="17" font-weight="400" text-anchor="start" dominant-baseline="middle">保留拆分视图，兼容原有 Prefill 接口。</text>
+</g></svg>

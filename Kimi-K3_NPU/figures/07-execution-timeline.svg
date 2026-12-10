@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="344" viewBox="0 0 1120 344" role="img" aria-labelledby="title desc">
+<title id="title">优化前后 NPU 空泡对比</title><desc id="desc">优化前在连续 Attention 工作之间存在依赖等待，优化后减少该同步路径对应的空泡。示意图非实测时间。</desc>
+<defs>
+<marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#1956B5"/></marker>
+<marker id="a-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#087C84"/></marker>
+<marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#6345A5"/></marker>
+<marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#B76312"/></marker>
+<marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#C34D32"/></marker>
+<marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#536579"/></marker>
+<marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#187A54"/></marker>
+<marker id="a-navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#142640"/></marker>
+</defs>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<rect x="1" y="1" width="1118" height="342" rx="15" fill="#FFFFFF" stroke="#CDD8E3" stroke-width="1.2"/>
+<text x="29" y="33" fill="#142640" font-size="28" font-weight="700" text-anchor="start" dominant-baseline="middle">执行效果 · 消除长度同步引起的空泡</text>
+<rect x="29" y="53" width="64" height="4" rx="2" fill="#1956B5" stroke="none" stroke-width="0"/>
+<path d="M49.0 92 L49.0 99" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M49.0 142 L49.0 149" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 109.0 L39 109.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 109.0 L89 109.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M56.66666666666667 92 L56.66666666666667 99" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M56.66666666666667 142 L56.66666666666667 149" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 116.66666666666667 L39 116.66666666666667" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 116.66666666666667 L89 116.66666666666667" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M64.33333333333334 92 L64.33333333333334 99" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M64.33333333333334 142 L64.33333333333334 149" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 124.33333333333334 L39 124.33333333333334" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 124.33333333333334 L89 124.33333333333334" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M72.0 92 L72.0 99" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M72.0 142 L72.0 149" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 132.0 L39 132.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 132.0 L89 132.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="39" y="99" width="43" height="43" rx="9" fill="#FFFFFF" stroke="#1956B5" stroke-width="3"/>
+<rect x="46" y="106" width="29" height="29" rx="5" fill="#1956B5" stroke="none" stroke-width="0"/>
+<text x="60.5" y="120.5" fill="#FFFFFF" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">NPU</text>
+<text x="102" y="120" fill="#B76312" font-size="20" font-weight="700" text-anchor="start" dominant-baseline="middle">优化前</text>
+<rect x="195" y="98" width="866" height="55" rx="9" fill="#F6F8FA" stroke="#CDD8E3" stroke-width="1.5"/>
+<rect x="207" y="106" width="238" height="39" rx="5" fill="#D2E4FB" stroke="#1956B5" stroke-width="1.5"/>
+<text x="326" y="126" fill="#1956B5" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="middle">前序计算</text>
+<rect x="455" y="106" width="269" height="39" rx="5" fill="#FFF0EB" stroke="#C34D32" stroke-width="1.7" stroke-dasharray="6 4"/>
+<text x="590" y="126" fill="#C34D32" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="middle">空泡 / Idle Gap</text>
+<rect x="734" y="106" width="310" height="39" rx="5" fill="#CDECE8" stroke="#087C84" stroke-width="1.5"/>
+<text x="889" y="126" fill="#087C84" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="middle">后续计算</text>
+<text x="590" y="168" fill="#B76312" font-size="17" font-weight="400" text-anchor="middle" dominant-baseline="middle">D2H 同步 + Host 参数准备</text>
+<path d="M49.0 199 L49.0 206" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M49.0 249 L49.0 256" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 216.0 L39 216.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 216.0 L89 216.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M56.66666666666667 199 L56.66666666666667 206" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M56.66666666666667 249 L56.66666666666667 256" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 223.66666666666666 L39 223.66666666666666" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 223.66666666666666 L89 223.66666666666666" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M64.33333333333334 199 L64.33333333333334 206" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M64.33333333333334 249 L64.33333333333334 256" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 231.33333333333334 L39 231.33333333333334" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 231.33333333333334 L89 231.33333333333334" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M72.0 199 L72.0 206" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M72.0 249 L72.0 256" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 239.0 L39 239.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M82 239.0 L89 239.0" fill="none" stroke="#1956B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="39" y="206" width="43" height="43" rx="9" fill="#FFFFFF" stroke="#1956B5" stroke-width="3"/>
+<rect x="46" y="213" width="29" height="29" rx="5" fill="#1956B5" stroke="none" stroke-width="0"/>
+<text x="60.5" y="227.5" fill="#FFFFFF" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">NPU</text>
+<text x="102" y="227" fill="#087C84" font-size="20" font-weight="700" text-anchor="start" dominant-baseline="middle">优化后</text>
+<rect x="195" y="205" width="866" height="55" rx="9" fill="#F6F8FA" stroke="#CDD8E3" stroke-width="1.5"/>
+<rect x="207" y="213" width="238" height="39" rx="5" fill="#D2E4FB" stroke="#1956B5" stroke-width="1.5"/>
+<text x="326" y="233" fill="#1956B5" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="middle">前序计算</text>
+<rect x="455" y="213" width="310" height="39" rx="5" fill="#CDECE8" stroke="#087C84" stroke-width="1.5"/>
+<text x="610" y="233" fill="#087C84" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="middle">后续计算</text>
+<path d="M765 269 L1044 269" fill="none" stroke="#087C84" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#a-teal)"/>
+<text x="904" y="285" fill="#087C84" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">同步等待被移除</text>
+<text x="30" y="322" fill="#536579" font-size="15" font-weight="400" text-anchor="start" dominant-baseline="middle">时间示意，非真实 Profiling 时间比例；实际收益取决于同步与算子依赖。</text>
+</g></svg>

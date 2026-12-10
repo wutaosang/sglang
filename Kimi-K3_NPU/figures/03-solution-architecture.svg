@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="493" viewBox="0 0 1120 493" role="img" aria-labelledby="title desc">
+<title id="title">Device Metadata 驱动的总体技术方案</title><desc id="desc">Device 长度在 NPU 上生成两个后端所需元数据；Target FlashMLA 与 Draft Paged MTP 使用设备端长度，Graph 回放不需要 Host 长度重绑定。</desc>
+<defs>
+<marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#1956B5"/></marker>
+<marker id="a-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#087C84"/></marker>
+<marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#6345A5"/></marker>
+<marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#B76312"/></marker>
+<marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#C34D32"/></marker>
+<marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#536579"/></marker>
+<marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#187A54"/></marker>
+<marker id="a-navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#142640"/></marker>
+</defs>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<rect x="1" y="1" width="1118" height="491" rx="15" fill="#FFFFFF" stroke="#CDD8E3" stroke-width="1.2"/>
+<text x="29" y="33" fill="#142640" font-size="28" font-weight="700" text-anchor="start" dominant-baseline="middle">总体方案 · Device Length 贯通双 Attention 路径</text>
+<rect x="29" y="53" width="64" height="4" rx="2" fill="#1956B5" stroke="none" stroke-width="0"/>
+<rect x="382" y="81" width="356" height="60" rx="10" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="560.0" y="111.0" fill="#1956B5" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Device seq_lens</text>
+<path d="M560 141 L560 166" fill="none" stroke="#1956B5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M267 166 L853 166" fill="none" stroke="#1956B5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M267 166 L267 189" fill="none" stroke="#1956B5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+<path d="M853 166 L853 189" fill="none" stroke="#1956B5" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+<rect x="30" y="189" width="474" height="188" rx="12" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.6"/>
+<text x="52" y="213" fill="#1956B5" font-size="20" font-weight="700" text-anchor="start" dominant-baseline="middle">Target · Gated MLA</text>
+<rect x="50" y="237" width="212" height="54" rx="10" fill="#FFFFFF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="156.0" y="264.0" fill="#1956B5" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Device Metadata</text>
+<rect x="278" y="237" width="206" height="54" rx="10" fill="#FFFFFF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="381.0" y="264.0" fill="#1956B5" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Combined KV</text>
+<rect x="50" y="311" width="434" height="48" rx="10" fill="#FFFFFF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="267.0" y="335.0" fill="#1956B5" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">FlashMLA</text>
+<path d="M156 291 L156 311" fill="none" stroke="#1956B5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+<path d="M381 291 L381 311" fill="none" stroke="#1956B5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+<rect x="616" y="189" width="474" height="188" rx="12" fill="#EDF8F7" stroke="#087C84" stroke-width="1.6"/>
+<text x="638" y="213" fill="#087C84" font-size="20" font-weight="700" text-anchor="start" dominant-baseline="middle">Draft · GQA</text>
+<rect x="636" y="237" width="212" height="54" rx="10" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="742.0" y="264.0" fill="#087C84" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Device Metadata</text>
+<rect x="864" y="237" width="206" height="54" rx="10" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="967.0" y="264.0" fill="#087C84" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Paged K / V</text>
+<rect x="636" y="311" width="434" height="48" rx="10" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="853.0" y="335.0" fill="#087C84" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Paged MTP Attention</text>
+<path d="M742 291 L742 311" fill="none" stroke="#087C84" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<path d="M967 291 L967 311" fill="none" stroke="#087C84" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<rect x="30" y="401" width="1060" height="63" rx="11" fill="#F3F0FC" stroke="#6345A5" stroke-width="1.6"/>
+<text x="54" y="424" fill="#6345A5" font-size="23" font-weight="700" text-anchor="start" dominant-baseline="middle">NPU Graph Replay</text>
+<text x="54" y="449" fill="#536579" font-size="16" font-weight="400" text-anchor="start" dominant-baseline="middle">稳定 Device Buffer</text>
+<path d="M310 415 L310 450" fill="none" stroke="#CDD8E3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="333" y="433" fill="#6345A5" font-size="21" font-weight="700" text-anchor="start" dominant-baseline="middle">跳过 Host Length 重绑定</text>
+<path d="M670 415 L670 450" fill="none" stroke="#CDD8E3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="693" y="433" fill="#6345A5" font-size="20" font-weight="700" text-anchor="start" dominant-baseline="middle">关闭 CPU Mirror（支持路径）</text>
+</g></svg>

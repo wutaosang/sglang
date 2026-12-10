@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="442" viewBox="0 0 1120 442" role="img" aria-labelledby="title desc">
+<title id="title">Draft Paged MTP Attention 输入结构</title><desc id="desc">多个 Query token、GQA head 共享、分页 K/V 与设备端序列长度输入。</desc>
+<defs>
+<marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#1956B5"/></marker>
+<marker id="a-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#087C84"/></marker>
+<marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#6345A5"/></marker>
+<marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#B76312"/></marker>
+<marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#C34D32"/></marker>
+<marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#536579"/></marker>
+<marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#187A54"/></marker>
+<marker id="a-navy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#142640"/></marker>
+</defs>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<rect x="1" y="1" width="1118" height="440" rx="15" fill="#FFFFFF" stroke="#CDD8E3" stroke-width="1.2"/>
+<text x="29" y="33" fill="#142640" font-size="28" font-weight="700" text-anchor="start" dominant-baseline="middle">Draft · Paged MTP Attention</text>
+<rect x="29" y="53" width="64" height="4" rx="2" fill="#1956B5" stroke="none" stroke-width="0"/>
+<rect x="30" y="84" width="354" height="214" rx="12" fill="#EDF8F7" stroke="#087C84" stroke-width="1.5"/>
+<text x="52" y="111" fill="#087C84" font-size="22" font-weight="700" text-anchor="start" dominant-baseline="middle">Draft Query Block</text>
+<text x="52" y="142" fill="#536579" font-size="18" font-weight="400" text-anchor="start" dominant-baseline="middle">每请求固定 Query 宽度</text>
+<rect x="52" y="166" width="35" height="35" rx="3" fill="#30A6A8" stroke="#087C84" stroke-width="1"/>
+<rect x="95" y="166" width="35" height="35" rx="3" fill="#30A6A8" stroke="#087C84" stroke-width="1"/>
+<rect x="138" y="166" width="35" height="35" rx="3" fill="#30A6A8" stroke="#087C84" stroke-width="1"/>
+<rect x="181" y="166" width="35" height="35" rx="3" fill="#30A6A8" stroke="#087C84" stroke-width="1"/>
+<rect x="224" y="166" width="35" height="35" rx="3" fill="#30A6A8" stroke="#087C84" stroke-width="1"/>
+<rect x="267" y="166" width="35" height="35" rx="3" fill="#30A6A8" stroke="#087C84" stroke-width="1"/>
+<rect x="310" y="166" width="35" height="35" rx="3" fill="#30A6A8" stroke="#087C84" stroke-width="1"/>
+<text x="52" y="223" fill="#536579" font-size="16" font-weight="400" text-anchor="start" dominant-baseline="middle">GQA：多个 Q Head 共享 KV Head</text>
+<rect x="71" y="248" width="32" height="28" rx="4" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="87" y="262" fill="#087C84" font-size="16" font-weight="700" text-anchor="middle" dominant-baseline="middle">Q</text>
+<path d="M87 276 L275 276" fill="none" stroke="#087C84" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="116" y="248" width="32" height="28" rx="4" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="132" y="262" fill="#087C84" font-size="16" font-weight="700" text-anchor="middle" dominant-baseline="middle">Q</text>
+<path d="M132 276 L275 276" fill="none" stroke="#087C84" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="161" y="248" width="32" height="28" rx="4" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="177" y="262" fill="#087C84" font-size="16" font-weight="700" text-anchor="middle" dominant-baseline="middle">Q</text>
+<path d="M177 276 L275 276" fill="none" stroke="#087C84" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="206" y="248" width="32" height="28" rx="4" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="222" y="262" fill="#087C84" font-size="16" font-weight="700" text-anchor="middle" dominant-baseline="middle">Q</text>
+<path d="M222 276 L275 276" fill="none" stroke="#087C84" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M275 276 L275 263" fill="none" stroke="#087C84" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<rect x="286" y="248" width="68" height="28" rx="4" fill="#FFFFFF" stroke="#087C84" stroke-width="1.5"/>
+<text x="320" y="262" fill="#087C84" font-size="16" font-weight="700" text-anchor="middle" dominant-baseline="middle">KV</text>
+<path d="M275 263 L286 263" fill="none" stroke="#087C84" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<rect x="736" y="84" width="354" height="214" rx="12" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="758" y="111" fill="#1956B5" font-size="22" font-weight="700" text-anchor="start" dominant-baseline="middle">Paged K / V Cache</text>
+<text x="758" y="142" fill="#536579" font-size="18" font-weight="400" text-anchor="start" dominant-baseline="middle">Block Table</text>
+<rect x="758" y="170" width="60" height="40" rx="5" fill="#427CD6" stroke="#1956B5" stroke-width="1.5"/>
+<text x="788" y="190" fill="#FFFFFF" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">P0</text>
+<rect x="831" y="170" width="60" height="40" rx="5" fill="#A4BDEA" stroke="#1956B5" stroke-width="1.5"/>
+<text x="861" y="190" fill="#1956B5" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">P1</text>
+<rect x="904" y="170" width="60" height="40" rx="5" fill="#427CD6" stroke="#1956B5" stroke-width="1.5"/>
+<text x="934" y="190" fill="#FFFFFF" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">P2</text>
+<rect x="977" y="170" width="60" height="40" rx="5" fill="#A4BDEA" stroke="#1956B5" stroke-width="1.5"/>
+<text x="1007" y="190" fill="#1956B5" font-size="17" font-weight="700" text-anchor="middle" dominant-baseline="middle">P3</text>
+<text x="758" y="245" fill="#1956B5" font-size="16" font-weight="700" text-anchor="start" dominant-baseline="middle">K Cache</text>
+<rect x="843" y="232" width="37" height="25" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="886" y="232" width="37" height="25" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="929" y="232" width="37" height="25" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="972" y="232" width="37" height="25" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<rect x="1015" y="232" width="37" height="25" rx="3" fill="#427CD6" stroke="#1956B5" stroke-width="1"/>
+<text x="758" y="279" fill="#6345A5" font-size="16" font-weight="700" text-anchor="start" dominant-baseline="middle">V Cache</text>
+<rect x="843" y="266" width="37" height="25" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="886" y="266" width="37" height="25" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="929" y="266" width="37" height="25" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="972" y="266" width="37" height="25" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="1015" y="266" width="37" height="25" rx="3" fill="#B6A5E6" stroke="#6345A5" stroke-width="1"/>
+<rect x="407" y="168" width="306" height="70" rx="10" fill="#EDF8F7" stroke="#087C84" stroke-width="1.5"/>
+<text x="560.0" y="191.0" fill="#087C84" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Paged MTP</text>
+<text x="560.0" y="221.0" fill="#536579" font-size="16" font-weight="400" text-anchor="middle" dominant-baseline="middle">Attention Decode</text>
+<path d="M384 203 L407 203" fill="none" stroke="#087C84" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-teal)"/>
+<path d="M736 203 L713 203" fill="none" stroke="#1956B5" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+<rect x="367" y="328" width="386" height="69" rx="10" fill="#EFF5FF" stroke="#1956B5" stroke-width="1.5"/>
+<text x="560.0" y="350.5" fill="#1956B5" font-size="22" font-weight="700" text-anchor="middle" dominant-baseline="middle">Device Metadata</text>
+<text x="560.0" y="380.5" fill="#536579" font-size="16" font-weight="400" text-anchor="middle" dominant-baseline="middle">KV 有效长度 · Query 偏移</text>
+<path d="M560 328 L560 238" fill="none" stroke="#1956B5" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+<text x="30" y="414" fill="#536579" font-size="16" font-weight="400" text-anchor="start" dominant-baseline="middle">示意：Q/KV Head 共享比例和 Query 宽度以实际模型及投机配置为准。</text>
+</g></svg>
