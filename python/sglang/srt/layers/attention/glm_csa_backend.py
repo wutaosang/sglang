@@ -35,7 +35,10 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
-from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import mx_quant_rows
+from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
+    indexer_p128_enabled,
+    mx_quant_rows,
+)
 from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
@@ -218,6 +221,18 @@ class GlmCsaMetadata:
         )
         self.block_table = None  # set in update (indexer key page table)
         self.block_table_q = None  # set in update (expand to T)
+        # Prefill's ghost-dropped requests packed to a dense ``[B_real, P]``
+        # request-level page table, the form the MXFP8 MQA operator takes.  Set
+        # on first prefill update (the page width is data dependent).
+        self.block_table_real = None
+        # MXFP8 MQA decode-graph scratch: the tilelang scorer needs a fixed
+        # ``PagedWorkspace`` and ``[T, pitch]`` fp32 logits buffer that survive
+        # graph replay, so they are cached on the metadata and (re)allocated in
+        # ``update`` when the batch/page width changes.  ``None`` until the
+        # MXFP8 indexer path is active.
+        self.mxfp8_workspace = None
+        self.mxfp8_logits = None
+        self.mxfp8_scratch_key = None
         # SFA's compressed block table: physical block ids (DCP: local shard).
         self.csa_block_table = None
         self.csa_block_table_q = None
@@ -226,6 +241,13 @@ class GlmCsaMetadata:
             0, self.T + 1, dtype=torch.int32, device=device
         )
         self.req_indices = torch.arange(self.T, dtype=torch.int32, device=device)
+        # Request index of each query row, i.e. the ``request`` argument of the
+        # MXFP8 MQA operator.  It is a running index over the *ghost-dropped*
+        # requests (0..B_real-1), not the pool index ``reqs``: the operator
+        # indexes the request-level block table with it.  Both updates fill it
+        # in place from ``lens``; a prefill batch can grow ``T``, so
+        # ``update_prefill`` reallocates when the query row count changes.
+        self.row_request = torch.empty(self.T, dtype=torch.int32, device=device)
         # ghost mask (per query row)
         self.ghost = torch.empty(self.T, 1, dtype=torch.bool, device=device)
         # fixed index buffers (constants, set once)
@@ -420,6 +442,11 @@ class GlmCsaMetadata:
         self.reqs_q.copy_(
             self.reqs[:, None].expand(bs, dn).reshape(T)
         )
+        # MXFP8 MQA request index: fixed-dn layout, one entry per query row, a
+        # running request id over the ghost-dropped requests.  Uses the
+        # ghost-cleaned token count computed just below (a ghost contributes
+        # zero rows), so real rows stay densely indexed.  Filled after
+        # ``seqused_clean`` (see the ``row_request`` block below).
         # raw window (per query row)
         b_visible = (positions + 1) // ratio               # [T]
         self.raw_start.copy_(
@@ -570,6 +597,21 @@ class GlmCsaMetadata:
             .clamp(max=self.max_nblk)
             .to(torch.int32)
         )
+        # MXFP8 MQA request index: fixed-dn layout, one entry per query row,
+        # the request id each row belongs to.  ``self.block_table`` is
+        # ``[bs, P]`` over ALL requests (ghost included, row = request id), so
+        # ``row_request`` must repeat each request id ``dn`` times -- the same
+        # row order as ``block_table_q = block_table.expand(bs, dn, P)``.  It
+        # must NOT be ghost-dropped: a ghost request still owns its ``dn`` rows
+        # here and is masked out by ``visible == 0``, but its row must line up
+        # with its (dummy) block-table row.  Fixed ``dn`` also keeps this
+        # capture-safe (no dependence on per-batch ``lens``).
+        self.row_request.fill_(0)
+        self.row_request[:T].copy_(
+            torch.repeat_interleave(
+                torch.arange(bs, dtype=torch.int32, device=device), dn
+            )[:T]
+        )
         # Compressor row -> cache slot, resolved end to end (was
         # ``_row_to_slot`` + the index half of ``_scatter_comp``).
         #
@@ -683,6 +725,32 @@ class GlmCsaMetadata:
         self.cu_seqlens[0] = 0
         self.cu_seqlens[1:].copy_(self.lens.cumsum(0))
         self.start_pos.copy_(self.seq_lens - self.lens)
+        # MXFP8 MQA request index of each query row.  ``block_table_real`` (built
+        # below) packs the *ghost-dropped* requests into rows ``0..B_real-1``, so
+        # ``row_request`` must be that same dense id, not the raw request index:
+        # a ghost (zero-length) request owns no row, and a real request's dense
+        # id is its rank among the real requests.  ``self.lens`` maps each dense
+        # id back to its query rows.  Ghosts contribute zero rows, so their
+        # ``-1`` never lands; trailing unused rows default to 0 (never read,
+        # ``visible == 0``).
+        n_rows = positions.shape[0]
+        if self.row_request.numel() != n_rows:
+            self.row_request = torch.empty(
+                n_rows, dtype=torch.int32, device=device
+            )
+        dense = [-1] * bs
+        real_id = 0
+        for i, (total_len, length) in enumerate(zip(seq_lens, lens)):
+            if length > 0 and total_len > 0:
+                dense[i] = real_id
+                real_id += 1
+        self.row_request.fill_(0)
+        self.row_request[:n_rows].copy_(
+            torch.repeat_interleave(
+                torch.tensor(dense, dtype=torch.int32, device=device),
+                self.lens.to(torch.int64),
+            )[:n_rows]
+        )
         max_new = max(
             ((length + ratio - 1) // ratio for length in lens), default=0
         )
@@ -816,6 +884,26 @@ class GlmCsaMetadata:
         self.real_counts = real_counts
         self.real_lens = real_lens
         self.total_real = sum(real_lens)
+
+        # Request-level page table for the MXFP8 MQA operator: ghost-dropped
+        # requests packed densely and right-padded to the widest request's page
+        # count.  ``row_request`` (a running id over these packed requests)
+        # indexes this table, so its rows must stay in the same ghost-dropped
+        # order.  Padded columns are 0 (a valid page that ``visible`` never
+        # reaches), so the operator never reads them.
+        if real_pages:
+            # One ``pad_sequence`` right-pads every request to the widest page
+            # count with ``0`` (a valid, never-read page), replacing a per-request
+            # Python copy loop (B device copies -> 1 op).  A zero-page request
+            # (nblk == 0) becomes an all-padding row, which ``visible == 0``
+            # never reads.
+            self.block_table_real = torch.nn.utils.rnn.pad_sequence(
+                real_pages, batch_first=True, padding_value=0
+            ).to(torch.int32)
+        else:
+            self.block_table_real = torch.zeros(
+                (0, 0), dtype=torch.int32, device=device
+            )
 
         # Prefill raw-window indices.  The per-query window is built from the
         # current chunk's projection, so only the (layer-independent) index and
@@ -1021,6 +1109,11 @@ class _EagerIndexMeta:
     batched: bool
     batched_opentile: bool
     indexer_buckets: Optional[list] = None
+    # MXFP8 MQA operator inputs: a request-level page table ``[B_real, P]``
+    # (ghost-dropped, padded) and the per-query-row request index that selects
+    # its row.  ``None`` keeps the row-level ``lightning_indexer`` path.
+    block_table_real: Optional[torch.Tensor] = None
+    row_request: Optional[torch.Tensor] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1880,7 +1973,47 @@ class GlmCsaAttnBackend:
         if pool.csa_kv_mxfp8:
             comp = mx_quant_rows(comp, pool.csa_mx_block)
         pool.csa_comp_kv[i].index_put_((comp_block_kv,), comp)
-        pool.csa_idx_comp_kv[i].index_put_((comp_block_idx,), idx_comp)
+        idx_cache = pool.csa_idx_comp_kv[i]
+        if pool.csa_indexer_p128:
+            # MXFP8 132B-row: quantize each block to one packed
+            # ``[128B payload | 4B scales]`` uint8 row and write it at its block
+            # id (plain block-indexed write -- one block per cache row, no
+            # interleaving).  Dummy rows (from ``comp_block_idx``) receive
+            # quantized garbage the operator never reads.
+            idx_cache.index_put_(
+                (comp_block_idx,), mx_quant_rows(idx_comp, pool.csa_mx_block)
+            )
+        else:
+            idx_cache.index_put_((comp_block_idx,), idx_comp)
+
+    @staticmethod
+    def _mxfp8_scratch(meta, block_table: torch.Tensor, rows: int):
+        """Capture-fixed ``(workspace, logits_out)`` for the MXFP8 scorer.
+
+        The tilelang scorer writes into a reusable workspace and a ``[rows,
+        pitch]`` fp32 logits buffer.  Both must keep the same address across
+        graph capture and replay, so they are cached on the (per-forward) metadata
+        and only reallocated when the batch size or page width changes.
+        """
+        from sglang.kernels.ops.attention.csa.glm_csa_indexer_ops import (
+            alloc_mxfp8_paged_workspace,
+            mxfp8_logits_pitch,
+        )
+
+        page_width = int(block_table.shape[1])
+        # Key on the full block-table extent (rows * page_width), not page_width
+        # alone: the workspace is sized from ``block_table.numel()`` (pages), so
+        # two batches with the same page width but a different request count
+        # must not share one.
+        key = (rows, page_width, block_table.numel(), block_table.device)
+        if meta.mxfp8_scratch_key != key or meta.mxfp8_workspace is None:
+            meta.mxfp8_workspace = alloc_mxfp8_paged_workspace(block_table, rows)
+            pitch = mxfp8_logits_pitch(page_width * 128)
+            meta.mxfp8_logits = torch.empty(
+                (rows, pitch), dtype=torch.float32, device=block_table.device
+            )
+            meta.mxfp8_scratch_key = key
+        return meta.mxfp8_workspace, meta.mxfp8_logits
 
     # ------------------------------------------------------------------
     # graph-safe decode / target-verify path
@@ -2043,17 +2176,40 @@ class GlmCsaAttnBackend:
         #    so every path ranks the whole compressed history and returns
         #    global block ids.
         # ------------------------------------------------------------------
-        comp_idx = layer.indexer.forward_npu(
-            x=x,
-            qr=q_lora,
-            positions=positions,
-            key_view=pool.indexer_key_view(layer.layer_id),
-            block_table=meta.block_table_q,
-            num_blocks=meta.max_nblk,
-            ratio=ratio,
-            key_lens=meta.indexer_key_lens,
-            cu_seqlens_q=meta.indexer_cu_seqlens_q,
-        ).to(torch.int32)                                          # [T, K]
+        if pool.csa_indexer_p128:
+            # MXFP8 path: score the packed 132B-row cache with ``mxfp8_mqa``.  The
+            # request-level page table (``meta.block_table`` is already [B, P])
+            # and the per-row request id (``meta.row_request``) are built in
+            # ``update``.  The workspace + logits buffers are capture-fixed, so
+            # they are resolved once per (batch, page width) here.
+            workspace, logits_out = GlmCsaAttnBackend._mxfp8_scratch(
+                meta, meta.block_table, x.shape[0]
+            )
+            comp_idx = layer.indexer.forward_npu_mxfp8(
+                x=x,
+                qr=q_lora,
+                positions=positions,
+                fused_cache=pool.indexer_key_view(layer.layer_id),
+                block_table=meta.block_table,
+                row_request=meta.row_request,
+                ratio=ratio,
+                visible=meta.indexer_key_lens,
+                workspace=workspace,
+                logits_out=logits_out,
+                mode="decode",
+            ).to(torch.int32)                                      # [T, K]
+        else:
+            comp_idx = layer.indexer.forward_npu(
+                x=x,
+                qr=q_lora,
+                positions=positions,
+                key_view=pool.indexer_key_view(layer.layer_id),
+                block_table=meta.block_table_q,
+                num_blocks=meta.max_nblk,
+                ratio=ratio,
+                key_lens=meta.indexer_key_lens,
+                cu_seqlens_q=meta.indexer_cu_seqlens_q,
+            ).to(torch.int32)                                      # [T, K]
 
         # ------------------------------------------------------------------
         # 4. SFA fused operator (layer-dependent: attention compute +
@@ -2500,9 +2656,15 @@ class GlmCsaAttnBackend:
         are only built for ``lightning_indexer`` (``csa_indexer.o`` fuses from
         raw hidden states and never reads them).
         """
+        # The indexer key view is needed by BOTH fused scorers: the bf16
+        # ``lightning_indexer`` and the MXFP8 132B-row ``mxfp8_mqa`` path.
+        # ``use_npu_indexer`` only reflects the former, so also take it whenever
+        # the pool stores the MXFP8 layout -- otherwise a 132B-row run whose
+        # ``use_npu_indexer`` is False would leave ``key_view=None`` and hand a
+        # missing/bf16 buffer to ``score_paged`` (shape mismatch).
         key_view = (
             pool.indexer_key_view(layer.layer_id)
-            if layer.indexer.use_npu_indexer()
+            if (layer.indexer.use_npu_indexer() or pool.csa_indexer_p128)
             else None
         )
         batched = (
@@ -2585,6 +2747,15 @@ class GlmCsaAttnBackend:
                 block_ids[req_i] = torch.empty(0, dtype=torch.int32, device=device)
                 pages[req_i] = torch.empty(0, dtype=torch.int32, device=device)
 
+        # Request-level page table + per-row request index for the MXFP8 MQA
+        # operator.  Padded page columns / the ghost-dropped request order come
+        # from the per-forward metadata when available.
+        block_table_real = None
+        row_request = None
+        if key_view is not None and use_meta and glm_meta.block_table_real is not None:
+            block_table_real = glm_meta.block_table_real
+            row_request = glm_meta.row_request[: offset]
+
         return _EagerIndexMeta(
             comp_slots=comp_slots,
             block_ids=block_ids,
@@ -2599,6 +2770,8 @@ class GlmCsaAttnBackend:
             indexer_buckets=(
                 glm_meta.indexer_buckets if use_meta else None
             ),
+            block_table_real=block_table_real,
+            row_request=row_request,
         )
 
     @staticmethod
@@ -2619,6 +2792,59 @@ class GlmCsaAttnBackend:
         idx_is_local = [False] * batch.batch_size
 
         if meta.batched:
+            # MXFP8 path: score all real prefill rows in one ``score_paged`` call.
+            # The request-level table + per-row request id let one launch cover
+            # every request; columns are request-relative block ids, so the rows
+            # are ``idx_is_local`` (the attention loop must not add a raw offset).
+            if (
+                indexer_p128_enabled()
+                and meta.block_table_real is not None
+                and meta.row_request is not None
+            ):
+                ratio = layer.compress_ratio
+                total = meta.total_real
+                visible = ((positions[:total] + 1) // ratio).to(torch.int32)
+                # Trim the request-level table to the pages actually reachable
+                # (ceil(max visible / 128)).  ``score_paged`` sizes its logits
+                # buffer and per-request base from the table's page span, so a
+                # table widened by one long request would make every short row
+                # scan the full width; trimming keeps a long prefill's logits
+                # to the real history instead of ``max(P_i)*128``.  A request
+                # with ``L`` tokens has comp blocks ``0..L//ratio``, so its max
+                # ``visible = L // ratio`` -- computed from the host ``seq_lens``
+                # list (``_EagerBatch`` already keeps it on CPU) to avoid a
+                # device ``.item()`` sync every forward.
+                max_visible = max(
+                    (
+                        int(total_len) // ratio
+                        for total_len, length in zip(batch.seq_lens, batch.lens)
+                        if length > 0 and total_len > 0
+                    ),
+                    default=0,
+                )
+                page_width = max(1, (max_visible + 127) // 128)
+                block_table = meta.block_table_real[:, :page_width]
+                workspace, logits_out = GlmCsaAttnBackend._mxfp8_scratch(
+                    GlmCsaAttnBackend._prefill_metadata,
+                    block_table,
+                    total,
+                )
+                comp_idx_all = layer.indexer.forward_npu_mxfp8(
+                    x=x[:total],
+                    qr=q_lora[:total],
+                    positions=positions[:total],
+                    fused_cache=meta.key_view,
+                    block_table=block_table,
+                    row_request=meta.row_request[:total],
+                    ratio=ratio,
+                    visible=visible,
+                    workspace=workspace,
+                    logits_out=logits_out,
+                    mode="prefill",
+                ).to(torch.int32)
+                for req_i in meta.real_reqs:
+                    idx_is_local[req_i] = True
+                return comp_idx_all, idx_is_local
             real_pages = [meta.pages[i] for i in meta.real_reqs]
             real_counts = [meta.nblk[i] for i in meta.real_reqs]
             real_lens = [batch.lens[i] for i in meta.real_reqs]
@@ -2935,33 +3161,62 @@ class GlmCsaAttnBackend:
                     ratio=layer.compress_ratio,
                 )
             else:
-                block_table_i = (
-                    None
-                    if indexer_key_view is None
-                    else pool.indexer_block_table(comp_slots, check_align=True)
-                )
-                comp_idx = layer.indexer(
-                    x[offset:end],
-                    q_lora[offset:end],
-                    idx_comp,
-                    pos_i,
-                    layer.compress_ratio,
-                    offset=raw_kv.shape[0],
-                    key_view=meta.key_view,
-                    block_table=(
+                if pool.csa_indexer_p128 and meta.key_view is not None and nblk > 0:
+                    # MXFP8 per-request fallback: score this request's whole
+                    # compressed history with ``mxfp8_mqa``.  ``meta.pages[req_i]``
+                    # is already the request-level 132B-row page table ([1, P]), so
+                    # one row_request=0 indexes it.  ``score_paged`` returns
+                    # request-relative block ids (no raw-window offset), unlike the
+                    # bf16 eager path, so ``comp_idx_has_raw_offset`` is False.
+                    ratio_i = layer.compress_ratio
+                    vis_i = ((pos_i + 1) // ratio_i).to(torch.int32)
+                    row_req = torch.zeros(
+                        pos_i.shape[0], dtype=torch.int32, device=x.device
+                    )
+                    block_table_i = meta.pages[req_i].view(1, -1)
+                    comp_idx = layer.indexer.forward_npu_mxfp8(
+                        x=x[offset:end],
+                        qr=q_lora[offset:end],
+                        positions=pos_i,
+                        fused_cache=meta.key_view,
+                        block_table=block_table_i,
+                        row_request=row_req,
+                        ratio=ratio_i,
+                        visible=vis_i,
+                        mode="prefill",
+                    )
+                    comp_idx_has_raw_offset = False
+                    # Block ids are already request-relative, so the attention
+                    # loop must treat them as local (no raw-window offset).
+                    idx_is_local[req_i] = True
+                else:
+                    block_table_i = (
                         None
-                        if meta.key_view is None
-                        else (
-                            meta.pages[req_i].view(1, -1)
-                            if meta.pages[req_i] is not None
-                            else pool.indexer_block_table(
-                                comp_slots, check_align=True
+                        if indexer_key_view is None
+                        else pool.indexer_block_table(comp_slots, check_align=True)
+                    )
+                    comp_idx = layer.indexer(
+                        x[offset:end],
+                        q_lora[offset:end],
+                        idx_comp,
+                        pos_i,
+                        layer.compress_ratio,
+                        offset=raw_kv.shape[0],
+                        key_view=meta.key_view,
+                        block_table=(
+                            None
+                            if meta.key_view is None
+                            else (
+                                meta.pages[req_i].view(1, -1)
+                                if meta.pages[req_i] is not None
+                                else pool.indexer_block_table(
+                                    comp_slots, check_align=True
+                                )
                             )
-                        )
-                    ),
-                    prefix_len=prefix_len,
-                )
-                comp_idx_has_raw_offset = True
+                        ),
+                        prefix_len=prefix_len,
+                    )
+                    comp_idx_has_raw_offset = True
 
             if dcp_decode:
                 raw_len = raw_kv.shape[0]

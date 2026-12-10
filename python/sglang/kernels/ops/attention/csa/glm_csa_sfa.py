@@ -369,13 +369,22 @@ def run_sfa(
                        prefill operator (variable-length rows).
     """
     impl = _sfa_impl()
+    # ``decode`` is a keyword on the dispatch wrappers (they use it to pick a
+    # kernel) but NOT on the bare ``sfa_native`` ops the wrappers stand in for:
+    # both the prefill and decode bare ops are already selected by ``decode``
+    # above and take the ten positional arguments only.  Passing ``decode`` to a
+    # bare op raises ``unexpected keyword argument`` on the shipped operator, so
+    # forward it only to the wrappers.
+    pass_decode = False
     if impl == "native":
         op = _native_dispatch
+        pass_decode = True
     elif impl == "opentile" and decode and comp_cache.dtype == torch.uint8:
         # Packed MXFP8 KV (decode only): the bf16 OpenTileAgent op cannot read
         # it; use the MXFP8 fused op (adapted to the sglang call convention).
         # The prefill op takes bf16 rows and keeps its own path.
         op = _opentile_mxfp8_dispatch
+        pass_decode = True
     else:
         op = _DECODE if decode else _PREFILL
     if op is None:
@@ -469,11 +478,13 @@ def run_sfa(
             torch.arange(batch, dtype=torch.int32, device=device), lens_t
         )
 
-    # ``decode`` rides along as a keyword so a dispatcher can tell the two
-    # callers apart from the arguments alone: after the padding above both
-    # arrive as a 3-D ``[batch, W, width]`` raw window, so the rank no longer
-    # identifies the mode.  Dispatchers that do not need it ignore it.
-    return op(
+    # ``decode`` rides along as a keyword only for the dispatch wrappers, which
+    # use it to tell the two callers apart from the arguments alone (after the
+    # padding above both arrive as a 3-D ``[batch, W, width]`` raw window, so
+    # the rank no longer identifies the mode).  The bare ``sfa_native`` ops are
+    # already mode-selected and take the ten positional arguments only (see
+    # ``pass_decode`` above).
+    args = (
         q.contiguous(),
         cu_seqlens,
         req_indices,
@@ -484,8 +495,10 @@ def run_sfa(
         comp_idx,
         float(softmax_scale),
         attn_sink.to(torch.float32).reshape(-1).contiguous(),
-        decode=decode,
     )
+    if pass_decode:
+        return op(*args, decode=decode)
+    return op(*args)
 
 
 def localize_dcp_comp_indices(

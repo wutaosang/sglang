@@ -17,11 +17,38 @@ integer ``<< 23`` bitcast, which lowers to a pathologically slow path there).
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 E4M3_MAX = 448.0
 E8M0_NAN = 255
 DEFAULT_MX_BLOCK = 32
+
+# Master switch for the MXFP8-MQA indexer path.  On by default: the 132B row
+# store format (``[128B e4m3 payload | 4B E8M0 scales]`` per block) and the
+# ``mxfp8_mqa`` scorer are the intended serving path.  It requires
+# ``--page-size = 128 * compress_ratio`` (256 at ratio 2) so a request's 128
+# compressed blocks are page-contiguous; set ``--page-size`` accordingly.
+# Set to ``0`` / ``false`` to fall back to the bf16 ``lightning_indexer`` cache
+# and scorer.
+INDEXER_P128_ENV = "SGLANG_GLM_CSA_INDEXER_P128"
+
+
+def indexer_p128_enabled() -> bool:
+    """Whether the GLM-CSA indexer K cache uses the MXFP8 132B row layout.
+
+    Reads ``SGLANG_GLM_CSA_INDEXER_P128``; it defaults to on, so only an
+    explicit ``0`` / ``false`` / ``no`` disables it.  When on,
+    ``csa_idx_comp_kv`` stores ``[rows, D + D/mx_block]`` uint8 rows (one block
+    per row: ``128B e4m3 payload | 4B E8M0 scales``, no interleaving) and the
+    scorer goes through ``mxfp8_mqa``; when off it keeps the bf16
+    ``[rows, D]`` layout the ``lightning_indexer`` path consumes.
+    """
+    raw = os.environ.get(INDEXER_P128_ENV)
+    if raw is None:
+        return True
+    return raw.lower() in ("1", "true", "yes")
 
 
 def mx_row_width(dim: int, mx_block: int = DEFAULT_MX_BLOCK) -> int:

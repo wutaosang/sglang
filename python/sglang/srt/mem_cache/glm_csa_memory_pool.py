@@ -34,6 +34,7 @@ import torch
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     DEFAULT_MX_BLOCK,
+    indexer_p128_enabled,
     mx_dequant_rows,
     mx_quant_rows,
     mx_row_width,
@@ -62,6 +63,11 @@ _CHECK_ALIGN_ENABLED = os.environ.get("SGLANG_GLM_CSA_CHECK_ALIGN", "0") == "1"
 # relies on (it pages at ``page_size // compress_ratio``).
 INDEXER_MIN_BLOCK = 16
 INDEXER_MAX_BLOCK = 1024
+
+# ``mxfp8_mqa.score_paged`` fixes a key page to 128 blocks (``fused_cache
+# (pages,128,1,132)``).  The MXFP8 indexer path therefore requires
+# ``indexer_block_size == 128`` (``--page-size 256`` at ratio 2).
+INDEXER_MXFP8_BLOCKS_PER_PAGE = 128
 
 
 def indexer_block_size(page_size: int, ratio: int) -> int:
@@ -232,6 +238,27 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             if self.csa_kv_mxfp8
             else self.csa_head_dim
         )
+        # Indexer K cache MXFP8 132B-row layout (on by default; see
+        # ``glm_csa_mxfp8.indexer_p128_enabled``).  When on, ``csa_idx_comp_kv``
+        # stores ``[rows, D + D/mx_block]`` uint8 rows (one block per row:
+        # ``128B e4m3 payload | 4B E8M0 scales``) that ``mxfp8_mqa`` reads back;
+        # when off it keeps bf16 for the ``lightning_indexer`` path.  The env
+        # alone decides the stored format; the operator is assumed available
+        # when the switch is on, so the stored bytes and the scorer that reads
+        # them are always in agreement.
+        self.csa_indexer_p128 = bool(indexer_p128_enabled())
+        # One-shot guard: the scorer assumes each request's compressed blocks
+        # are page-contiguous, which is only true when the first block starts a
+        # page (``indexer_block_size()`` blocks).  That check needs a host read,
+        # so it runs once on the first page table build (catching a misconfigured
+        # --chunked-prefill-size early) and never again, keeping the per-token
+        # path sync-free.
+        self._indexer_align_checked = False
+        self.csa_index_row_width = (
+            mx_row_width(self.csa_index_head_dim, self.csa_mx_block)
+            if self.csa_indexer_p128
+            else self.csa_index_head_dim
+        )
         self._indexer_block_size: Optional[int] = None
         # Only the NPU operator path needs a page-servable key layout, so the
         # page size is checked lazily (see ``indexer_block_size``) rather than
@@ -384,12 +411,20 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 # Page size cannot serve the operator (eager path only); no
                 # padding to do.
                 block = 1
+            # The indexer key page width is ``block`` (``page_size // ratio``);
+            # ``comp_rows`` is padded to a whole number of pages below so
+            # ``indexer_key_view`` reshapes without a copy.
             if self.csa_dcp_size > 1:
                 # Decode context parallelism (bf16 only; not combined with
                 # MXFP8).  ``size`` is this rank's token rows while the logical
                 # block ids span all DCP ranks, so allocate one page-interleaved
                 # share here.  Pad the global count to a whole number of page
                 # groups first so every rank owns the same number of pages.
+                if self.csa_indexer_p128:
+                    raise ValueError(
+                        "GLM-CSA MXFP8 indexer (SGLANG_GLM_CSA_INDEXER_P128) does "
+                        "not support decode context parallelism (DCP)."
+                    )
                 global_comp_rows = size * self.csa_dcp_size // self.csa_ratio + 2
                 group_span = block * self.csa_dcp_size
                 global_comp_rows = -(-global_comp_rows // group_span) * group_span
@@ -443,19 +478,31 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                         alloc(comp_rows, self.csa_head_dim)
                         for _ in range(num_layers)
                     ]
-                # The indexer key cache has its own format and is never packed:
-                # it keeps the compute dtype (bf16) even under MXFP8.  Using the
-                # pool dtype here would make it fp8, which NPU ``index_put_``
-                # rejects.
-                idx_comp_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
-                self.csa_idx_comp_kv = [
-                    torch.empty(
-                        (comp_rows, self.csa_index_head_dim),
-                        dtype=idx_comp_dtype,
-                        device=device,
-                    )
-                    for _ in range(num_layers)
-                ]
+                # The indexer key cache has its own format.  Under the MXFP8
+                # 132B-row layout it stores uint8 ``[rows, D + D/mx_block]`` rows
+                # (one packed block per row) that ``mxfp8_mqa`` reads; otherwise
+                # it keeps bf16 (never fp8 -- NPU ``index_put_`` rejects an fp8
+                # destination, and the ``lightning_indexer`` operator consumes
+                # bf16).
+                if self.csa_indexer_p128:
+                    self.csa_idx_comp_kv = [
+                        torch.empty(
+                            (comp_rows, self.csa_index_row_width),
+                            dtype=torch.uint8,
+                            device=device,
+                        )
+                        for _ in range(num_layers)
+                    ]
+                else:
+                    idx_comp_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
+                    self.csa_idx_comp_kv = [
+                        torch.empty(
+                            (comp_rows, self.csa_index_head_dim),
+                            dtype=idx_comp_dtype,
+                            device=device,
+                        )
+                        for _ in range(num_layers)
+                    ]
         self.mem_usage = self.get_kv_size_bytes() / (1024**3)
 
     def csa_index(self, layer_id: int) -> int:
@@ -520,6 +567,35 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         """
         i = self._csa_index(layer_id)
         rows = self.csa_idx_comp_kv[i].shape[0]
+        if self.csa_indexer_p128:
+            # MXFP8 132B-row: one key page is ``indexer_block_size()`` blocks,
+            # each row the packed ``[128B payload | 4B scales]`` byte row the
+            # ``mxfp8_mqa`` scorer reads.  ``score_paged`` hard-fixes a page to
+            # 128 blocks (``fused_cache (pages,128,1,132)``), so the page width
+            # must be exactly 128 -- which holds at ``--page-size 256`` with
+            # ratio 2.  Fail loud here instead of a shape error deep in the
+            # operator if a different page size is configured.
+            block = self.indexer_block_size()
+            if block != INDEXER_MXFP8_BLOCKS_PER_PAGE:
+                raise ValueError(
+                    "GLM-CSA MXFP8 indexer needs 128 compressed blocks per key "
+                    f"page (mxfp8_mqa fixes a page to 128), got {block}; use "
+                    "--page-size 256 with ratio 2."
+                )
+            if self.csa_index_row_width != 132:
+                raise ValueError(
+                    "GLM-CSA MXFP8 indexer needs a 132B row (head_dim 128 + "
+                    f"128/32 scales), got row_width {self.csa_index_row_width} "
+                    f"for head_dim {self.csa_index_head_dim}"
+                )
+            if rows % block != 0:
+                raise ValueError(
+                    f"GLM-CSA MXFP8 indexer key needs {rows} rows to be a "
+                    f"multiple of {block}"
+                )
+            return self.csa_idx_comp_kv[i].view(
+                rows // block, block, 1, self.csa_index_row_width
+            )
         block = self.indexer_block_size()
         if rows % block != 0:
             raise ValueError(
@@ -576,6 +652,37 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # device ``any()`` result, which stalls the queue, so it is opt-in via
         # ``SGLANG_GLM_CSA_CHECK_ALIGN=1`` rather than on every eager forward.
         block = block_ids if block_ids is not None else block_slots // self.csa_ratio
+        if self.csa_indexer_p128:
+            # MXFP8 132B-row: one key page is ``indexer_block_size()``
+            # consecutive compressed blocks.  ``mxfp8_mqa`` lays a request's
+            # keys as ``visible`` contiguous slots across its pages, so block b
+            # lives in page ``b // bs`` -- take every ``bs``-th block and divide.
+            # This requires each request's blocks to be physically
+            # page-contiguous, which holds at ``page_size = 128 * ratio`` (one
+            # token page = 128 compressed blocks); ``page_size=256, ratio=2`` is
+            # the supported setting.
+            bs = self.indexer_block_size()
+            # One-shot alignment check: the first page-table build always reads
+            # the first block ids back to host (once), so a request whose blocks
+            # do not start a page fails loudly here instead of scoring the wrong
+            # page silently.  Later builds only re-check when the debug env is on.
+            do_check = check_align and (
+                _CHECK_ALIGN_ENABLED or not self._indexer_align_checked
+            )
+            if do_check and block.numel():
+                first = block[..., 0] if block.dim() > 1 else block[0]
+                if key_lens is not None:
+                    first = first[key_lens > 0]
+                if first.numel() and bool((first % bs != 0).any()):
+                    raise ValueError(
+                        "GLM-CSA MXFP8 indexer needs every request's first "
+                        f"compressed block to be page-aligned ({bs} blocks/page); "
+                        "got a request whose first block starts inside a key page. "
+                        "Use --page-size 256 with --chunked-prefill-size >= page_size."
+                    )
+                self._indexer_align_checked = True
+            page = block[..., ::bs] // bs
+            return page if page.dtype == torch.int32 else page.to(torch.int32)
         block_size = self.indexer_block_size()
         if check_align and _CHECK_ALIGN_ENABLED and block.numel():
             first = block[..., 0] if block.dim() > 1 else block[0]
@@ -793,7 +900,16 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             if local.numel():
                 self.csa_comp_kv[i][local] = comp[owned]
         # The indexer key cache is full: write every block at its global id.
-        self.csa_idx_comp_kv[i][block] = idx_comp
+        if self.csa_indexer_p128:
+            # MXFP8 132B-row: quantize each block to one packed
+            # ``[128B payload | 4B scales]`` row and write it at its global row
+            # (one block per cache row -- no interleaving, plain block-indexed
+            # write).
+            self.csa_idx_comp_kv[i][block] = mx_quant_rows(
+                idx_comp, self.csa_mx_block
+            )
+        else:
+            self.csa_idx_comp_kv[i][block] = idx_comp
 
     def get_csa_comp(self, layer_id: int, loc: torch.Tensor):
         """Local SFA comp rows + the indexer key rows for ``loc``.
@@ -807,11 +923,29 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         if self.csa_kv_mxfp8:
             comp = self.csa_comp_kv[i][block]
             comp = mx_dequant_rows(comp, self.csa_head_dim, self.csa_mx_block)
-            return comp, self.csa_idx_comp_kv[i][block]
+            return comp, self._gather_indexer_key(i, block)
         local = self.csa_block_to_local(block)
         comp = self.csa_comp_kv[i][local]
-        idx = self.csa_idx_comp_kv[i][block]
-        return comp, idx
+        return comp, self._gather_indexer_key(i, block)
+
+    def _gather_indexer_key(self, i: int, block: torch.Tensor) -> torch.Tensor:
+        """Indexer key rows for ``block`` in bf16, from either cache format.
+
+        The MXFP8 132B-row cache stores one packed uint8 row per block, so this
+        gathers the block rows directly (plain block-indexed read, no host
+        sync) and dequantizes them to ``[len(block), D]`` bf16; the bf16 cache
+        is read directly.
+        """
+        if not self.csa_indexer_p128:
+            return self.csa_idx_comp_kv[i][block]
+        if block.numel() == 0:
+            return torch.empty(
+                (0, self.csa_index_head_dim),
+                dtype=torch.bfloat16,
+                device=self.csa_idx_comp_kv[i].device,
+            )
+        packed = self.csa_idx_comp_kv[i][block]  # [n, D + D/mx_block] uint8
+        return mx_dequant_rows(packed, self.csa_index_head_dim, self.csa_mx_block)
 
     def gather_csa_comp(
         self, layer_id: int, loc: torch.Tensor, group
@@ -964,15 +1098,19 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # dtype).  One compressed row serves ``ratio`` tokens, so charge
         # ``ceil(row_bytes / ratio)`` per token.
         main_row_bytes = self._csa_comp_row_bytes()
-        idx_element_size = (
-            torch._utils._element_size(torch.bfloat16)
-            if self.csa_kv_mxfp8
-            else element_size
-        )
+        if self.csa_indexer_p128:
+            # Indexer rows are packed uint8 (payload|scales), 132 bytes/block.
+            idx_row_bytes = self.csa_index_row_width
+        else:
+            idx_element_size = (
+                torch._utils._element_size(torch.bfloat16)
+                if self.csa_kv_mxfp8
+                else element_size
+            )
+            idx_row_bytes = self.csa_index_head_dim * idx_element_size
         comp_per_token = (
             (main_row_bytes + self.csa_ratio - 1) // self.csa_ratio
-            + (self.csa_index_head_dim + self.csa_ratio - 1) // self.csa_ratio
-            * idx_element_size
+            + (idx_row_bytes + self.csa_ratio - 1) // self.csa_ratio
         ) * num_layers
         comp_total = comp_per_token * self.size
         ring_total = self._csa_ring_bytes()

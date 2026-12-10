@@ -40,6 +40,7 @@ from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.kernels.ops.attention.csa import (
     compressed_block_topk,
     compressed_block_topk_indexer_opentile,
+    compressed_block_topk_mxfp8,
     indexer_opentile_unavailable_reason,
     lightning_indexer_unavailable_reason,
 )
@@ -409,6 +410,55 @@ class GlmCsaIndexer(nn.Module):
         valid = (comp_id[None, :] + 1) * ratio <= (positions[:, None] + 1)
         return scores.masked_fill(~valid, float("-inf"))
 
+    def _projections_mxfp8(
+        self, x: torch.Tensor, qr: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Query, MX scale planes and weights for the ``mxfp8_mqa`` score.
+
+        The MXFP8 analogue of :meth:`_projections`.  ``q`` is quantized to
+        ``float8_e4m3fn`` per MX group with E8M0 scales via ``dynamic_mx_quant``
+        with ``scale_alg=1`` (the ``ceil(log2(amax/448))`` recipe ``mxfp8_mqa``
+        was validated against), and the per-head ``weights`` stay fp32 because
+        the operator treats FP32 weights as already-effective (it skips an extra
+        weight scale).  Both the query projection and the weights carry the
+        ``softmax_scale * n_heads**-0.5`` factor exactly once, here, so the
+        operator must not rescale.
+
+        Returns:
+            ``(q_fp8, q_scale, weights)``: ``q_fp8`` is
+            ``[T, n_heads, head_dim]`` e4m3; ``q_scale`` is ``[2, T*n_heads]``
+            uint16 (``pack_scale_planes`` layout, low byte = plane 0); ``weights``
+            is ``[T, n_heads]`` fp32.
+        """
+        q, _ = self.wq_b(qr)
+        q = q.view(x.shape[0], self.n_heads, self.head_dim)
+        weights, _ = self.weights_proj(x)
+        weights = weights.float() * (self.softmax_scale * self.n_heads**-0.5)
+
+        # Step 1: MX-quantize the query rows to e4m3 and the operator's [2, N]
+        # uint16 scale planes.  Done inline (one ``dynamic_mx_quant`` launch +
+        # a view/transpose reorder) rather than through a helper, to keep the
+        # hot decode path down to a single quant kernel.
+        from sgl_kernel_npu.operators import quant as _npu_quant
+
+        dim = self.head_dim
+        mx_block = 32
+        if dim % mx_block != 0 or dim // mx_block != 4:
+            raise ValueError(
+                f"mxfp8_qa expects head_dim 128 (4 groups of {mx_block}), got {dim}"
+            )
+        rows = q.reshape(-1, dim)  # [T*n_heads, dim]
+        # ``scale_alg=1`` is the ceil(log2(amax/448)) E8M0 recipe ``mxfp8_mqa``
+        # was validated against; ``scale_alg=0`` rounds and diverges.
+        q_fp8_flat, scale = _npu_quant.dynamic_mx_quant(
+            rows, dst_type=torch.float8_e4m3fn, scale_alg=1
+        )  # q_fp8 [N, dim] e4m3; scale [N, 2, 2] uint8
+        # Reorder [N, 2, 2] uint8 scale codes to the operator's [2, N] uint16
+        # plane (``pack_scale_planes``: low byte = plane 0).
+        q_scale = scale.reshape(rows.shape[0], -1).view(torch.uint16).T.contiguous()
+        q_fp8 = q_fp8_flat.view(x.shape[0], self.n_heads, dim)
+        return q_fp8, q_scale, weights
+
     @staticmethod
     def _pad_topk(topk_idx: torch.Tensor, width: int) -> torch.Tensor:
         """Right-pad ``[L, k]`` block ids to ``[L, width]`` with -1."""
@@ -716,6 +766,67 @@ class GlmCsaIndexer(nn.Module):
         # output (no aliasing), so an in-place fill saves the ``FullLike`` +
         # ``SelectV2`` a ``torch.where`` would cost per layer.
         topk_idx.masked_fill_(topk_idx >= key_lens.unsqueeze(1), -1)
+        return self._pad_topk(topk_idx.to(torch.long), self.index_topk)
+
+    def forward_npu_mxfp8(
+        self,
+        x: torch.Tensor,
+        qr: torch.Tensor,
+        positions: torch.Tensor,
+        fused_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        row_request: torch.Tensor,
+        ratio: int,
+        visible: Optional[torch.Tensor] = None,
+        workspace=None,
+        logits_out: Optional[torch.Tensor] = None,
+        mode: str = "auto",
+    ) -> torch.Tensor:
+        """Fused ranking through ``mxfp8_mqa``.
+
+        The MXFP8 counterpart of :meth:`forward_npu`: the indexer cache is the
+        packed 132B-row ``uint8`` buffer (``pool.indexer_key_view``), and the score
+        runs through ``mxfp8_mqa.score_paged`` followed by a ``deep_select.topk``
+        over the request-relative block ids.
+
+        Args:
+            x, qr: hidden states and the q-LoRA projection input.
+            positions: ``[T]`` absolute position per query row.
+            fused_cache: ``[pages, 128, 1, 132]`` uint8 packed indexer cache.
+            block_table: ``[B, tw]`` int32 **request-level** page table (row ``r``
+                is request ``r``'s pages, column ``lp`` covers its blocks
+                ``lp*128 .. lp*128+127``).
+            row_request: ``[T]`` int32 request index of each query row.
+            ratio: compression ratio (``2``).
+            visible: optional ``[T]`` int32 visible block count per row; derived
+                from ``positions`` when omitted.
+            workspace: optional reusable paged workspace.
+
+        Returns:
+            ``[T, index_topk]`` long block ids relative to each request's
+            history (``0..visible-1``), ``-1`` for unused lanes.
+        """
+        q_fp8, q_scale, weights = self._projections_mxfp8(x, qr)
+        if visible is None:
+            visible = ((positions + 1) // ratio).to(torch.int32)
+        num_blocks_wide = int(block_table.shape[1]) * 128
+        topk = min(self.index_topk, num_blocks_wide)
+        topk_idx = compressed_block_topk_mxfp8(
+            q=q_fp8,
+            q_scale=q_scale,
+            weights=weights,
+            fused_cache=fused_cache,
+            block_table=block_table,
+            row_request=row_request.to(torch.int32),
+            visible=visible.to(torch.int32),
+            topk=topk,
+            workspace=workspace,
+            logits_out=logits_out,
+            mode=mode,
+        )
+        # ``deep_select.topk`` already drops columns past ``visible`` and fills
+        # empty lanes with -1, so no post-mask is needed; only pad the lane count
+        # up to ``index_topk`` when the page span was narrower.
         return self._pad_topk(topk_idx.to(torch.long), self.index_topk)
 
     def forward_indexer_opentile(

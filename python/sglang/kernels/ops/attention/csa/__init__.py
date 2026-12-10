@@ -24,7 +24,9 @@ because it requires a tilelang / NPU build, so import it directly.
 
 from .glm_csa_indexer_ops import (
     compressed_block_topk,
+    compressed_block_topk_mxfp8,
     lightning_indexer_unavailable_reason,
+    mxfp8_mqa_unavailable_reason,
 )
 from .glm_csa_indexer_opentile_ops import (
     compressed_block_topk_indexer_opentile,
@@ -50,6 +52,9 @@ __all__ = [
     # indexer (lightning_indexer)
     "compressed_block_topk",
     "lightning_indexer_unavailable_reason",
+    # indexer (mxfp8_mqa + deep_select.topk)
+    "compressed_block_topk_mxfp8",
+    "mxfp8_mqa_unavailable_reason",
     # indexer (csa_indexer.o)
     "compressed_block_topk_indexer_opentile",
     "indexer_opentile_unavailable_reason",
