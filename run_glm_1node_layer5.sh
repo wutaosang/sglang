@@ -14,7 +14,7 @@ NODE_IPS=(
     '141.61.45.121'
 )
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
+export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/fy/weights_moe-mxfp4
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
 #export HCCL_OP_EXPANSION_MODE="AIV"

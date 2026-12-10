@@ -948,23 +948,34 @@ class GlmCsaMetadata:
                 (0, 0), dtype=torch.int32, device=device
             )
 
-        # Prefill raw-window indices.  Every prefill query depends on a *different*
-        # raw window (``p-2 .. p``), and ``raw_kv_ring`` only keeps each
-        # request's newest ``ring_size`` slots, so chunk-internal queries cannot
-        # read their window from the ring.  The prefill SFA therefore gets ONE
-        # concatenated buffer (built in ``raw_window_with_chunk``):
+        # Prefill / chunked-prefill raw-window indices.
         #
-        #   RAWFULL = [ raw_chunk (T rows) ; raw_kv_ring (batch rows * ring_size) ]
+        # The window a query at absolute position ``p`` reads is exactly the one
+        # the delivered compressor emits for itself (README §8 / prefill kernel
+        # L1183-1187): ``b_vis = (p + 1) // ratio``,
+        # ``start = 0 if b_vis == 0 else ratio * (b_vis - 1)``, lanes
+        # ``start .. start + raw_width - 1`` clipped at ``p``.  (At a cross-block
+        # odd position this is 2 lanes, not 3 -- the block's first half is
+        # covered by the compressed block, not repeated in the raw window.)
         #
-        # A request's token at absolute position ``a`` lives at
-        #   a >= prefix_len -> offset + (a - prefix_len)              (chunk row)
-        #   a <  prefix_len -> T + batch_row*ring_size + a % ring_size  (ring row)
-        # and each query's ``raw_idx`` is the absolute row of each dependency,
-        # ``-1`` past the causal cut.  Decode instead hands the SFA the ring
-        # alone and reuses ``pos % ring_size`` (see ``_decode_raw_idx``).
+        # Each request gets its own slab, built per layer by
+        # ``_prefill_raw_slab``:
+        #
+        #   [ history: raw_kv_ring rows for a in [s-h, s), h = min(s, 2)
+        #     ; this chunk's projection, token s+k at row h+k ]
+        #
+        # Row ``r`` therefore holds absolute ``base + r`` with ``base = s - h``,
+        # i.e. the localisation ``raw_cache_start = max(0, past_seen - 2)`` of
+        # COMPRESSOR_SPEC §8/§14.  The history rows come from **this request's**
+        # batch-indexed ``raw_kv_ring`` slot (what the previous chunks'
+        # compressors wrote), so a chunked, multi-request batch resolves each
+        # query against its own history and never a shared slab.
+        #
+        # ``raw_idx`` is that slab row (``-1`` past the causal cut).  Decode
+        # hands the SFA the ring alone and reuses ``pos % ring_size``
+        # (``_decode_raw_idx``).
         width = self.raw_width
         ring_size = pool.csa_ring_size
-        t_chunk = positions.shape[0]
         j = torch.arange(width, device=device)
         raw_prefill = [None] * bs
         offset = 0
@@ -972,37 +983,22 @@ class GlmCsaMetadata:
             if length == 0 or total_len == 0:
                 continue
             prefix_len = total_len - length
-            batch_row = req_i
             num_q = length
-            # One window per distinct compressed block (consecutive queries
-            # share it), laid out in RAWFULL as above.
-            r = (prefix_len + 1) % ratio
-            b_min = (prefix_len + 1) // ratio
-            num_b = (r + num_q - 1) // ratio + 1
-            b_vals = b_min + torch.arange(num_b, device=device)
-            raw_start_b = torch.where(
-                b_vals == 0,
-                torch.zeros_like(b_vals),
-                ratio * (b_vals - 1),
-            )
-            # Absolute RAWFULL row of block ``b``'s j-th window lane.
-            lane_abs = raw_start_b[:, None] + j[None, :]             # [num_b, W]
-            lane_row = torch.where(
-                lane_abs >= prefix_len,
-                offset + (lane_abs - prefix_len),                     # chunk row
-                t_chunk + batch_row * ring_size + lane_abs % ring_size,  # ring row
-            )
-            blk_idx = (torch.arange(num_q, device=device) + r) // ratio
+            h = min(prefix_len, 2)
+            chunk_base = h - prefix_len
+            lane_abs, b_min = _prefill_raw_lane_rows(prefix_len, num_q, j, ratio)
             pos_i = positions[offset : offset + num_q]
-            raw_idx = lane_row[blk_idx]                              # [L, W]
-            visible = (raw_start_b[blk_idx][:, None] + j[None, :]) <= pos_i[:, None]
+            # A query at ``p`` reads block ``(p + 1) // ratio`` (kernel key).
+            blk_end = (pos_i + 1) // ratio
+            raw_abs = lane_abs[blk_end - b_min]                   # [L, W]
+            visible = raw_abs <= pos_i[:, None]
+            # Slab row of each lane: row ``r`` holds absolute ``base + r``
+            # (``base = s - h``), so ``r = a + chunk_base``.
+            local = raw_abs + chunk_base
             raw_idx = torch.where(
-                visible, raw_idx, torch.full_like(raw_idx, -1)
+                visible, local, torch.full_like(local, -1)
             ).to(torch.int32)
-            raw_prefill[req_i] = _RawWindowIndex(
-                raw_idx=raw_idx,
-                num_b=num_b,
-            )
+            raw_prefill[req_i] = _RawWindowIndex(raw_idx=raw_idx)
             offset += num_q
         self.raw_prefill = raw_prefill
 
@@ -1047,8 +1043,16 @@ class GlmCsaMetadata:
         # ``run_sfa`` would repeat a cat/pad (raw_idx) and a block-table fill
         # once per CSA layer; ``comp_idx`` stays per layer because the indexer
         # output is layer dependent.
+        #
+        # Every slab is ``[history(h) ; chunk view(num_q)]`` with
+        # ``h = min(prefix_len, 2)``, so its width is ``h + num_q``; the flat
+        # (packed-MX) shift of a request must clear the whole slab.
         raw_rows_max = max(
-            (raw_prefill[i].num_b * width for i in real_idx), default=0
+            (
+                min(seq_lens[i], 2) + lens[i]
+                for i in real_idx
+            ),
+            default=0,
         )
         raw_rows_max = max(raw_rows_max, 1)
         if nreal:
@@ -1162,19 +1166,92 @@ class GlmCsaMetadata:
 
 
 class _RawWindowIndex:
-    """Layer-independent index tensors for one request's prefill raw window.
+    """Layer-independent index tensor for one request's prefill raw window.
 
-    ``raw_idx`` is ``[L, W]`` of absolute row indices into the concatenated
-    prefill SFA raw window ``[raw_chunk ; raw_kv_ring]`` (``-1`` past the causal
-    cut); ``num_b`` is the number of distinct compressed-block windows the
-    request touches (kept for the comp-index offset).
+    ``raw_idx`` is ``[L, W]`` of slab rows (``-1`` past the causal cut).  Row
+    ``r`` of the slab holds absolute position ``base + r`` with
+    ``base = s - min(s, 2)``; :func:`_prefill_raw_slab` builds that per-layer
+    slab ``[history(ring) ; this chunk]``.
     """
 
-    __slots__ = ("raw_idx", "num_b")
+    __slots__ = ("raw_idx",)
 
-    def __init__(self, raw_idx, num_b):
+    def __init__(self, raw_idx):
         self.raw_idx = raw_idx
-        self.num_b = num_b
+
+
+def _prefill_raw_lane_rows(
+    prefix_len: int,
+    num_q: int,
+    j: torch.Tensor,
+    ratio: int,
+):
+    """Absolute positions of every raw-window lane of one request's chunk.
+
+    Returns ``(lane_rows, b_min)``: ``lane_rows`` is ``[num_b, raw_width]`` int64
+    of absolute positions and ``b_min`` is the block id of the first enumerated
+    block.  A query at position ``p`` reads row ``b = (p + 1) // ratio`` (block 0
+    is ``[0, 1]``), so the enumeration covers every ``b`` such a query can hit:
+    ``floor(s / ratio) .. (s + num_q - 1 + 1) // ratio``.  Layer independent and
+    host-cheap (the batch geometry only).
+    """
+    b_min = prefix_len // ratio
+    b_max = (prefix_len + num_q - 1 + 1) // ratio
+    b_vals = b_min + torch.arange(b_max - b_min + 1, device=j.device)
+    raw_start_b = torch.where(
+        b_vals <= 0,
+        torch.zeros_like(b_vals),
+        ratio * (b_vals - 1),
+    )
+    # First-block clamp: a lane cannot reach before position 0.
+    return (raw_start_b[:, None] + j[None, :]).clamp(min=0), b_min
+
+
+def _prefill_raw_slab(
+    layer,
+    pool,
+    req_i: int,
+    raw_chunk: Optional[torch.Tensor],
+    prefix_len: int,
+    num_q: int,
+) -> torch.Tensor:
+    """One request's raw slab for the SFA: ``[history ; chunk view]``.
+
+    Row ``r`` of the slab always holds absolute position ``base + r`` with
+    ``base = max(0, s - h)`` and ``h = min(s, 2)`` -- exactly the delivered
+    compressor's chunkprefill localisation (``raw_cache_start =
+    max(0, past_seen - 2)``, COMPRESSOR_SPEC §8/§14):
+
+      * rows ``[0, h)``      : the request's newest ``h`` pre-chunk positions,
+                               read from **its own** ``raw_kv_ring`` batch row at
+                               ``a % ring_size`` (what the previous chunks'
+                               compressors stored);
+      * rows ``[h, h + num_q)``: this chunk's raw projection, token ``s + k``
+                               at row ``h + k``.
+
+    Building it per request is what makes a chunked, multi-request batch
+    correct: each request reads its own ring history and its own chunk rows,
+    and no row is shared across requests.
+    """
+    ring = pool.get_csa_raw_kv_ring(layer.layer_id)[req_i]      # [ring, D]
+    h = min(prefix_len, 2)
+    chunk2d = (
+        raw_chunk if raw_chunk.dim() == 2
+        else raw_chunk.reshape(-1, raw_chunk.shape[-1])
+    )
+    if ring.dtype == torch.uint8 and chunk2d.dtype != torch.uint8:
+        chunk2d = mx_quant_rows(chunk2d, pool.csa_mx_block)
+    else:
+        chunk2d = chunk2d.to(ring.dtype)
+    if h <= 0:
+        return chunk2d
+    # History rows in time order (oldest first); the ring stores them at
+    # ``a % ring_size``.
+    hist_abs = torch.arange(
+        prefix_len - h, prefix_len, device=ring.device, dtype=torch.long
+    )
+    hist = ring[hist_abs % ring.shape[0]]
+    return torch.cat([hist, chunk2d], dim=0)
 
 
 @dataclass
@@ -1581,33 +1658,23 @@ class GlmCsaAttnBackend:
     def raw_window_with_chunk(
         layer, pool, batch_size: int, raw_chunk: torch.Tensor
     ):
-        """The *prefill* SFA raw window: ``[raw_chunk ; raw_kv_ring[:B]]``.
+        """Per-request prefill slabs ``[history(ring) ; chunk view]`` (legacy helper).
 
-        Each prefill query depends on its own ``p-2 .. p`` window, and the ring
-        only holds each request's newest ``ring_size`` slots, so the chunk's own
-        projection must be in front of the ring.  Rows:
-          ``[0, T)``                : ``raw_chunk`` (token ``a`` -> row ``a``)
-          ``[T, T + B*ring_size)``  : the ring (position ``a`` ->
-                                      row ``T + batch_row*ring_size + a%ring``)
-        ``raw_idx`` built in ``update_prefill`` indexes this buffer directly.
-
-        The ring row is bf16 (unquantized) or packed ``uint8`` (MXFP8).  The
-        compressor's ``kv_raw`` is always bf16 (its ``KV_RAW`` output is fixed
-        ``bfloat16`` even when ``quant_mode=1``), so under MXFP8 it is packed
-        here with the pool's block size before the two halves are concatenated
-        -- same encoding, so the rows are interchangeable.
+        Superseded by :func:`_prefill_raw_slab`, which builds one slab per
+        request inside the attention loop; this function is kept for tests /
+        standalone callers.  It returns a Python list, one slab per batch row,
+        so each request keeps its own ring history instead of one shared slab.
         """
         chunk2d = (
             raw_chunk if raw_chunk.dim() == 2
             else raw_chunk.reshape(-1, raw_chunk.shape[-1])
         )
         ring = pool.get_csa_raw_kv_ring(layer.layer_id)[:batch_size]
-        ring2d = ring.reshape(-1, ring.shape[-1])
-        if ring2d.dtype == torch.uint8 and chunk2d.dtype != torch.uint8:
+        if ring.dtype == torch.uint8 and chunk2d.dtype != torch.uint8:
             chunk2d = mx_quant_rows(chunk2d, pool.csa_mx_block)
         else:
-            chunk2d = chunk2d.to(ring2d.dtype)
-        return torch.cat([chunk2d, ring2d], dim=0)
+            chunk2d = chunk2d.to(ring.dtype)
+        return [torch.cat([ring[i], chunk2d], dim=0) for i in range(ring.shape[0])]
 
     @staticmethod
     def _decode_raw_idx(layer, pool, positions: torch.Tensor) -> torch.Tensor:
@@ -3435,15 +3502,12 @@ class GlmCsaAttnBackend:
             sfa_raw_indices = []
         sfa_k = 0
 
-        # Prefill shares ONE ``[chunk ; ring]`` slab across every request (each
-        # ``raw_idx`` points into it); build it once outside the loop instead of
-        # re-concatenating per request.
-        if batch.is_prefill:
-            prefill_raw_kv = GlmCsaAttnBackend.raw_window_with_chunk(
-                layer, pool, batch.batch_size, raw_chunk
-            )
-        else:
-            prefill_raw_kv = None
+        # Prefill / chunked-prefill hand every request its OWN slab
+        # ``[history(ring) ; chunk view]`` (built per request inside the loop, and
+        # only for real requests), so a chunked batch interleaves correctly:
+        # each request reads its own ring history at its batch slot, and the
+        # current chunk's raw projection.
+        prefill_raw_kv = None
 
         for req_i, (rp, total_len, length) in enumerate(
             zip(batch.reqs, batch.seq_lens, batch.lens)
@@ -3474,12 +3538,15 @@ class GlmCsaAttnBackend:
             else:
                 comp, idx_comp = pool.get_csa_comp(layer.layer_id, comp_slots)
 
-            # Raw window.  Prefill concatenates this chunk's projection in front
-            # of the ring (each query needs its own p-2..p window); decode reads
-            # the ring alone.  ``raw_idx`` (prefill: absolute rows into the
-            # concatenation; decode: ``pos % ring``) points at the dependencies.
+            # Raw window.  Chunked prefill hands this request its own
+            # ``[history(ring) ; chunk view]`` slab so a query inside the chunk
+            # can read both the pre-chunk history (kept in the request's ring
+            # slot) and its own p-2..p window from the chunk; decode reads the
+            # ring alone.  ``raw_idx`` is slab-local (``-1`` past the causal cut).
             if batch.is_prefill:
-                raw_kv = prefill_raw_kv
+                raw_kv = _prefill_raw_slab(
+                    layer, pool, req_i, raw_chunk, prefix_len, length
+                )
                 raw_idx = None if raw_index is None else raw_index[req_i].raw_idx
             else:
                 raw_kv = GlmCsaAttnBackend.raw_window_for_sfa(
@@ -3650,10 +3717,8 @@ class GlmCsaAttnBackend:
                     # Local block ids already; no raw-window offset to undo.
                     sfa_comp_indices.append(comp_idx)
                 else:
-                    # ``layer.indexer`` offsets its compressed ids by the full
-                    # raw-window row count (the SFA raw window is one buffer --
-                    # chunk + ring for prefill, the ring for decode), so undo
-                    # exactly that offset.
+                    # ``layer.indexer`` offsets its compressed ids by this
+                    # request's slab row count, so undo exactly that offset.
                     raw_off = raw_kv.shape[0]
                     sfa_comp_indices.append(
                         torch.where(comp_idx >= 0, comp_idx - raw_off, comp_idx)
