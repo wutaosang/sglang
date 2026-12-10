@@ -1075,6 +1075,28 @@ class GlmCsaAttention(nn.Module):
             self._wo_a_fp32_cache = cache
         return cache
 
+    def _wo_a_native(self) -> torch.Tensor:
+        """``wo_a`` view in its native (bf16) dtype, cached across steps."""
+        cache = self._wo_a_fp32_cache
+        if cache is None or cache.device != self.wo_a.weight.device:
+            cache = self.wo_a.weight.view(
+                self.n_local_groups, self.o_lora_rank, self.per_group_dim
+            ).to(self.wo_a.weight.dtype)
+            self._wo_a_fp32_cache = cache
+        return cache
+
+    def _wo_a_einsum(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute ``einsum('lgd,grd->lgr', x, wo_a)``.
+
+        By default the einsum runs fully in native bf16, matching the reference
+        implementation (which does ``wo_a.to(out.dtype)``): the checkpoint stores
+        ``wo_a`` as BF16, so upcasting to fp32 only slows the GEMM down.
+        Set ``SGLANG_CSA_WOA_FP32=1`` to force the legacy fp32 upcast path.
+        """
+        if os.environ.get("SGLANG_CSA_WOA_FP32", "").strip().lower() in ("1",):
+            return torch.einsum("lgd,grd->lgr", x.float(), self._wo_a_fp32())
+        return torch.einsum("lgd,grd->lgr", x, self._wo_a_native())
+
     def _attn_sink_fp32(self) -> torch.Tensor:
         """fp32 contiguous ``attn_sink``, cached across steps.
 
@@ -1149,7 +1171,7 @@ class GlmCsaAttention(nn.Module):
         # Output projection (shared by the graph and eager paths).
         out = out.reshape(-1, self.n_local_heads * self.head_dim)
         out = out.view(-1, self.n_local_groups, self.per_group_dim)
-        out = torch.einsum("lgd,grd->lgr", out.float(), self._wo_a_fp32())
+        out = self._wo_a_einsum(out)
         out = out.to(hidden_states.dtype)
         out = out.reshape(-1, self.n_local_groups * self.o_lora_rank)
         out, _ = self.wo_b(out)
