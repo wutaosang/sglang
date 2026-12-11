@@ -341,6 +341,7 @@ class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
             from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
                 build_deep_gemm_mega_moe_weights,
                 deep_gemm_decode_enabled,
+                deep_gemm_unified_enabled,
             )
 
             if deep_gemm_decode_enabled():
@@ -349,6 +350,17 @@ class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
                 build_deep_gemm_mega_moe_weights(
                     layer, weight_prefix, weight.data, weight_scale.data
                 )
+                if deep_gemm_unified_enabled():
+                    # Both phases run the DeepGEMM mega kernel, so nothing reads
+                    # the CANN/NZ copy.  Free it instead of keeping a second
+                    # routed-expert slab resident in HBM.
+                    weight.data = weight.data.new_empty(0)
+                    weight_scale.data = weight_scale.data.new_empty(0)
+                    if weight_prefix == "w13" and hasattr(layer, "dispatcher"):
+                        layer.dispatcher.set_quant_config(
+                            dict(self.DISPATCHER_QUANT_CONFIG)
+                        )
+                    return
         weight.data, weight_scale.data = prepare_w4a8_mxfp_weight(
             weight.data, weight_scale.data
         )
