@@ -154,6 +154,18 @@ def _compressor_impl() -> str:
     return impl
 
 
+def _has_real_tokens(forward_batch) -> bool:
+    """Whether ``forward_batch`` carries at least one real request row.
+
+    DP attention pads every rank to the same batch shape, so a rank with no
+    real work arrives with an empty (``numel == 0``) ``seq_lens``.  Inner
+    attention backends reduce ``seq_lens`` (``.max()`` / sum) and raise on an
+    empty tensor, so metadata planning must be skipped for such a batch.
+    """
+    seq_lens = getattr(forward_batch, "seq_lens", None)
+    return seq_lens is not None and seq_lens.numel() > 0
+
+
 def _dcp_decode_enabled(forward_batch) -> bool:
     """Whether this batch should use the DCP attention path.
 
@@ -1268,6 +1280,17 @@ class _EagerBatch:
     is_decode: bool
     is_prefill: bool
 
+    @property
+    def is_target_verify(self) -> bool:
+        """TARGET_VERIFY: an extend-shaped batch of draft tokens.
+
+        It is neither plain prefill nor 1-token decode, but it walks the same
+        per-query raw window the prefill slab provides (one ring history row per
+        draft token), so the attention loop must not fall through to the
+        single-row decode ring.
+        """
+        return not self.is_prefill and not self.is_decode
+
 
 @dataclass
 class _EagerIndexMeta:
@@ -1370,9 +1393,29 @@ class GlmCsaAttnBackend:
     def init_forward_metadata(self, forward_batch) -> None:
         """Eager entry point — delegate to inner, then CSA prep (graph-gated)."""
         inner = self._inner
-        if inner is not None:
+        # DP attention pads every rank to the same batch shape; a rank with no
+        # real work arrives as an empty (numel == 0) ``seq_lens`` ghost batch.
+        # Inner backends reduce ``seq_lens`` (``.max()`` / sum), which raises on
+        # an empty tensor, so skip the inner plan for such a batch -- there is
+        # nothing to plan.
+        if inner is not None and _has_real_tokens(forward_batch):
             inner.init_forward_metadata(forward_batch)
         self._prepare_csa_metadata(forward_batch)
+
+    @property
+    def requires_prefill_metadata_replan(self) -> bool:
+        """Whether the eager runner must always call ``init_forward_metadata``.
+
+        CSA's eager prefill path reads per-forward metadata
+        (``_prefill_metadata``: raw-window indices, SFA ``cu_seqlens`` /
+        ``req_indices`` / block tables) that is only built here, in
+        ``init_forward_metadata``.  The generic eager runner skips that call for
+        a batch already marked ``forward_metadata_ready`` (e.g. the DP-attn
+        pre-plan) — fine for plain backends whose metadata is carried on the
+        batch, but fatal for CSA (the SFA prefill then has no raw indices).
+        Signal the runner to re-plan every extend.
+        """
+        return True
 
     def init_forward_metadata_out_graph(
         self, forward_batch, in_capture: bool = False
@@ -1424,6 +1467,10 @@ class GlmCsaAttnBackend:
         # only needs the 1D token positions.
         if positions.dim() > 1:
             positions = positions.reshape(-1)
+        # Empty (DP-padded) batch: nothing to plan, and the per-request
+        # builders would choke on an empty ``seq_lens`` / zero-length batch.
+        if not _has_real_tokens(forward_batch) or positions.numel() == 0:
+            return
         mode = forward_batch.forward_mode
         if mode.is_extend() and not mode.is_target_verify():
             self._prepare_prefill_metadata(forward_batch, positions)
@@ -1567,6 +1614,46 @@ class GlmCsaAttnBackend:
             GlmCsaAttnBackend._prefill_metadata = meta
         meta.update_prefill(forward_batch, positions, pool, ratio)
 
+    @classmethod
+    def ensure_prefill_metadata(cls, forward_batch, positions) -> None:
+        """Guarantee the prefill metadata is live for ``forward_batch``.
+
+        Normally :meth:`init_forward_metadata` builds it once per forward
+        before the layer loop.  Some eager paths hand the batch to the
+        attention forward with ``forward_metadata_ready`` already set (e.g. a
+        speculative/pre-plan mark) so the runner skips
+        ``init_forward_metadata`` *and* ``init_forward_metadata_in_graph``;
+        the first CSA layer would then read a stale/absent
+        ``_prefill_metadata`` and the SFA prefill path raises for the missing
+        raw-window indices.  Rebuild from the live batch here (host reads are
+        legal: this is the eager path, never inside capture) when the cached
+        metadata does not match.  Cheap no-op on the normal path.
+        """
+        mode = forward_batch.forward_mode
+        if not (mode.is_extend() and not mode.is_target_verify()):
+            return
+        meta = cls._prefill_metadata
+        if meta is not None and meta.is_prefill:
+            # ``bs`` / ``T`` are the cheap staleness keys; ``update_prefill``
+            # rewrites the per-forward fields either way.
+            try:
+                ok = meta.bs == forward_batch.batch_size and meta.T == (
+                    positions.reshape(-1).shape[0]
+                )
+            except Exception:
+                ok = False
+            if ok:
+                return
+        # Build (or refresh) a matching prefill metadata object.  Reuse the
+        # same helper ``init_forward_metadata`` uses so the layout contract is
+        # identical; ``cls`` is the concrete ``GlmCsaAttnBackend``.  Build
+        # through a throwaway instance so the class the static helpers read
+        # from is the one the layers consult.
+        inst = cls.__new__(cls)
+        object.__setattr__(inst, "_runner", None)
+        object.__setattr__(inst, "_inner", None)
+        inst._prepare_prefill_metadata(forward_batch, positions)
+
     # ------------------------------------------------------------------
     # raw-window gathers (eager path)
     # ------------------------------------------------------------------
@@ -1597,25 +1684,30 @@ class GlmCsaAttnBackend:
         ``[s, s+u)``.  All device ops, so it is graph-safe.
         """
         ring = pool.csa_ring_size
-        bs = int(start_pos_clean.numel())
+        # ``rp`` / ``start_pos_clean`` / ``seqused_clean`` arrive as 1-D ``[B]``.
+        # Make the per-request axis explicitly 2-D so ``[B] + [ring]`` does not
+        # collapse to ``[ring]`` when ``B == 1`` (the old code then tried to
+        # ``expand`` a ``[1, 1]`` tensor to ``[ring]``).
+        sp = start_pos_clean.reshape(-1, 1)            # [B, 1]
+        su = seqused_clean.reshape(-1, 1)              # [B, 1]
+        off = torch.arange(ring, device=rp.device)     # [ring]
         # ``[B, ring]`` positions = last ``ring_size`` of each request's span.
         # start_pos_clean / seqused_clean are ghost-zeroed, so ghosts stay inert.
-        off = torch.arange(ring, device=rp.device)
-        last = start_pos_clean + seqused_clean - ring + off          # [B, ring]
-        valid = (off[None, :] < seqused_clean[:, None]) & (seqused_clean[:, None] > 0)
+        last = sp + su - ring + off[None, :]                       # [B, ring]
+        valid = (off[None, :] < su) & (su > 0)                     # [B, ring]
         last = last.clamp(min=0)
         # Read address (csa_state, bank-indexed) and write address (raw_kv_ring,
         # batch-indexed) share ``pos % ring`` but differ in the row factor.
-        rp_b = rp.to(torch.long)[:, None].expand_as(last)
+        rp_b = rp.to(torch.long).reshape(-1, 1).expand_as(last)     # [B, ring]
         state_loc = rp_b * ring + last % ring
-        batch_row = torch.arange(bs, device=rp.device, dtype=torch.long)
+        batch_row = torch.arange(sp.shape[0], device=rp.device, dtype=torch.long)
         raw_loc = batch_row[:, None] * ring + last % ring
         # Ghost / pad lanes redirect their *read* to bank 0 row 0 (harmless) and
         # their write to the last batch row (overwritten every forward, never a
         # live window for more requests than fit).
         state_loc = torch.where(valid, state_loc, torch.zeros_like(state_loc))
         raw_loc = torch.where(
-            valid, raw_loc, torch.full_like(raw_loc, (bs - 1) * ring)
+            valid, raw_loc, torch.full_like(raw_loc, (sp.shape[0] - 1) * ring)
         )
         state_rows = pool.csa_state[pool.csa_index(layer.layer_id)][
             state_loc
@@ -1678,10 +1770,12 @@ class GlmCsaAttnBackend:
 
     @staticmethod
     def _decode_raw_idx(layer, pool, positions: torch.Tensor) -> torch.Tensor:
-        """Relative ring window indices for one request's decode queries.
+        """Relative ring window indices for one request's decode / verify queries.
 
         ``raw_idx[q, j] = (window_start_q + j) % ring_size`` (``-1`` past the
-        causal cut), matching the compressor's ``aj % W_ring``.  Returns
+        causal cut), matching the compressor's ``aj % W_ring``.  ``positions``
+        is per query token, so this covers a whole target-verify span (``dn``
+        draft tokens per request), not just the single decode token.  Returns
         ``[L, raw_width]`` int32.
         """
         ratio = layer.compress_ratio
@@ -2106,9 +2200,15 @@ class GlmCsaAttnBackend:
             # Eager / prefill: host reads are fine here (never captured).
             lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)
             max_q = int(lengths.max()) if lengths.numel() else 1
-            # A prefill chunk of <= 6 tokens per request still uses the prefill
-            # kernel: it must emit ``kv_raw`` for the SFA raw window, which only
-            # the prefill launch does (``want_main_raw``).
+            # Eager prefill / chunked prefill: the prefill kernel emits
+            # ``kv_raw`` for the SFA raw window (``want_main_raw``), which only
+            # the prefill launch does.
+            #
+            # NOTE: eager target-verify never reaches this branch -- it always
+            # carries ``comp_meta`` (``_eager_compress`` builds it) and takes the
+            # decode kernel below (``dn <= _DECODE_MAX_Q``), exactly like the
+            # graph path.  The decode kernel writes the verify raw window
+            # straight into ``raw_kv_ring`` instead of emitting ``kv_raw``.
             is_decode = False
             graph_n_tokens = None
         try:
@@ -2386,7 +2486,11 @@ class GlmCsaAttnBackend:
                 (comp_block_idx,), mx_quant_rows(idx_comp, pool.csa_mx_block)
             )
         else:
-            idx_cache.index_put_((comp_block_idx,), idx_comp)
+            # bf16 key cache: ``lightning_indexer`` takes a bf16 ``key`` (the
+            # MXFP8 132B layout is only read by ``mxfp8_mqa``).  ``compressor_v2``
+            # dequantises MXFP8 weights to bf16, so its output is already bf16;
+            # anything else is cast so the cache dtype always matches the scorer.
+            idx_cache.index_put_((comp_block_idx,), idx_comp.to(idx_cache.dtype))
 
     @staticmethod
     def _mxfp8_scratch(meta, block_table: torch.Tensor, rows: int):
@@ -2762,6 +2866,11 @@ class GlmCsaAttnBackend:
         Returns ``[T, n_local_heads, head_dim]`` (before the output
         projection, which the model layer runs).
         """
+        # The eager path assumes a live prefill metadata object (built once per
+        # forward before the layer loop).  A batch that arrives already marked
+        # ``forward_metadata_ready`` skips that prep; rebuild here so the
+        # first CSA layer never sees stale/absent raw-window indices.
+        GlmCsaAttnBackend.ensure_prefill_metadata(forward_batch, positions)
         req_to_token = get_req_to_token_pool().req_to_token
         batch = GlmCsaAttnBackend._eager_batch_layout(forward_batch, x)
 
@@ -2771,6 +2880,16 @@ class GlmCsaAttnBackend:
         # ring does not hold, so the prefill SFA gets ``[raw_chunk ; ring]``; the
         # chunk projection comes from the tilelang launch (``kv_raw``) or is
         # projected here for ``compressor_v2`` / ``eager``.
+        _dbg = os.environ.get("SGLANG_GLM_CSA_DEBUG_FORWARD")
+        if _dbg:
+            import datetime
+            with open("/tmp/csa_forward_trace.log", "a") as _f:
+                _f.write(
+                    f"{datetime.datetime.now().isoformat()} pid={os.getpid()} "
+                    f"mode={forward_batch.forward_mode} bs={batch.batch_size} "
+                    f"seq_lens={batch.seq_lens} lens={batch.lens} "
+                    f"x={tuple(x.shape)} q={tuple(q.shape)}\n"
+                )
         emitted_raw = GlmCsaAttnBackend._eager_compress(
             layer, x, pool, req_to_token, batch
         )
@@ -2811,7 +2930,7 @@ class GlmCsaAttnBackend:
             )
         else:
             prefill_sfa = sfa_prefill_available()
-        use_sfa = (sfa_available() and batch.is_decode) or (
+        use_sfa = (sfa_available() and (batch.is_decode or batch.is_target_verify)) or (
             prefill_sfa
             and batch.is_prefill
             and not get_parallel().dcp_enabled
@@ -2843,6 +2962,18 @@ class GlmCsaAttnBackend:
         comp_idx_all, idx_is_local = GlmCsaAttnBackend._eager_batched_indexer(
             layer, x, q_lora, positions, batch, meta
         )
+        if os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG") and batch.is_target_verify:
+            import datetime as _dt
+            with open("/tmp/csa_verify_dbg.log", "a") as _f:
+                _f.write(
+                    f"{_dt.datetime.now().isoformat()} pid={os.getpid()} "
+                    f"L{layer.layer_id} verify bs={batch.batch_size} "
+                    f"lens={batch.lens} seq_lens={batch.seq_lens} "
+                    f"q={tuple(q.shape)} x={tuple(x.shape)} "
+                    f"use_sfa={use_sfa} has_ghost={has_ghost} dcp={dcp_decode} "
+                    f"total_real={meta.total_real} "
+                    f"pos=[{', '.join(str(int(p)) for p in positions[:12])}]\n"
+                )
         return GlmCsaAttnBackend._eager_attention(
             layer,
             q,
@@ -2946,6 +3077,19 @@ class GlmCsaAttnBackend:
             lens_t = torch.full(
                 (batch_size,), draft_n, dtype=torch.int32, device=x.device
             )
+            if os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG"):
+                import datetime as _dt
+
+                ext = getattr(forward_batch, "extend_seq_lens_cpu", None)
+                with open("/tmp/csa_layout_dbg.log", "a") as _f:
+                    _f.write(
+                        f"{_dt.datetime.now().isoformat()} pid={os.getpid()} "
+                        f"LAYOUT verify bs={batch_size} "
+                        f"raw_seq_lens={seq_lens} "
+                        f"extend_seq_lens_cpu={None if ext is None else list(map(int, ext))} "
+                        f"draft_n={draft_n} "
+                        f"raw_seq_lens_t={forward_batch.seq_lens.tolist()}\n"
+                    )
             seq_lens = [int(v) + draft_n for v in seq_lens]
             seq_lens_t = seq_lens_t + draft_n
         else:
@@ -3089,18 +3233,25 @@ class GlmCsaAttnBackend:
             if (layer.indexer.use_npu_indexer() or pool.csa_indexer_p128)
             else None
         )
+        # A target-verify batch is an extend-shaped run of draft tokens: it
+        # needs the same per-request page tables (its history is the request's
+        # pre-verify cache) as a prefill, so treat it as one here.
+        extend_like = batch.is_prefill or batch.is_target_verify
         batched = (
-            batch.is_prefill
+            extend_like
             and key_view is not None
             and not layer.indexer.use_indexer_opentile()
         )
-        batched_opentile = batch.is_prefill and layer.indexer.use_indexer_opentile()
+        batched_opentile = extend_like and layer.indexer.use_indexer_opentile()
 
         # Prefill reuses the per-request gathers ``update_prefill`` already did
         # (same req_to_token / reqs / seq_lens inputs, so the results match).
+        # TARGET_VERIFY has no such metadata -- it walks the per-request fallback
+        # below, which derives every block id from ``seq_lens``.
         glm_meta = GlmCsaAttnBackend._prefill_metadata
         use_meta = (
-            glm_meta is not None
+            batch.is_prefill
+            and glm_meta is not None
             and glm_meta.is_prefill
             and glm_meta.bs == batch.batch_size
             and glm_meta.T == sum(batch.lens)
@@ -3172,11 +3323,36 @@ class GlmCsaAttnBackend:
         # Request-level page table + per-row request index for the MXFP8 MQA
         # operator.  Padded page columns / the ghost-dropped request order come
         # from the per-forward metadata when available.
+        #
+        # When the metadata is absent or stale (``use_meta`` False -- e.g. a
+        # chunked/continued prefill whose ``T`` no longer matches the
+        # per-forward ts``bs``/``T``), build them here from the per-request page
+        # tables already resolved above.  Returning ``None`` would drop the
+        # MXFP8 branch and hand the uint8 132B-row cache to the bf16
+        # ``lightning_indexer``, which rejects it (aclnnLightningIndexer 161002).
         block_table_real = None
         row_request = None
-        if key_view is not None and use_meta and glm_meta.block_table_real is not None:
-            block_table_real = glm_meta.block_table_real
-            row_request = glm_meta.row_request[: offset]
+        if key_view is not None:
+            if use_meta and glm_meta.block_table_real is not None:
+                block_table_real = glm_meta.block_table_real
+                row_request = glm_meta.row_request[: offset]
+            elif indexer_p128_enabled() and real_reqs:
+                # Ghost-dropped request order, right-padded with page 0 (a valid
+                # page no ``visible`` ever reaches), matching the metadata path.
+                real_pages_list = [pages[i] for i in real_reqs]
+                block_table_real = torch.nn.utils.rnn.pad_sequence(
+                    real_pages_list, batch_first=True, padding_value=0
+                ).to(torch.int32)
+                row_request = torch.repeat_interleave(
+                    torch.arange(
+                        len(real_reqs), dtype=torch.int32, device=device
+                    ),
+                    torch.tensor(
+                        [batch.lens[i] for i in real_reqs],
+                        dtype=torch.int64,
+                        device=device,
+                    ),
+                )[: offset]
 
         return _EagerIndexMeta(
             comp_slots=comp_slots,
@@ -3218,8 +3394,22 @@ class GlmCsaAttnBackend:
             # The request-level table + per-row request id let one launch cover
             # every request; columns are request-relative block ids, so the rows
             # are ``idx_is_local`` (the attention loop must not add a raw offset).
+            #
+            # The dispatch must follow the *cache layout*, not just the env
+            # switch: ``SGLANG_GLM_CSA_INDEXER_P128`` decides how the key cache
+            # is stored, and with ``--kv-cache-dtype mxfp8`` it stays on (uint8
+            # 132B rows) even when the env asks for the bf16 layout.  Selecting
+            # ``mxfp8_mqa`` only by the env flag would hand a uint8 cache to the
+            # bf16 ``lightning_indexer`` (aclnnLightningIndexer 161002: key
+            # DT_UINT8 vs the required DT_BFLOAT16).  Gate on the cache dtype
+            # too and fall through to ``forward_npu_batched`` when it is bf16.
+            mx_key_cache = (
+                meta.key_view is not None
+                and meta.key_view.dtype == torch.uint8
+            )
             if (
                 indexer_p128_enabled()
+                and mx_key_cache
                 and meta.block_table_real is not None
                 and meta.row_request is not None
             ):
@@ -3484,18 +3674,61 @@ class GlmCsaAttnBackend:
         # SFA input lists: the layer-independent parts (lens / block ids /
         # raw-window indices) come from the metadata; only this layer's raw_kv
         # and comp_idx are appended in the loop.
+        #
+        # Prefill reads ``raw_prefill`` from the per-forward ``_prefill_metadata``
+        # (built by ``prepare_graph_metadata`` / ``_prepare_prefill_metadata``).
+        # Decode does NOT: its raw window is the per-request ring, and each
+        # query's dependency is computed inline by ``_decode_raw_idx`` inside the
+        # loop below.  Requiring ``raw_prefill`` for decode made the eager path
+        # depend on a *previous* prefill having populated the class-level
+        # ``_prefill_metadata`` singleton; a decode that arrives without a
+        # matching prior prefill (e.g. the eager decode of the first request, or
+        # a batch whose ``bs`` / ``T`` differ) then raised here.  Keep the
+        # prefill requirement, drop it for decode.
+        #
+        # TARGET_VERIFY reads its raw window from the per-request ring right
+        # below (``raw_window_for_sfa``), exactly like decode, and derives its
+        # window indices from ``tilelang_raw_idx``; it must not fall through to
+        # the single-row decode ring.
         sfa_raw_windows = []
         sfa_comp_indices = []
+        # TARGET_VERIFY runs ``dn`` draft tokens per request.  The SFA operator
+        # is built around "one query row per batch entry": ``cu_seqlens`` gives
+        # each entry's query count, ``raw_window`` is ``[num_entries, ring,
+        # row]`` and ``raw_idx`` is indexed per query row.  Handing it a
+        # request with ``dn`` rows while passing one ring slab per *request*
+        # left the operator reading a single slab for all ``dn`` rows and it
+        # produced zeros.  Splitting a verify request into ``dn`` one-row
+        # entries keeps every slab/index pair aligned (each draft token reads
+        # the same ring with its own ``(window_start + j) % ring`` lanes), so
+        # verify takes the fused SFA path exactly like decode.
+        verify_rows = use_sfa and batch.is_target_verify
         if use_sfa:
             real_reqs = meta.real_reqs
-            sfa_lens = [batch.lens[i] for i in real_reqs]
-            sfa_block_tables = [meta.block_ids[i] for i in real_reqs]
-            if raw_index is None:
-                raise RuntimeError(
-                    "GLM-CSA prefill SFA needs the per-request raw-window indices; "
-                    "prepare_graph_metadata must have built them (raw_prefill)."
-                )
-            sfa_raw_indices = [raw_index[i].raw_idx for i in real_reqs]
+            if verify_rows:
+                sfa_lens = []
+                sfa_block_tables = []
+                for req_i in real_reqs:
+                    for _ in range(int(batch.lens[req_i])):
+                        sfa_lens.append(1)
+                        sfa_block_tables.append(meta.block_ids[req_i])
+            else:
+                sfa_lens = [batch.lens[i] for i in real_reqs]
+                sfa_block_tables = [meta.block_ids[i] for i in real_reqs]
+            if batch.is_prefill:
+                if raw_index is None:
+                    raise RuntimeError(
+                        "GLM-CSA prefill SFA needs the per-request raw-window "
+                        "indices; prepare_graph_metadata must have built them "
+                        "(raw_prefill)."
+                    )
+                sfa_raw_indices = [raw_index[i].raw_idx for i in real_reqs]
+            elif verify_rows:
+                # Filled per query row in the loop below.
+                sfa_raw_indices = [None] * sum(sfa_lens)
+            else:
+                # Decode / TARGET_VERIFY: filled in the loop below.
+                sfa_raw_indices = [None] * len(real_reqs)
         else:
             sfa_lens = []
             sfa_block_tables = []
@@ -3549,10 +3782,39 @@ class GlmCsaAttnBackend:
                 )
                 raw_idx = None if raw_index is None else raw_index[req_i].raw_idx
             else:
+                # Decode AND target-verify read the raw window from the
+                # per-request ``raw_kv_ring``: the compressor (tilelang decode
+                # kernel / compressor_v2's ``_refresh_raw_kv_ring_from_state``)
+                # has just written this batch's newest ``ring_size`` rows there,
+                # and both backends address them the same way.  Verify runs
+                # ``dn`` draft tokens per request, so the indices are computed
+                # from the whole ``pos_i`` span -- every draft token gets its
+                # own ``(window_start + j) % ring_size`` window.
                 raw_kv = GlmCsaAttnBackend.raw_window_for_sfa(
                     layer, pool, batch.batch_size
                 )[req_i]
                 raw_idx = GlmCsaAttnBackend._decode_raw_idx(layer, pool, pos_i)
+                if (
+                    os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG")
+                    and batch.is_target_verify
+                    and layer.layer_id == 3
+                ):
+                    import datetime as _dt
+                    rk = raw_kv
+                    # uint8 packed rows: sum over each ring row tells zero vs live.
+                    row_sum = rk.reshape(rk.shape[0], -1).sum(dim=1).tolist()
+                    nonzero = [
+                        int((rk[i] != 0).any()) for i in range(rk.shape[0])
+                    ]
+                    with open("/tmp/csa_ring.log", "a") as _f:
+                        _f.write(
+                            f"{_dt.datetime.now().isoformat()} "
+                            f"impl={_compressor_impl()} L{layer.layer_id} "
+                            f"ring={rk.shape[0]} pos={pos_i.tolist()} "
+                            f"raw_idx={raw_idx.tolist()} "
+                            f"row_nonzero={nonzero} "
+                            f"row_sum={row_sum}\n"
+                        )
 
             if idx_is_local[req_i]:
                 # Already relative to this request's block table.
@@ -3631,6 +3893,20 @@ class GlmCsaAttnBackend:
                     )
                     comp_idx_has_raw_offset = True
 
+            if os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG") and batch.is_target_verify:
+                import datetime as _dt
+                with open("/tmp/csa_verify_raw.log", "a") as _f:
+                    _f.write(
+                        f"{_dt.datetime.now().isoformat()} L{layer.layer_id} "
+                        f"req={req_i} ring={pool.csa_ring_size} nblk={nblk} "
+                        f"raw_kv={tuple(raw_kv.shape)} {raw_kv.dtype} "
+                        f"pos={pos_i.tolist()} raw_idx={raw_idx.tolist()} "
+                        f"raw_off={comp_idx_has_raw_offset} "
+                        f"comp={tuple(comp_idx.shape) if comp_idx is not None else None} "
+                        f"c0={comp_idx[0].tolist() if comp_idx is not None and comp_idx.numel() else None} "
+                        f"idx_local={idx_is_local[req_i]}\n"
+                    )
+
             if dcp_decode:
                 raw_len = raw_kv.shape[0]
                 # The comp cache holds only this rank's page-interleaved shard,
@@ -3708,6 +3984,26 @@ class GlmCsaAttnBackend:
                 out_r[offset:end] = out_i
                 lse_r[offset:end] = lse_i
             elif use_sfa:
+                if verify_rows:
+                    # One SFA entry per draft token: the same ring slab and the
+                    # same block table, with that token's own ``raw_idx`` row.
+                    # ``comp_idx`` rows are per query token already, so slice
+                    # the matching row instead of duplicating the whole tensor.
+                    comp_i_local = (
+                        comp_idx
+                        if idx_is_local[req_i]
+                        else torch.where(
+                            comp_idx >= 0,
+                            comp_idx - raw_kv.shape[0],
+                            comp_idx,
+                        )
+                    )
+                    for r in range(length):
+                        sfa_raw_windows.append(raw_kv)
+                        sfa_raw_indices[sfa_k] = raw_idx[r : r + 1]
+                        sfa_comp_indices.append(comp_i_local[r : r + 1])
+                        sfa_k += 1
+                    continue
                 sfa_raw_windows.append(raw_kv)
                 # ``sfa_lens`` / ``sfa_block_tables`` are prebuilt from the
                 # metadata; only the layer-dependent pieces are appended here.
@@ -3783,7 +4079,7 @@ class GlmCsaAttnBackend:
                 lens=sfa_lens,
                 softmax_scale=layer.softmax_scale,
                 attn_sink=_local_attn_sink(layer),
-                decode=batch.is_decode,
+                decode=batch.is_decode or batch.is_target_verify,
                 lens_t=None if sfa_meta is None else sfa_meta.sfa_lens_t,
                 cu_seqlens=(
                     None if sfa_meta is None else sfa_meta.sfa_cu_seqlens
@@ -3811,6 +4107,27 @@ class GlmCsaAttnBackend:
                 ),
                 bufs=None if sfa_meta is None else sfa_meta.sfa_bufs,
             )
+            if os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG") and batch.is_target_verify:
+                import datetime as _dt
+
+                with open("/tmp/csa_sfaout.log", "a") as _f:
+                    try:
+                        _o = sfa_out.float()
+                        _abs = _o.abs()
+                        _f.write(
+                            f"{_dt.datetime.now().isoformat()} pid={os.getpid()} "
+                            f"L{layer.layer_id} impl={_compressor_impl()} "
+                            f"out={tuple(sfa_out.shape)} "
+                            f"absmax={float(_abs.max()):.6g} "
+                            f"absmean={float(_abs.mean()):.6g} "
+                            f"nz={int((_o != 0).sum())}/{_o.numel()} "
+                            f"lens={sfa_lens} "
+                            f"raw_windows={len(sfa_raw_windows)} "
+                            f"raw_idx0={None if sfa_raw_indices[0] is None else sfa_raw_indices[0].tolist()} "
+                            f"comp_idx0={None if not sfa_comp_indices else sfa_comp_indices[0].tolist()}\n"
+                        )
+                    except Exception as _e:  # noqa: BLE001
+                        _f.write(f"ERR {_e}\n")
             if has_ghost:
                 out[: meta.total_real] = sfa_out
             else:
@@ -3835,6 +4152,32 @@ class GlmCsaAttnBackend:
         Returns ``[T, n_local_heads, head_dim]`` (the model layer runs the
         output projection on the result).
         """
+        try:
+            return GlmCsaAttnBackend._forward_impl(
+                layer, q, x, q_lora, positions, forward_batch, pool
+            )
+        except BaseException:
+            import os as _os
+            if _os.environ.get("SGLANG_GLM_CSA_DEBUG_FORWARD"):
+                import datetime, traceback
+                with open("/tmp/csa_forward_exc.log", "a") as _f:
+                    _f.write(
+                        f"{datetime.datetime.now().isoformat()} pid={_os.getpid()} "
+                        f"mode={forward_batch.forward_mode} bs={forward_batch.batch_size}\n"
+                        + traceback.format_exc() + "\n"
+                    )
+            raise
+
+    @staticmethod
+    def _forward_impl(
+        layer,
+        q: torch.Tensor,           # [T, H, D] projected + rms-normed
+        x: torch.Tensor,           # [T, hidden]
+        q_lora: torch.Tensor,      # [T, lora]
+        positions: torch.Tensor,   # [T]
+        forward_batch,
+        pool: "GlmCsaTokenToKVPool",
+    ) -> torch.Tensor:
         dcp_decode = _dcp_decode_enabled(forward_batch)
         # DCP decode only runs on the fused SFA op (it needs the sink-free
         # partial + LSE), so its gate is ``sfa_dcp_ready()`` — the same

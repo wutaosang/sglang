@@ -205,8 +205,17 @@ class GlmCsaCompressor(nn.Module):
         self._bf16_ready = True
 
     def op_weights(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        """bf16 ``[coff*D, H]`` weights consumed by ``compressor_v2``."""
-        # self._ensure_bf16_weights()
+        """bf16 ``[coff*D, H]`` weights consumed by ``compressor_v2``.
+
+        ``compressor_v2`` only accepts BF16 weights/inputs, while an MXFP8
+        checkpoint stores ``wkv`` / ``wgate`` as E4M3 + UE8M0.  Dequantise the
+        stored fp8 weights to BF16 (once, lazily) *only* for that backend; the
+        tilelang path consumes the original fp8 weights + scales directly and
+        must not be touched.
+        """
+        impl = os.environ.get("SGLANG_GLM_CSA_COMPRESSOR_IMPL", "compressor_v2")
+        if impl == "compressor_v2":
+            self._ensure_bf16_weights()
         return self.wkv.weight, self.wgate.weight
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1163,6 +1172,7 @@ class GlmCsaAttention(nn.Module):
         out = GlmCsaAttnBackend.forward(
             self, q, x, q_lora, positions, forward_batch, pool
         )
+        _attn_pre = out
 
         # Output projection (shared by the graph and eager paths).
         out = out.reshape(-1, self.n_local_heads * self.head_dim)
@@ -1171,4 +1181,33 @@ class GlmCsaAttention(nn.Module):
         out = out.to(hidden_states.dtype)
         out = out.reshape(-1, self.n_local_groups * self.o_lora_rank)
         out, _ = self.wo_b(out)
+        if (
+            os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG")
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            import datetime as _dt
+
+            try:
+                def _st(t):
+                    if t is None:
+                        return "none"
+                    f = t.float()
+                    nn = int(torch.isnan(f).sum())
+                    return (
+                        f"{tuple(t.shape)} nan={nn} "
+                        f"absmax={float(f.abs().max()):.4g} "
+                        f"absmean={float(f.abs().mean()):.4g}"
+                    )
+
+                with open("/tmp/csa_nan.log", "a") as _f:
+                    _f.write(
+                        f"{_dt.datetime.now().isoformat()} pid={os.getpid()} "
+                        f"NAN layer={getattr(self, 'layer_id', '?')} "
+                        f"x[{_st(hidden_states)}] q[{_st(q)}] "
+                        f"attnout[{_st(_attn_pre)}] int[...] "
+                        f"wo_b_out[{_st(out)}]\n"
+                    )
+            except Exception as _e:  # noqa: BLE001
+                with open("/tmp/csa_nan.log", "a") as _f:
+                    _f.write(f"ERR {_e}\n")
         return out

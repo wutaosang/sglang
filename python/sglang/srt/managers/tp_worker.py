@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
@@ -740,6 +741,28 @@ class TpModelWorker(BaseTpWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
             )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
+            if os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG") and is_verify:
+                import datetime as _dt
+
+                try:
+                    _lg = logits_output.next_token_logits
+                    _l = _lg.float()
+                    _idx = _l.argmax(dim=-1)
+                    _top = _l.max(dim=-1).values
+                    with open("/tmp/csa_logits.log", "a") as _f:
+                        _f.write(
+                            f"{_dt.datetime.now().isoformat()} pid={os.getpid()} "
+                            f"VERIFYLOGITS mode={forward_batch.forward_mode} "
+                            f"shape={tuple(_lg.shape)} "
+                            f"argmax={_idx.tolist()[:12]} "
+                            f"max={[round(float(v), 3) for v in _top[:12]]} "
+                            f"absmean={float(_l.abs().mean()):.6g} "
+                            f"nan={int(torch.isnan(_l).sum())} "
+                            f"inf={int(torch.isinf(_l).sum())}\n"
+                        )
+                except Exception as _e:  # noqa: BLE001
+                    with open("/tmp/csa_logits.log", "a") as _f:
+                        _f.write(f"ERR {_e}\n")
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
                     drop_folded_rows,

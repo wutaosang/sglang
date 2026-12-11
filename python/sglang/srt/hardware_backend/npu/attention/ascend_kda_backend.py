@@ -437,6 +437,16 @@ class AscendKDAAttnBackend(KDAAttnBackend):
     ):
         """Run Ascend prefill without changing the shared KDA backend."""
         assert isinstance(mixed_qkv, torch.Tensor)
+        # Empty (DP-padded) batch: no verify/extend tokens to process.  Return
+        # the ``[1, T, num_v_heads, head_v_dim]`` shape
+        # ``RadixLinearAttention.forward`` expects instead of feeding a 0-row
+        # tensor to the conv/SSM kernels (which reject empty input).  Zeros, not
+        # empty: the row is padded/broadcast through the downstream DP-MoE
+        # collectives, where uninitialised memory would poison the other ranks.
+        if mixed_qkv.shape[0] == 0:
+            return mixed_qkv.new_zeros(
+                (1, 0, layer.num_v_heads, layer.head_v_dim)
+            )
         if forward_batch.forward_mode.is_target_verify():
             return self._forward_target_verify(layer, forward_batch, mixed_qkv, a, b)
 
@@ -614,6 +624,16 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         draft_token_num = forward_batch.spec_info.draft_token_num
         batch_size = query_start_loc.shape[0] - 1
         num_dense_tokens = batch_size * draft_token_num
+        # DP attention pads every rank to the same batch shape, so a rank with
+        # no real work arrives here with ``query_start_loc == [0]`` -> batch_size
+        # 0 and zero dense tokens.  The dense ``view(batch_size, draft_token_num,
+        # -1)`` and every kernel below need at least one token, so return the
+        # empty output (the ``[1, T, num_v_heads, head_v_dim]`` shape
+        # ``RadixLinearAttention.forward`` expects) without touching the kernels.
+        if num_dense_tokens == 0:
+            return mixed_qkv.new_zeros(
+                (1, seq_len, layer.num_v_heads, layer.head_v_dim)
+            )
         ragged_layout = forward_batch.ragged_verify_layout
         if ragged_layout is None and seq_len == num_dense_tokens:
             dense_token_indices = None

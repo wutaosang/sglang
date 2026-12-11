@@ -318,7 +318,28 @@ def _mxfp8_weight(linear) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
 
 
 def _bf16_weight(linear) -> torch.Tensor:
-    return linear.weight.detach().to(torch.bfloat16).contiguous()
+    # A W8A8_MXFP8 checkpoint stores ``weight`` as E4M3 with a UE8M0 per-32-K
+    # ``weight_scale_inv``.  A bare ``.to(bfloat16)`` would keep the fp8 bit
+    # patterns and DROP the scale -> garbage.  Dequantise exactly when the weight
+    # is fp8; otherwise pass the (already bf16) weight through unchanged.
+    w = linear.weight
+    if w.dtype == torch.float8_e4m3fn:
+        mxfp = _mxfp8_weight(linear)
+        if mxfp is not None:
+            wq, s = mxfp  # [N, K] fp8, [N, K/32] uint8 UE8M0
+            n, k = wq.shape
+            ng = k // MX_BLOCK
+            scale = torch.pow(
+                torch.tensor(2.0, device=wq.device),
+                (s.to(torch.int32) - 127).float(),
+            ).unsqueeze(-1)  # [N, ng, 1]
+            deq = (
+                wq.to(torch.float32).reshape(n, ng, MX_BLOCK) * scale
+            ).reshape(n, k)
+            return deq.to(torch.bfloat16).contiguous()
+        # fp8 weight without an analogue scale: fall back to a plain cast (caller
+        # is responsible for the checkpoint contract).
+    return w.detach().to(torch.bfloat16).contiguous()
 
 
 def _norm_weight(comp) -> torch.Tensor:

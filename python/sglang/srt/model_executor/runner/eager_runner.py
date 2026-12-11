@@ -260,6 +260,25 @@ class EagerRunner(BaseRunner):
         pp_proxy_tensors=None,
         mixed_as_extend: bool = False,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
+        import os as _os
+        if _os.environ.get("SGLANG_GLM_CSA_DEBUG_FORWARD"):
+            import datetime, torch as _t
+            try:
+                _seq = forward_batch.seq_lens.tolist() if hasattr(forward_batch.seq_lens, "tolist") else None
+            except Exception:
+                _seq = None
+            try:
+                _ext = forward_batch.extend_seq_lens.tolist() if forward_batch.extend_seq_lens is not None else None
+            except Exception:
+                _ext = None
+            with open("/tmp/eager_extend_trace.log", "a") as _f:
+                _f.write(
+                    f"{datetime.datetime.now().isoformat()} pid={_os.getpid()} "
+                    f"mode={forward_batch.forward_mode} bs={forward_batch.batch_size} "
+                    f"seq_lens={_seq} extend_seq_lens={_ext} "
+                    f"new_init={forward_batch.needs_forward_metadata_init()} "
+                    f"ready={getattr(forward_batch,'forward_metadata_ready',None)}\n"
+                )
         model_runner = self.model_runner
         kwargs = model_runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
 
@@ -277,10 +296,36 @@ class EagerRunner(BaseRunner):
         # no static metadata load to fill the gap.  Re-plan target verify from
         # the final batch every time; eager metadata is intentionally derived
         # directly from the live ``spec_info`` tensors.
+        #
+        # DP attention pads every rank to the same batch shape, so a rank with
+        # no real work arrives with an EMPTY ``seq_lens`` (numel == 0) — a
+        # ghost/all-idle batch.  Inner backends do ``seq_lens.max()`` /
+        # ``seq_lens_sum``-style reductions that need at least one element, so
+        # the micro-batch must never be re-planned when it is empty; there is
+        # nothing to plan anyway.
+        _empty_batch = (
+            forward_batch.seq_lens is None
+            or forward_batch.seq_lens.numel() == 0
+        )
         if (
             forward_batch.needs_forward_metadata_init()
             or cp_active
             or forward_batch.forward_mode.is_target_verify()
+            # GLM-CSA: the lean CSA backend plans its own per-forward metadata
+            # (prefill raw-window indices + SFA tensors) inside
+            # ``init_forward_metadata``.  A batch that arrives already marked
+            # ``forward_metadata_ready`` (e.g. a DP-attn pre-plan) would skip the
+            # planner entirely and the first CSA layer would read stale/absent
+            # ``_prefill_metadata``.  Re-plan whenever the CSA backend owns the
+            # metadata, but never for an empty (padded) batch.
+            or (
+                not _empty_batch
+                and getattr(
+                    model_runner.attn_backend,
+                    "requires_prefill_metadata_replan",
+                    False,
+                )
+            )
         ):
             if (
                 get_parallel().attn_dcp_size > 1
