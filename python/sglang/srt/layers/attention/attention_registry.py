@@ -638,18 +638,6 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     runner, KDAAttnBackend
                 )
         elif glm5_next_config(runner.model_config) is not None:
-            # When the model has CSA full-attention layers, wrap the resolved
-            # full_attn_backend so the framework's standard init_forward_metadata
-            # lifecycle (out_graph + in_graph) also drives CSA's per-forward
-            # graph-metadata prep.  The wrapper delegates every non-CSA method
-            # to the inner backend, so MLA full-attention layers (if any) and
-            # the framework's generic backend queries keep working unchanged.
-            if getattr(cfg, "is_csa", False):
-                from sglang.srt.layers.attention.glm_csa_backend import (
-                    GlmCsaAttnBackend,
-                )
-
-                full_attn_backend = GlmCsaAttnBackend(runner, full_attn_backend)
             if _is_npu:
                 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
                     AscendKDAAttnBackend,

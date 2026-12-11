@@ -35,7 +35,6 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     DEFAULT_MX_BLOCK,
     indexer_p128_enabled,
-    mx_dequant_rows,
     mx_quant_rows,
     mx_row_width,
 )
@@ -85,8 +84,7 @@ def indexer_block_size(page_size: int, ratio: int) -> int:
             f"GLM-CSA's NPU indexer needs at least {INDEXER_MIN_BLOCK} compressed "
             f"blocks per key page; page_size={page_size} with ratio={ratio} gives "
             f"{blocks_per_page}. Raise --page-size to at least "
-            f"{INDEXER_MIN_BLOCK * ratio}, or set "
-            "SGLANG_GLM_CSA_INDEXER_IMPL=eager to use the eager top-k."
+            f"{INDEXER_MIN_BLOCK * ratio}."
         )
     if blocks_per_page > INDEXER_MAX_BLOCK:
         raise ValueError(
@@ -405,12 +403,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # extra row is the dummy target for masked scatter writes, and the
             # count is padded up to a whole number of indexer key pages so
             # ``indexer_key_view`` can reshape the buffer without a copy.
-            try:
-                block = indexer_block_size(self.csa_page_size, self.csa_ratio)
-            except ValueError:
-                # Page size cannot serve the operator (eager path only); no
-                # padding to do.
-                block = 1
+            block = self.indexer_block_size()
             # The indexer key page width is ``block`` (``page_size // ratio``);
             # ``comp_rows`` is padded to a whole number of pages below so
             # ``indexer_key_view`` reshapes without a copy.
@@ -540,9 +533,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     def indexer_block_size(self) -> int:
         """Rows per indexer key page, ``page_size // ratio`` (cached).
 
-        Raises when the pool's token page size cannot serve the operator; the
-        message names the flag to change.  Deferred out of ``__init__`` so a
-        small page size still starts on the eager path.
+        Raises when the token page size cannot serve the fused indexer.
         """
         if self._indexer_block_size is None:
             self._indexer_block_size = indexer_block_size(
@@ -694,8 +685,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                     f"block to be page-aligned (block_size={block_size}); got "
                     "a request whose first block starts inside a key page. "
                     "This happens when a prefix-cache hit starts mid-page; "
-                    "use SGLANG_GLM_CSA_INDEXER_IMPL=eager or gather the "
-                    "request's compressed rows into a page-aligned buffer."
+                    "the request's compressed rows must be page-aligned."
                 )
         # ``block_ids`` is already int32, so the page division stays int32 and
         # the trailing ``.to(int32)`` copy is skipped; only the fallback
@@ -878,75 +868,6 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     # ------------------------------------------------------------------
     # compressed blocks
     # ------------------------------------------------------------------
-    def set_csa_comp(
-        self,
-        layer_id: int,
-        loc: torch.Tensor,
-        comp: torch.Tensor,
-        idx_comp: torch.Tensor,
-    ) -> None:
-        i = self.csa_index(layer_id)
-        block = loc // self.csa_ratio
-        if self.csa_kv_mxfp8:
-            if comp.dtype != torch.uint8:
-                comp = mx_quant_rows(comp, self.csa_mx_block)
-            self.csa_comp_kv[i][block] = comp
-        else:
-            # The SFA comp cache is sharded under DCP: only the owning rank
-            # stores a block, at its page-interleaved local row.  With
-            # ``dcp_size == 1`` every block is owned and this is identity.
-            owned = self.csa_block_is_local(block)
-            local = self.csa_block_to_local(block)[owned]
-            if local.numel():
-                self.csa_comp_kv[i][local] = comp[owned]
-        # The indexer key cache is full: write every block at its global id.
-        if self.csa_indexer_p128:
-            # MXFP8 132B-row: quantize each block to one packed
-            # ``[128B payload | 4B scales]`` row and write it at its global row
-            # (one block per cache row -- no interleaving, plain block-indexed
-            # write).
-            self.csa_idx_comp_kv[i][block] = mx_quant_rows(
-                idx_comp, self.csa_mx_block
-            )
-        else:
-            self.csa_idx_comp_kv[i][block] = idx_comp
-
-    def get_csa_comp(self, layer_id: int, loc: torch.Tensor):
-        """Local SFA comp rows + the indexer key rows for ``loc``.
-
-        The comp rows are this rank's shard; callers that need the full comp
-        history for prefill must use :meth:`gather_csa_comp`.  The indexer key
-        cache is full, so its rows are read at the global block id.
-        """
-        i = self.csa_index(layer_id)
-        block = loc // self.csa_ratio
-        if self.csa_kv_mxfp8:
-            comp = self.csa_comp_kv[i][block]
-            comp = mx_dequant_rows(comp, self.csa_head_dim, self.csa_mx_block)
-            return comp, self._gather_indexer_key(i, block)
-        local = self.csa_block_to_local(block)
-        comp = self.csa_comp_kv[i][local]
-        return comp, self._gather_indexer_key(i, block)
-
-    def _gather_indexer_key(self, i: int, block: torch.Tensor) -> torch.Tensor:
-        """Indexer key rows for ``block`` in bf16, from either cache format.
-
-        The MXFP8 132B-row cache stores one packed uint8 row per block, so this
-        gathers the block rows directly (plain block-indexed read, no host
-        sync) and dequantizes them to ``[len(block), D]`` bf16; the bf16 cache
-        is read directly.
-        """
-        if not self.csa_indexer_p128:
-            return self.csa_idx_comp_kv[i][block]
-        if block.numel() == 0:
-            return torch.empty(
-                (0, self.csa_index_head_dim),
-                dtype=torch.bfloat16,
-                device=self.csa_idx_comp_kv[i].device,
-            )
-        packed = self.csa_idx_comp_kv[i][block]  # [n, D + D/mx_block] uint8
-        return mx_dequant_rows(packed, self.csa_index_head_dim, self.csa_mx_block)
-
     def gather_csa_comp(
         self, layer_id: int, loc: torch.Tensor, group
     ) -> torch.Tensor:

@@ -10,8 +10,8 @@ per-request ring buffer (``cache_mode=2``) that only keeps the recent
 
 This module owns the learnable projections of the CSA full-attention layer
 (``GlmCsaCompressor``, ``GlmCsaIndexer``, ``GlmCsaAttention``).  The attention
-*compute* — compressor dispatch, indexer call, raw-window gather, SFA / torch
-attention, and the per-forward graph metadata — lives in the companion backend
+*compute* — compression, index selection, fused SFA, and per-forward metadata
+— lives in the companion backend
 :mod:`sglang.srt.layers.attention.glm_csa_backend`
 (:class:`GlmCsaAttnBackend`), following the same split as the upstream
 ``sglang-glm-5.5`` patch.
@@ -23,20 +23,6 @@ import os
 from typing import Optional, Tuple
 
 import torch
-from torch import nn
-
-from sglang.srt.distributed.utils import divide
-from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
-from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
-from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
-from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.kernels.ops.attention.csa import (
     compressed_block_topk,
     compressed_block_topk_indexer_opentile,
@@ -44,9 +30,22 @@ from sglang.kernels.ops.attention.csa import (
     indexer_opentile_unavailable_reason,
     lightning_indexer_unavailable_reason,
 )
+from sglang.srt.distributed.utils import divide
+from sglang.srt.layers.attention.glm_csa_backend import CsaLayerInputs
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
+from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
+from torch import nn
 
 
 def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -61,21 +60,11 @@ def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 _INDEXER_IMPL_ENV = "SGLANG_GLM_CSA_INDEXER_IMPL"
-# ``npu`` (default) uses ``lightning_indexer``; ``eager`` and ``opentile`` (the
-# OpenTileIR ``csa_indexer.o`` operator) must be requested explicitly.
-_INDEXER_IMPLS = ("npu", "eager", "opentile")
+_INDEXER_IMPLS = ("npu", "opentile")
 
 
 def _indexer_impl() -> str:
-    """Selected indexer implementation from ``SGLANG_GLM_CSA_INDEXER_IMPL``.
-
-    * ``npu`` (default) -- ``lightning_indexer`` when available, else the eager
-      PyTorch reference.
-    * ``eager`` -- force the reference PyTorch path everywhere.
-    * ``opentile`` -- prefer the OpenTileIR ``csa_indexer.o`` operator on
-      initial prefill; decode / chunked prefill still use ``lightning_indexer``
-      when available.
-    """
+    """Select the fused paged indexer or the initial-prefill OpenTile indexer."""
     impl = os.environ.get(_INDEXER_IMPL_ENV, "").strip().lower() or "npu"
     if impl not in _INDEXER_IMPLS:
         print_info_once(
@@ -84,7 +73,6 @@ def _indexer_impl() -> str:
         )
         return "npu"
     return impl
-
 
 
 class GlmCsaCompressor(nn.Module):
@@ -209,47 +197,6 @@ class GlmCsaCompressor(nn.Module):
         self._ensure_bf16_weights()
         return self.wkv.weight, self.wgate.weight
 
-    def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Eager ``wkv`` / ``wgate`` projections, ``[T, coff*D]`` each."""
-        wkv, wgate = self.op_weights()
-        x = x.to(wkv.dtype)
-        kv = torch.nn.functional.linear(x, wkv)
-        score = torch.nn.functional.linear(x, wgate)
-        return kv, score
-
-    def compress_blocks(
-        self,
-        kv: torch.Tensor,
-        score: torch.Tensor,
-        prev_first_kv: Optional[torch.Tensor],
-        prev_first_score: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Eager ratio-2 overlap compression of ``nb`` complete blocks.
-
-        ``kv`` / ``score``: ``[nb, ratio, coff*D]`` fp32 state rows.  The
-        previous block's first half is taken from the in-``kv`` shift, or from
-        ``prev_first_*`` for the first block when it continues a cached prefix.
-        Returns ``[nb, D]`` in the pool dtype.
-        """
-        ratio = self.compress_ratio
-        dim = self.head_dim
-        nb = kv.shape[0]
-        score = score.float() + self.ape.unsqueeze(0)
-
-        first_kv = kv.new_zeros((nb, ratio, dim))
-        first_score = score.new_full((nb, ratio, dim), float("-inf"))
-        if nb > 1:
-            first_kv[1:] = kv[:-1, :, :dim]
-            first_score[1:] = score[:-1, :, :dim]
-        if prev_first_kv is not None:
-            first_kv[0] = prev_first_kv[..., :dim]
-            first_score[0] = prev_first_score[..., :dim] + self.ape[:, :dim]
-
-        kv_t = torch.cat([first_kv, kv[..., dim:]], dim=1)
-        sc_t = torch.cat([first_score, score[..., dim:]], dim=1)
-        comp = (kv_t * sc_t.softmax(dim=1)).sum(dim=1)
-        return self.norm(comp.to(kv.dtype))
-
     def raw_window(self, kv_full: torch.Tensor) -> torch.Tensor:
         """Normalised second half of the ``wkv`` projection (the raw-window KV).
 
@@ -270,18 +217,7 @@ class GlmCsaCompressor(nn.Module):
 
 
 class GlmCsaIndexer(nn.Module):
-    """Indexer weights for the sparse stage.
-
-    Two scoring paths share the projections and the visibility rule:
-
-    * :meth:`_project_and_score` -- plain PyTorch (``einsum`` + relu + weighted
-      sum), the reference used off NPU and in numerical-alignment tests.
-    * :meth:`forward_npu` -- the Ascend ``lightning_indexer`` operator, which
-      ranks the same compressed history in one fused pass.
-
-    :meth:`forward` dispatches on operator availability so the eager path stays
-    correct on any platform.
-    """
+    """Learnable projections and fused block ranking for CSA."""
 
     def __init__(
         self,
@@ -296,7 +232,6 @@ class GlmCsaIndexer(nn.Module):
         self.index_topk = config.index_topk
         self.q_lora_rank = config.q_lora_rank
         self.softmax_scale = self.head_dim**-0.5
-        self._use_npu_indexer: Optional[bool] = None
         self._use_indexer_opentile: Optional[bool] = None
 
         self.wq_b = ReplicatedLinear(
@@ -322,24 +257,6 @@ class GlmCsaIndexer(nn.Module):
             prefix=add_prefix("compressor", prefix),
         )
 
-    def use_npu_indexer(self) -> bool:
-        """Whether the fused operator serves this layer (probed once)."""
-        if self._use_npu_indexer is None:
-            impl = _indexer_impl()
-            reason = lightning_indexer_unavailable_reason(
-                index_head_dim=self.head_dim, dtype=torch.bfloat16
-            )
-            if reason is None and impl == "eager":
-                # ``SGLANG_GLM_CSA_INDEXER_IMPL=eager`` is the single switch for
-                # forcing the reference top-k; there is no separate kill switch.
-                reason = f"{_INDEXER_IMPL_ENV}=eager"
-            self._use_npu_indexer = reason is None
-            if reason is not None:
-                print_info_once(
-                    f"GLM-CSA indexer falls back to the eager top-k: {reason}"
-                )
-        return self._use_npu_indexer
-
     def use_indexer_opentile(self) -> bool:
         """Whether the self-contained ``csa_indexer.o`` operator serves this layer.
 
@@ -347,12 +264,9 @@ class GlmCsaIndexer(nn.Module):
         the pool), ``csa_indexer.o`` fuses projection + compression + scoring +
         top-k from raw hidden states.  It is therefore only usable on the
         initial-prefill path (``prefix_len == 0``) where the full sequence's
-        hidden states are available in one batch; decode and chunked-prefill
-        always fall back to :meth:`use_npu_indexer` / eager.
-
-        Selected by ``SGLANG_GLM_CSA_INDEXER_IMPL``: ``opentile`` opts in,
-        ``eager`` / ``npu`` (the default) opt out, so the operator is only used
-        when explicitly requested.
+        hidden states are available in one batch. Decode and chunked prefill
+        use the paged indexer. Select ``SGLANG_GLM_CSA_INDEXER_IMPL=opentile``
+        to enable it.
         """
         if self._use_indexer_opentile is None:
             impl = _indexer_impl()
@@ -375,40 +289,19 @@ class GlmCsaIndexer(nn.Module):
         return self._use_indexer_opentile
 
     def _projections(
-        self, x: torch.Tensor, qr: torch.Tensor, *, fused: bool = False
+        self, x: torch.Tensor, qr: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Query and per-head weights for the indexer score.
-
-        ``fused`` keeps ``weights`` in the query's dtype: the NPU operator
-        requires ``query``/``key``/``weights`` to share one dtype, while the
-        eager reference accumulates in fp32 for accuracy.
-        """
+        """Query and per-head weights in the dtype LightningIndexer expects."""
         q, _ = self.wq_b(qr)
+        reason = lightning_indexer_unavailable_reason(
+            index_head_dim=self.head_dim, dtype=q.dtype
+        )
+        if reason is not None:
+            raise RuntimeError(f"GLM-CSA needs fused lightning_indexer: {reason}")
         q = q.view(x.shape[0], self.n_heads, self.head_dim)
         weights, _ = self.weights_proj(x)
         weights = weights.float() * (self.softmax_scale * self.n_heads**-0.5)
-        if fused:
-            weights = weights.to(q.dtype)
-        return q, weights
-
-    def _project_and_score(
-        self,
-        x: torch.Tensor,
-        qr: torch.Tensor,
-        kv_compressed: torch.Tensor,
-        positions: torch.Tensor,
-        ratio: int,
-    ) -> torch.Tensor:
-        """Reference scores ``[L, T_comp]``, ``-inf`` where not yet visible.
-
-        Block ``b`` becomes visible at ``pos + 1 >= ratio * (b + 1)``.
-        """
-        q, weights = self._projections(x, qr)
-        scores = torch.einsum("lhd,td->lht", q.float(), kv_compressed.float())
-        scores = (scores.relu() * weights.unsqueeze(-1)).sum(dim=1)
-        comp_id = torch.arange(kv_compressed.shape[0], device=x.device)
-        valid = (comp_id[None, :] + 1) * ratio <= (positions[:, None] + 1)
-        return scores.masked_fill(~valid, float("-inf"))
+        return q, weights.to(q.dtype)
 
     def _projections_mxfp8(
         self, x: torch.Tensor, qr: torch.Tensor
@@ -595,101 +488,6 @@ class GlmCsaIndexer(nn.Module):
             )
         return out
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        qr: torch.Tensor,
-        kv_compressed: Optional[torch.Tensor],
-        positions: torch.Tensor,
-        ratio: int,
-        offset: int,
-        key_view: Optional[torch.Tensor] = None,
-        block_table: Optional[torch.Tensor] = None,
-        prefix_len: Optional[int] = None,
-    ) -> torch.Tensor:
-        """Top-k over the compressed history, offset into the unified KV.
-
-        Matches ``modeling_glm_csa.py:GlmCsaIndexer.forward``: the result is
-        ``[L, index_topk]`` long indices with ``-1`` for unused lanes.
-
-        Three scoring paths, tried in order:
-
-        * ``csa_indexer.o`` —the self-contained OpenTileIR fused operator,
-          usable only on the initial prefill (``prefix_len == 0``) where the
-          full sequence's raw hidden states are available.  Selected by
-          ``SGLANG_GLM_CSA_INDEXER_IMPL=opentile``.
-        * ``lightning_indexer`` —scores pre-compressed blocks from the pool
-          (``key_view`` + ``block_table``); used for decode / chunked-prefill.
-        * eager PyTorch —the reference path, always correct.
-
-        ``SGLANG_GLM_CSA_INDEXER_IMPL`` (``npu`` | ``eager`` | ``opentile``)
-        pins the implementation; see :func:`_indexer_impl`.
-
-        ``key_view`` / ``block_table`` are the NPU operator's view of the same
-        compressed rows (see :meth:`GlmCsaTokenToKVPool.indexer_key_view` and
-        :meth:`GlmCsaTokenToKVPool.indexer_block_table`).  When both are given
-        and the operator is available, scoring runs fused; the eager path needs
-        neither and gathers ``kv_compressed`` itself.
-        """
-        L = x.shape[0]
-
-        # csa_indexer.o: self-contained fused operator.  Only usable when the
-        # full sequence's raw hidden states are in ``x`` (initial prefill,
-        # prefix_len == 0); the operator compresses + scores + top-k internally
-        # from ``x``, so it does not need ``kv_compressed`` / ``key_view`` /
-        # ``block_table`` at all.  Placed before the ``kv_compressed`` early
-        # return so the path is self-contained.
-        if (
-            prefix_len is not None
-            and prefix_len == 0
-            and self.use_indexer_opentile()
-        ):
-            num_blocks = L // ratio
-            if num_blocks == 0:
-                return torch.full(
-                    (L, self.index_topk), -1, dtype=torch.long, device=x.device
-                )
-            topk_idx = self.forward_indexer_opentile(
-                x=x, qr=qr, ratio=ratio, num_blocks=num_blocks
-            )
-            topk_idx = topk_idx.to(torch.long)
-            return torch.where(topk_idx >= 0, topk_idx + offset, topk_idx)
-
-        if kv_compressed is None or kv_compressed.shape[0] == 0:
-            return torch.full(
-                (L, self.index_topk), -1, dtype=torch.long, device=x.device
-            )
-
-        t_comp = kv_compressed.shape[0]
-        k = min(self.index_topk, t_comp)
-        fused = (
-            key_view is not None
-            and block_table is not None
-            and self.use_npu_indexer()
-        )
-
-        if fused:
-            topk_idx = self.forward_npu(
-                x=x,
-                qr=qr,
-                positions=positions,
-                key_view=key_view,
-                block_table=block_table,
-                num_blocks=t_comp,
-                ratio=ratio,
-            )
-        else:
-            scores = self._project_and_score(x, qr, kv_compressed, positions, ratio)
-            topk_idx = scores.topk(k, dim=-1)[1]
-            visible = torch.isfinite(scores.gather(1, topk_idx))
-            topk_idx = torch.where(
-                visible, topk_idx, torch.full_like(topk_idx, -1)
-            )
-            topk_idx = self._pad_topk(topk_idx, self.index_topk)
-
-        topk_idx = topk_idx.to(torch.long)
-        return torch.where(topk_idx >= 0, topk_idx + offset, topk_idx)
-
     def forward_npu(
         self,
         x: torch.Tensor,
@@ -705,7 +503,7 @@ class GlmCsaIndexer(nn.Module):
         """Fused ranking through ``lightning_indexer``.
 
         The operator reads the compressed rows straight out of the pool
-        (``key_view`` + ``block_table``), so unlike :meth:`forward` no
+        (``key_view`` + ``block_table``). It does not need a
         ``[T_comp, D]`` gather appears on this path.
 
         ``key_view``:    ``[num_pages, block_size, 1, D]`` indexer key; its
@@ -717,12 +515,8 @@ class GlmCsaIndexer(nn.Module):
                          it takes ``ceil(key_lens / block_size)`` pages.
         ``positions``:   ``[L]`` absolute position per query.
 
-        Returns ``[L, index_topk]`` compressed slot ids, ``-1`` for unused
-        lanes -- the same *set* as :meth:`forward`, but the lanes are in block
-        order rather than score order.  Every consumer here treats them as a
-        set (``_attend`` gathers and softmaxes over them), so the order is not
-        observable; a consumer that assumed ``topk_idx[:, 0]`` were the best
-        block would be wrong.
+        Returns ``[L, index_topk]`` request-local compressed block ids with
+        ``-1`` in unused lanes.
 
         ``key_lens`` and ``cu_seqlens_q`` are layer-independent per-forward
         tensors the CSA backend builds once (``GlmCsaMetadata``).  When
@@ -731,10 +525,10 @@ class GlmCsaIndexer(nn.Module):
         """
         L = x.shape[0]
         width = min(self.index_topk, num_blocks)
-        q, weights = self._projections(x, qr, fused=True)
+        q, weights = self._projections(x, qr)
 
         # Causal visibility: block b is visible to query t iff
-        # (pos_t + 1) >= ratio * (b + 1), the rule _project_and_score masks with.
+        # (pos_t + 1) >= ratio * (b + 1).
         # One request per query row: the operator ties each key length to one
         # query span, so every token gets its own batch entry and its own
         # causal cut -- which is exactly the per-query mask GLM-CSA needs.
@@ -942,16 +736,10 @@ class GlmCsaAttention(nn.Module):
     Owns the learnable projections (``wq_a`` / ``wq_b`` / ``compressor`` /
     ``indexer`` / ``wo_a`` / ``wo_b``) and runs the query / output projections
     in :meth:`forward`.  The attention *compute* — compressor dispatch, indexer
-    call, raw-window gather, SFA / torch attention, and the per-forward graph
+    call, raw-window gather, fused SFA, and the per-forward graph
     metadata — is delegated to
     :class:`sglang.srt.layers.attention.glm_csa_backend.GlmCsaAttnBackend`,
     following the same split as the upstream ``sglang-glm-5.5`` patch.
-
-    The backend is stateless aside from a class-level graph-metadata cache, so
-    every CSA layer in the process shares one metadata buffer per
-    ``(batch_size, dn)`` shape.  CSA layers call the static compute methods
-    directly (``GlmCsaAttnBackend.forward``); the framework creates a wrapper
-    instance for the metadata lifecycle via :func:`attn_backend_wrapper`.
     """
 
     def __init__(
@@ -975,18 +763,6 @@ class GlmCsaAttention(nn.Module):
         self.raw_width = 2 * self.compress_ratio - 1
         self.eps = config.rms_norm_eps
         self.softmax_scale = self.head_dim**-0.5
-
-        # Publish the (config-wide) constants to the CSA attention backend so
-        # its prepare_graph_metadata classmethod can build the shared metadata
-        # without a layer instance. All CSA layers share the same
-        # ratio / raw_width.
-        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
-
-        GlmCsaAttnBackend.configure(
-            self.compress_ratio,
-            self.raw_width,
-            int(os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")),
-        )
 
         parallel = get_parallel()
         self.tp_size = parallel.attn_tp_size
@@ -1125,19 +901,7 @@ class GlmCsaAttention(nn.Module):
         forward_batch,
         **kwargs,
     ) -> torch.Tensor:
-        skip_decode_attn = os.environ.get("SKIP_DECODE_ATTN", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        )
-        if forward_batch.forward_mode.is_idle() or (
-            skip_decode_attn
-            and (
-                forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_draft_extend_v2()
-            )
-        ):
+        if forward_batch.forward_mode.is_idle():
             return hidden_states.new_empty(
                 (hidden_states.shape[0], self.hidden_size)
             )
@@ -1153,19 +917,13 @@ class GlmCsaAttention(nn.Module):
         # rms_norm shifts the attention logits enough to change greedy output.
         q = _rms_unit_norm(q, self.eps)
 
-        pool = get_token_to_kv_pool()
-        assert isinstance(pool, GlmCsaTokenToKVPool), (
-            "GLM-CSA requires the GlmCsaTokenToKVPool; got "
-            f"{type(pool).__name__}"
-        )
-
-        # Delegate the attention compute (compressor dispatch, indexer call,
-        # raw-window gather, SFA / torch attention, graph metadata) to the
-        # CSA attention backend. Returns [T, n_local_heads, head_dim].
-        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
-
-        out = GlmCsaAttnBackend.forward(
-            self, q, x, q_lora, positions, forward_batch, pool
+        out = get_attn_backend().forward(
+            q=q,
+            k=None,
+            v=None,
+            layer=self,
+            forward_batch=forward_batch,
+            csa_inputs=CsaLayerInputs(hidden_states=x, q_lora=q_lora, positions=positions),
         )
 
         # Output projection (shared by the graph and eager paths).

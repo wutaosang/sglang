@@ -2963,6 +2963,21 @@ class _DeprecatedEnv:
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    "SKIP_DECODE_ATTN": _DeprecatedEnv(
+        note="GLM-CSA runs fused attention during decode and verify."
+    ),
+    "SGLANG_GLM_CSA_COMPRESSOR_IMPL": _DeprecatedEnv(
+        note="GLM-CSA always uses the fused compressor_v2 operator."
+    ),
+    "SGLANG_GLM_CSA_SFA_IMPL": _DeprecatedEnv(
+        note="GLM-CSA selects fused SFA by phase and KV cache dtype."
+    ),
+    "SGLANG_GLM_CSA_SFA_PREFILL": _DeprecatedEnv(
+        note="GLM-CSA always uses fused SFA for prefill."
+    ),
+    "SGLANG_GLM_CSA_SFA_PREFILL_MXFP8": _DeprecatedEnv(
+        note="GLM-CSA uses fused MXFP8 SFA for packed prefill KV."
+    ),
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."

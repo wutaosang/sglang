@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
+from sglang.srt.configs.hybrid_arch import glm5_next_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
@@ -191,6 +192,18 @@ def _build_resolved_backend(
     resolved: ResolvedAttentionBackendStr,
     init_new_workspace: bool,
 ) -> AttentionBackend:
+    glm_config = glm5_next_config(model_runner.model_config)
+    if not model_runner.is_draft_worker and getattr(glm_config, "is_csa", False):
+        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
+
+        for backend_str in (resolved.prefill, resolved.decode):
+            if backend_str not in ATTENTION_BACKENDS:
+                raise ValueError(f"Invalid attention backend: {backend_str}")
+        model_runner.init_new_workspace = init_new_workspace
+        full = GlmCsaAttnBackend(model_runner)
+        _require_dcp_target_verify(model_runner, full)
+        return attn_backend_wrapper(model_runner, full)
+
     if resolved.is_draft_override:
         attn_backend = attn_backend_wrapper(
             model_runner,
