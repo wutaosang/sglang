@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
 
+import os
 import logging
 from enum import Enum
 from functools import cached_property
@@ -1823,6 +1824,19 @@ class FusedMoE(torch.nn.Module):
                     hidden_states, topk_output, pre_quant_input=pre_quant_input
                 )
         else:
+            # Debug-only: optionally bypass the MoE on decode.  Prefill must
+            # always run the MoE -- returning hidden_states during prefill
+            # silently corrupts the first output token.  ModelRunner publishes
+            # the current batch through get_forward().forward_batch.
+            if int(os.getenv("SKIP_DECODE_ATTN", "0")):
+                from sglang.srt.runtime_context import get_forward
+
+                forward_batch = get_forward().forward_batch
+                if (
+                    forward_batch is not None
+                    and forward_batch.forward_mode.is_decode()
+                ):
+                    return hidden_states
             return self.forward_impl(
                 hidden_states, topk_output, pre_quant_input=pre_quant_input
             )
