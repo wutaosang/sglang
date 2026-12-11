@@ -43,6 +43,7 @@ from sglang.kernels.ops.attention.csa import (
     compressed_block_topk_mxfp8,
     indexer_opentile_unavailable_reason,
     lightning_indexer_unavailable_reason,
+    mxfp8_logits_pitch,
 )
 from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
 from sglang.srt.runtime_context import get_parallel
@@ -417,33 +418,37 @@ class GlmCsaIndexer(nn.Module):
 
     def _projections_mxfp8(
         self, x: torch.Tensor, qr: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Query, MX scale planes and weights for the ``mxfp8_mqa`` score.
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+        """Query, MX row-major scales and weights for the ``mxfp8_mqa`` score.
 
         The MXFP8 analogue of :meth:`_projections`.  ``q`` is quantized to
         ``float8_e4m3fn`` per MX group with E8M0 scales via ``dynamic_mx_quant``
         with ``scale_alg=1`` (the ``ceil(log2(amax/448))`` recipe ``mxfp8_mqa``
-        was validated against), and the per-head ``weights`` stay fp32 because
-        the operator treats FP32 weights as already-effective (it skips an extra
-        weight scale).  Both the query projection and the weights carry the
-        ``softmax_scale * n_heads**-0.5`` factor exactly once, here, so the
-        operator must not rescale.
+        was validated against).  The per-head ``weights`` are kept BF16 and the
+        ``softmax_scale * n_heads**-0.5`` factor is passed separately as the
+        host ``weight_scale``: the v4 decode kernel requires BF16 weights plus
+        a host scale (it applies ``float(w) * weight_scale`` in-kernel), and
+        ``weights_proj`` already emits BF16, so ``float(w) * scale`` is the same
+        FP32 product the previous FP32 path computed.
 
         Returns:
-            ``(q_fp8, q_scale, weights)``: ``q_fp8`` is
-            ``[T, n_heads, head_dim]`` e4m3; ``q_scale`` is ``[2, T*n_heads]``
-            uint16 (``pack_scale_planes`` layout, low byte = plane 0); ``weights``
-            is ``[T, n_heads]`` fp32.
+            ``(q_fp8, q_scale, weights, weight_scale)``: ``q_fp8`` is
+            ``[T, n_heads, head_dim]`` e4m3; ``q_scale`` is row-major
+            ``[T*n_heads, 4]`` uint8 (4 UE8M0 bytes per MX vector, the v4
+            zero-copy layout ``score_paged`` reads directly via MTE2
+            ``dn2nz``); ``weights`` is ``[T, n_heads]`` bf16;
+            ``weight_scale`` is the host FP32 ``softmax_scale * n_heads**-0.5``.
         """
         q, _ = self.wq_b(qr)
         q = q.view(x.shape[0], self.n_heads, self.head_dim)
         weights, _ = self.weights_proj(x)
-        weights = weights.float() * (self.softmax_scale * self.n_heads**-0.5)
+        weight_scale = self.softmax_scale * self.n_heads**-0.5
+        weights = weights.to(torch.bfloat16)
 
-        # Step 1: MX-quantize the query rows to e4m3 and the operator's [2, N]
-        # uint16 scale planes.  Done inline (one ``dynamic_mx_quant`` launch +
-        # a view/transpose reorder) rather than through a helper, to keep the
-        # hot decode path down to a single quant kernel.
+        # Step 1: MX-quantize the query rows to e4m3 and the operator's
+        # row-major uint8 scale codes.  Done inline (one ``dynamic_mx_quant``
+        # launch, no host-side transpose) rather than through a helper, to keep
+        # the hot decode path down to a single quant kernel.
         from sgl_kernel_npu.operators import quant as _npu_quant
 
         dim = self.head_dim
@@ -457,12 +462,14 @@ class GlmCsaIndexer(nn.Module):
         # was validated against; ``scale_alg=0`` rounds and diverges.
         q_fp8_flat, scale = _npu_quant.dynamic_mx_quant(
             rows, dst_type=torch.float8_e4m3fn, scale_alg=1
-        )  # q_fp8 [N, dim] e4m3; scale [N, 2, 2] uint8
-        # Reorder [N, 2, 2] uint8 scale codes to the operator's [2, N] uint16
-        # plane (``pack_scale_planes``: low byte = plane 0).
-        q_scale = scale.reshape(rows.shape[0], -1).view(torch.uint16).T.contiguous()
+        )  # q_fp8 [N, dim] e4m3; scale [N, 4] uint8 (4 groups of 32)
+        # v4 takes the row-major ``[..., 4]`` uint8 scales as-is (MTE2
+        # ``dn2nz`` zero-copy).  ``dynamic_mx_quant`` already yields them
+        # group-major per vector, so a plain reshape/view is all that is needed
+        # -- no ``[2, N]`` plane transpose, no extra copy.
+        q_scale = scale.reshape(rows.shape[0], -1).contiguous()
         q_fp8 = q_fp8_flat.view(x.shape[0], self.n_heads, dim)
-        return q_fp8, q_scale, weights
+        return q_fp8, q_scale, weights, weight_scale
 
     @staticmethod
     def _pad_topk(topk_idx: torch.Tensor, width: int) -> torch.Tensor:
@@ -783,39 +790,69 @@ class GlmCsaIndexer(nn.Module):
         row_request: torch.Tensor,
         ratio: int,
         visible: Optional[torch.Tensor] = None,
-        workspace=None,
         logits_out: Optional[torch.Tensor] = None,
         mode: str = "auto",
     ) -> torch.Tensor:
-        """Fused ranking through ``mxfp8_mqa``.
+        """Fused ranking through ``mxfp8_mqa`` (v4 single-kernel scorer).
 
         The MXFP8 counterpart of :meth:`forward_npu`: the indexer cache is the
-        packed 132B-row ``uint8`` buffer (``pool.indexer_key_view``), and the score
-        runs through ``mxfp8_mqa.score_paged`` followed by a ``deep_select.topk``
-        over the request-relative block ids.
+        row-interleaved ``uint8`` buffer (``pool.indexer_key_view``), and the
+        score runs through the v4 ``mxfp8_mqa.score_paged`` followed by a
+        ``deep_select.topk`` over the request-relative block ids.
+
+        The v4 kernel needs **no workspace**: it reads the physical pages
+        directly (MTE2 strided ND/NZ) in one TileLang launch, and ``grid`` is
+        left at its default so the device's real ``cube_core_num`` is queried
+        (28, 32, ...), instead of the old fixed ``grid=32``.
 
         Args:
             x, qr: hidden states and the q-LoRA projection input.
             positions: ``[T]`` absolute position per query row.
-            fused_cache: ``[pages, 128, 1, 132]`` uint8 packed indexer cache.
+            fused_cache: ``[pages, 128, 1, 132]`` (or ``144``) uint8
+                row-interleaved indexer cache, passed straight from the pool.
             block_table: ``[B, tw]`` int32 **request-level** page table (row ``r``
                 is request ``r``'s pages, column ``lp`` covers its blocks
-                ``lp*128 .. lp*128+127``).
+                ``lp*128 .. lp*128+127``).  A row-sliced (strided) view is fine.
             row_request: ``[T]`` int32 request index of each query row.
             ratio: compression ratio (``2``).
             visible: optional ``[T]`` int32 visible block count per row; derived
-                from ``positions`` when omitted.
-            workspace: optional reusable paged workspace.
+                from ``positions`` when omitted.  Clamped to the table's block
+                span so ``deep_select.topk``'s ``end`` never exceeds ``width``.
+            logits_out: optional preallocated ``[T, pitch]`` fp32 score buffer
+                (``mxfp8_logits_pitch(tw * 128)``) kept fixed across graph
+                replay; reused by ``deep_select.topk`` zero-copy when its row
+                stride is continuous (the v4 recommendation).
+            mode: ``"auto"`` / ``"prefill"`` / ``"decode"``.  ``mode="auto"``
+                routes a Q6 batch to the paged decode kernel and everything else
+                to the unified prefill kernel; ``"decode_reuse"`` was removed.
 
         Returns:
             ``[T, index_topk]`` long block ids relative to each request's
             history (``0..visible-1``), ``-1`` for unused lanes.
         """
-        q_fp8, q_scale, weights = self._projections_mxfp8(x, qr)
+        num_blocks_wide = int(block_table.shape[1]) * 128
         if visible is None:
             visible = ((positions + 1) // ratio).to(torch.int32)
-        num_blocks_wide = int(block_table.shape[1]) * 128
+        # ``visible`` (the top-k ``end``) must never exceed the score width: a
+        # row's reachable block count is capped by the table's block span.
+        # ``clamp`` (out-of-place) is used, not ``clamp_``: ``visible`` may be a
+        # shared ``meta.indexer_key_lens`` view the caller reuses (clamping it in
+        # place would corrupt the bf16 indexer path that shares the buffer).
+        if num_blocks_wide > 0:
+            visible = visible.clamp(max=num_blocks_wide)
+        q_fp8, q_scale, weights, weight_scale = self._projections_mxfp8(x, qr)
         topk = min(self.index_topk, num_blocks_wide)
+        # v4: ``score_paged``/``deep_select.topk`` read the preallocated
+        # continuous buffer zero-copy.  When the caller does not hand one over
+        # (eager path without a capture-fixed scratch), allocate exactly the
+        # padded pitch here rather than allocating, then slicing, the width-only
+        # ``logits[:, :width]`` view.
+        if logits_out is None and num_blocks_wide > 0:
+            logits_out = torch.empty(
+                (x.shape[0], mxfp8_logits_pitch(num_blocks_wide)),
+                dtype=torch.float32,
+                device=x.device,
+            )
         topk_idx = compressed_block_topk_mxfp8(
             q=q_fp8,
             q_scale=q_scale,
@@ -825,7 +862,7 @@ class GlmCsaIndexer(nn.Module):
             row_request=row_request.to(torch.int32),
             visible=visible.to(torch.int32),
             topk=topk,
-            workspace=workspace,
+            weight_scale=weight_scale,
             logits_out=logits_out,
             mode=mode,
         )
@@ -1148,6 +1185,17 @@ class GlmCsaAttention(nn.Module):
             )
         if hidden_states.shape[0] == 0:
             return hidden_states
+
+        if os.environ.get("SGLANG_GLM_CSA_VERIFY_DEBUG"):
+            import datetime as _dt
+
+            with open("/tmp/csa_entry.log", "a") as _f:
+                _f.write(
+                    f"{_dt.datetime.now().isoformat()} pid={os.getpid()} "
+                    f"ENTRY L{getattr(self, 'layer_id', '?')} "
+                    f"mode={forward_batch.forward_mode} "
+                    f"T={hidden_states.shape[0]}\n"
+                )
 
         x = hidden_states
         q_lora, _ = self.wq_a(x)

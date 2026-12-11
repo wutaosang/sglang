@@ -289,12 +289,10 @@ class GlmCsaMetadata:
         # request-level page table, the form the MXFP8 MQA operator takes.  Set
         # on first prefill update (the page width is data dependent).
         self.block_table_real = None
-        # MXFP8 MQA decode-graph scratch: the tilelang scorer needs a fixed
-        # ``PagedWorkspace`` and ``[T, pitch]`` fp32 logits buffer that survive
-        # graph replay, so they are cached on the metadata and (re)allocated in
-        # ``update`` when the batch/page width changes.  ``None`` until the
-        # MXFP8 indexer path is active.
-        self.mxfp8_workspace = None
+        # MXFP8 MQA decode-graph scratch: the v4 tilelang scorer needs no
+        # workspace, only a fixed ``[T, pitch]`` fp32 logits buffer that survives
+        # graph replay, so it is cached on the metadata and (re)allocated when
+        # the batch/page width changes.  ``None`` until the MXFP8 path is active.
         self.mxfp8_logits = None
         self.mxfp8_scratch_key = None
         # SFA's compressed block table: physical block ids (DCP: local shard).
@@ -2493,33 +2491,33 @@ class GlmCsaAttnBackend:
             idx_cache.index_put_((comp_block_idx,), idx_comp.to(idx_cache.dtype))
 
     @staticmethod
-    def _mxfp8_scratch(meta, block_table: torch.Tensor, rows: int):
-        """Capture-fixed ``(workspace, logits_out)`` for the MXFP8 scorer.
+    def _mxfp8_logits_out(meta, block_table: torch.Tensor, rows: int):
+        """Capture-fixed ``[rows, pitch]`` fp32 logits buffer for the MXFP8 scorer.
 
-        The tilelang scorer writes into a reusable workspace and a ``[rows,
-        pitch]`` fp32 logits buffer.  Both must keep the same address across
-        graph capture and replay, so they are cached on the (per-forward) metadata
-        and only reallocated when the batch size or page width changes.
+        The v4 ``score_paged`` needs **no workspace** (it reads the physical
+        pages directly in one fused kernel), so only the preallocated score
+        ``out`` is kept here.  It must hold the same address across graph
+        capture and replay, so it is cached on the (per-forward) metadata and
+        only reallocated when the batch size or page width changes.  A
+        continuous pitch lets ``deep_select.topk`` consume it with zero copy.
         """
-        from sglang.kernels.ops.attention.csa.glm_csa_indexer_ops import (
-            alloc_mxfp8_paged_workspace,
-            mxfp8_logits_pitch,
-        )
+        from sglang.kernels.ops.attention.csa import mxfp8_logits_pitch
 
         page_width = int(block_table.shape[1])
-        # Key on the full block-table extent (rows * page_width), not page_width
-        # alone: the workspace is sized from ``block_table.numel()`` (pages), so
-        # two batches with the same page width but a different request count
-        # must not share one.
-        key = (rows, page_width, block_table.numel(), block_table.device)
-        if meta.mxfp8_scratch_key != key or meta.mxfp8_workspace is None:
-            meta.mxfp8_workspace = alloc_mxfp8_paged_workspace(block_table, rows)
-            pitch = mxfp8_logits_pitch(page_width * 128)
-            meta.mxfp8_logits = torch.empty(
+        key = (rows, page_width, block_table.device)
+        pitch = mxfp8_logits_pitch(page_width * 128)
+        buf = meta.mxfp8_logits
+        if (
+            meta.mxfp8_scratch_key != key
+            or buf is None
+            or buf.shape != (rows, pitch)
+        ):
+            buf = torch.empty(
                 (rows, pitch), dtype=torch.float32, device=block_table.device
             )
+            meta.mxfp8_logits = buf
             meta.mxfp8_scratch_key = key
-        return meta.mxfp8_workspace, meta.mxfp8_logits
+        return buf
 
     # ------------------------------------------------------------------
     # graph-safe decode / target-verify path
@@ -2656,12 +2654,12 @@ class GlmCsaAttnBackend:
         #    global block ids.
         # ------------------------------------------------------------------
         if pool.csa_indexer_p128:
-            # MXFP8 path: score the packed 132B-row cache with ``mxfp8_mqa``.  The
+            # MXFP8 path: score the row-interleaved cache with ``mxfp8_mqa``.  The
             # request-level page table (``meta.block_table`` is already [B, P])
             # and the per-row request id (``meta.row_request``) are built in
-            # ``update``.  The workspace + logits buffers are capture-fixed, so
-            # they are resolved once per (batch, page width) here.
-            workspace, logits_out = GlmCsaAttnBackend._mxfp8_scratch(
+            # ``update``.  v4 needs no workspace; the logits ``out`` is
+            # capture-fixed, so it is resolved once per (batch, page width) here.
+            logits_out = GlmCsaAttnBackend._mxfp8_logits_out(
                 meta, meta.block_table, x.shape[0]
             )
             comp_idx = layer.indexer.forward_npu_mxfp8(
@@ -2673,9 +2671,13 @@ class GlmCsaAttnBackend:
                 row_request=meta.row_request,
                 ratio=ratio,
                 visible=meta.indexer_key_lens,
-                workspace=workspace,
                 logits_out=logits_out,
-                mode="decode",
+                # The v4 ``decode_dynamic_paged`` kernel is Q6-only (one K tile
+                # serves six query rows).  Target verify with
+                # ``draft_token_num == 6`` is exactly that layout; a plain
+                # decode (``dn == 1``) or any other draft width must fall back
+                # to the unified prefill kernel via ``auto``.
+                mode="decode" if dn == 6 else "auto",
             ).to(torch.int32)                                      # [T, K]
         else:
             comp_idx = layer.indexer.forward_npu(
@@ -3435,8 +3437,12 @@ class GlmCsaAttnBackend:
                     default=0,
                 )
                 page_width = max(1, (max_visible + 127) // 128)
+                # A row-sliced view: v4 ``score_paged`` accepts a strided
+                # ``block_table`` (``stride(1) == 1``, ``stride(0) >= cols``), so
+                # the trim stays a zero-copy view -- no ``.contiguous()``.
                 block_table = meta.block_table_real[:, :page_width]
-                workspace, logits_out = GlmCsaAttnBackend._mxfp8_scratch(
+                # v4 needs no workspace; only the capture-fixed logits ``out``.
+                logits_out = GlmCsaAttnBackend._mxfp8_logits_out(
                     GlmCsaAttnBackend._prefill_metadata,
                     block_table,
                     total,
@@ -3450,7 +3456,6 @@ class GlmCsaAttnBackend:
                     row_request=meta.row_request[:total],
                     ratio=ratio,
                     visible=visible,
-                    workspace=workspace,
                     logits_out=logits_out,
                     mode="prefill",
                 ).to(torch.int32)
