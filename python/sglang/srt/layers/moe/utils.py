@@ -146,7 +146,7 @@ class AscendOpsConfig:
       combine).
     """
 
-    PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
+    PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op", "deepgemm")
     DECODE_CHOICES = ("low_latency", "fused_op", "deepgemm")
 
     prefill: str = "alltoallv"
@@ -172,7 +172,7 @@ class AscendOpsConfig:
 
     @property
     def uses_deep_gemm(self) -> bool:
-        return self.decode == "deepgemm"
+        return "deepgemm" in (self.prefill, self.decode)
 
     @classmethod
     def from_json_str(cls, s: Optional[str]) -> AscendOpsConfig:

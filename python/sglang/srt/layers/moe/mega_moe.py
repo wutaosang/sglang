@@ -238,6 +238,30 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
         return should_use_flydsl_mega_moe(moe, hidden_states)
 
+    if moe.moe_a2a_backend.is_ascend_ops():
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            deep_gemm_moe_tcap,
+            deep_gemm_unified_enabled,
+            is_deep_gemm_mega_moe_experts_ready,
+        )
+
+        if not (
+            deep_gemm_unified_enabled()
+            and is_deep_gemm_mega_moe_experts_ready(moe.experts)
+        ):
+            return False
+        cap = deep_gemm_moe_tcap()
+        num_tokens = hidden_states.shape[0]
+        if num_tokens > cap:
+            # Weights have no non-mega copy, so this cannot fall back.
+            raise ValueError(
+                f"ascend_ops deepgemm: {num_tokens} rows per rank exceed the "
+                f"prefill buffer ceiling T_cap={cap}; lower "
+                "--chunked-prefill-size (or raise the attention scatter / DP "
+                "split accordingly)."
+            )
+        return True
+
     if not moe.moe_a2a_backend.is_megamoe():
         return False
     if not is_mega_moe_experts_ready(moe.experts):
@@ -263,6 +287,33 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
 
 def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
+    if moe.moe_a2a_backend.is_ascend_ops():
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            deep_gemm_unified_enabled,
+        )
+
+        if not deep_gemm_unified_enabled():
+            return False
+        shared = moe.shared_experts
+        if shared is None or moe.n_shared_experts not in (1, 2):
+            return False
+        for proj in (shared.gate_up_proj, shared.down_proj):
+            weight = getattr(proj, "weight", None)
+            scale = getattr(proj, "weight_scale_inv", None)
+            if (
+                weight is None
+                or weight.dtype != torch.float8_e4m3fn
+                or scale is None
+                or scale.dtype != torch.uint8
+                or weight.dim() != 2
+                or scale.dim() != 3
+                or scale.shape[2] != 2
+                or scale.shape[0] * 64 != weight.shape[0]
+                or scale.shape[1] != weight.shape[1]
+            ):
+                return False
+        return True
+
     # DeepGEMM's in-kernel shared expert takes FP8 weights on SM100 fp8xfp4 only.
     return (
         moe.moe_a2a_backend.is_megamoe()
@@ -287,6 +338,15 @@ def forward_mega_moe(
         )
 
         return forward_flydsl_mega_moe(
+            moe, hidden_states, forward_batch, input_ids_global
+        )
+
+    if moe.moe_a2a_backend.is_ascend_ops():
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            forward_deep_gemm_mega_moe,
+        )
+
+        return forward_deep_gemm_mega_moe(
             moe, hidden_states, forward_batch, input_ids_global
         )
 

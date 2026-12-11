@@ -189,6 +189,33 @@ class NPUW4A8MXFP4FusedMoEMethod(ZbalPooledWeightsMixin, FusedMoEMethodBase):
                 layer.register_parameter(scale_name, None)
             return
 
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            deep_gemm_unified_enabled,
+        )
+
+        if deep_gemm_unified_enabled():
+            # Only the DeepGEMM mega layout is read; the CANN NZ copy would
+            # double the routed-expert footprint and has no consumer.
+            from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+                build_deep_gemm_mega_moe_weights_from_layer,
+            )
+
+            build_deep_gemm_mega_moe_weights_from_layer(layer)
+            for name in (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale_inv",
+                "w2_weight_scale_inv",
+            ):
+                param = getattr(layer, name, None)
+                if param is not None:
+                    param.data = param.data.new_empty(0)
+            if hasattr(layer, "dispatcher"):
+                layer.dispatcher.set_quant_config(
+                    dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG)
+                )
+            return
+
         nz_format = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
         process_npu_fp4_expert_weights(layer, npu_format=nz_format)
         layer.w13_weight_scale_inv = torch.nn.Parameter(

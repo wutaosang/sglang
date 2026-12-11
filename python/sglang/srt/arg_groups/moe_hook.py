@@ -362,7 +362,7 @@ def validate_ascend_ops_config(view: Any) -> dict:
 
         if not is_npu_arch35():
             raise ValueError(
-                "ascend_ops decode=deepgemm requires Ascend 950 (arch35); "
+                "ascend_ops deepgemm requires Ascend 950 (arch35); "
                 "DeepGEMM-Ascend's fp8_fp4_mega_moe kernel is 950-only."
             )
         capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
@@ -372,6 +372,21 @@ def validate_ascend_ops_config(view: Any) -> dict:
                 "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK in (0, 4096]; "
                 f"got {capacity}."
             )
+        if parsed_moe_ascend_ops_config.prefill == "deepgemm":
+            if view.enforce_shared_experts_fusion:
+                raise ValueError(
+                    "ascend_ops prefill=deepgemm fuses the shared expert inside "
+                    "the mega kernel; remove --enforce-shared-experts-fusion."
+                )
+            prefill_graph = (
+                view.cuda_graph_config.prefill if view.cuda_graph_config else None
+            )
+            if prefill_graph is not None and prefill_graph.backend == Backend.BREAKABLE:
+                raise ValueError(
+                    "ascend_ops prefill=deepgemm does not support the breakable "
+                    "prefill CUDA graph; DeepGEMM's mega kernel cannot be captured "
+                    "by it. Remove --cuda-graph-backend-prefill breakable."
+                )
 
     logger.info(
         "ascend_ops MoE backend enabled for main=%s, draft=%s with "

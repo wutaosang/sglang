@@ -5444,8 +5444,16 @@ class DeepseekV4ForCausalLM(
             if isinstance(
                 module, deepseek_v2.DeepseekV2MoE
             ) and should_fuse_mega_moe_shared_experts(module):
-                module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
-                    build_mega_moe_shared_weights(module.shared_experts)
+                if module.moe_a2a_backend.is_ascend_ops():
+                    from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+                        build_deep_gemm_mega_moe_shared_weights,
+                    )
+
+                    build = build_deep_gemm_mega_moe_shared_weights
+                else:
+                    build = build_mega_moe_shared_weights
+                module.mega_shared_l1_weights, module.mega_shared_l2_weights = build(
+                    module.shared_experts
                 )
 
         if _is_gfx95_supported:
