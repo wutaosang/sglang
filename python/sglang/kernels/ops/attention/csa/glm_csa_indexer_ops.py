@@ -212,7 +212,6 @@ def _deep_select_topk():
     many elementwise ops ``deep_select`` fuses into one kernel.
     """
     from deep_select import topk
-
     return topk
 
 
@@ -268,10 +267,10 @@ def mxfp8_mqa_unavailable_reason(
             "mxfp8_mqa.score_paged is unavailable (vendored package failed to "
             f"load, or this is not an NPU build){detail}"
         )
-    try:
-        _deep_select_topk()
-    except ImportError as exc:
-        return f"deep_select.topk is unavailable (required for this path): {exc}"
+    # try:
+    #     _deep_select_topk()
+    # except ImportError as exc:
+    #     return f"deep_select.topk is unavailable (required for this path): {exc}"
     return None
 
 
@@ -381,13 +380,17 @@ def compressed_block_topk_mxfp8(
     # one Ascend kernel that replaces the batch-mask + sort.  It consumes the
     # fp32 scores directly (deep_select >= 1.1.0 has a native Ascend fp32 top-k,
     # so this stays lossless and copy-free).
-    _, idx = _deep_select_topk()(
-        logits,
-        topk,
-        end=visible,
-        indices_type=torch.int32,
-        idx_oob_fill_value=-1,
-        return_value=False,
-    )
-    return idx.contiguous()
+    # _deep_select_topk
+    # _, idx = _deep_select_topk()(
+    #     logits,
+    #     topk,
+    #     end=visible,
+    #     indices_type=torch.int32,
+    #     idx_oob_fill_value=-1,
+    #     return_value=False,
+    # )
+    topk_idx = logits.topk(topk, dim=-1)[1]
+    visible = torch.isfinite(logits.gather(1, topk_idx))
+    topk_idx = torch.where(visible, topk_idx, torch.full_like(topk_idx, -1))
+    return topk_idx.contiguous()
 
