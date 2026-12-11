@@ -1280,7 +1280,7 @@ class GlmCsaMetadata:
         # (packed-MX) shift of a request must clear the whole slab.
         raw_rows_max = max(
             (
-                min(seq_lens[i], 2) + lens[i]
+                min(seq_lens[i], 2) + sfa_lens_host[i]
                 for i in real_idx
             ),
             default=0,
