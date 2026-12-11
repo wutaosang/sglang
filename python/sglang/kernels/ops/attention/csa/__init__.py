@@ -10,8 +10,11 @@ depends on ``sglang.kernels.ops.attention.csa`` instead of reaching into
 * ``glm_csa_indexer_opentile_ops`` 鈥?``csa_indexer.o`` binding: self-contained
   projection + compression + scoring + top-k from raw hidden states (fused
   prefill).
-* ``glm_csa_sfa`` 鈥?OpenTileAgent sparse-flash-attention (SFA) prefill / decode
+* ``glm_csa_sfa`` — OpenTileAgent sparse-flash-attention (SFA) prefill / decode
   / DCP partial bindings, including the packed-MXFP8 decode op.
+* ``glm_csa_sfa_mxfp8`` / ``glm_csa_sfa_decode_mxfp8`` — the framework-owned
+  packed-MX32 (``sfa_mx.o``) prefill and (``sfa_decode.o``) decode SFA runtimes
+  the ``glm_csa_sfa`` adapter drives.
 * ``glm_csa_mxfp8`` 鈥?MXFP8 row pack / unpack used by the compressed-KV cache
   and the raw-window cache.
 * ``glm_csa_dcp_remap`` 鈥?DCP decode helpers (empty-rank masking, LSE merge,

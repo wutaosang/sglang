@@ -760,7 +760,7 @@ def store_mxfp8_128_chunk(ub_u8, ub_u32, row, chunk_idx, lo, hi, u32_stride):
     target="ascend",
     pass_configs={PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False},
 )
-def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8, quant_mode=0, want_raw=0, online=False, wide_positions=False, emit_idx=True):
+def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8, quant_mode=0, online=False, wide_positions=False, emit_idx=True):
     H = 7168
     D_c = 512
     R = 2
@@ -788,7 +788,6 @@ def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8,
     num_state_slots = T.dynamic("num_state_slots")
     comp_total_rows = T.dynamic("comp_total_rows")
     max_comp = T.dynamic("max_comp")
-    kv_raw_rows = T.dynamic("kv_raw_rows")
 
     position_type = "int64" if wide_positions else "int32"
 
@@ -810,8 +809,8 @@ def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8,
         STATE_INDICES: T.Tensor((B_dyn,), "int32"),
         SLOT: T.Tensor((B_dyn, max_comp), "int32"),
         COMP_CACHE: T.Tensor((comp_total_rows, OUT_COLS), OUT_DTYPE),
-        RING_CACHE: T.Tensor((B_dyn, W_ring, OUT_COLS), OUT_DTYPE),
-        KV_RAW: T.Tensor((kv_raw_rows, D_c), "bfloat16"),
+        RING_CACHE: T.Tensor((B_dyn, W_ring, D_c), "bfloat16"),
+        KV_RAW: T.Tensor((T_total, D_c), "bfloat16"),
         RAW_IDX: T.Tensor((T_total, 3) if emit_idx else (B_dyn,), "int32"),
         WORK_BUF: T.Tensor((2, WAVE_ROWS, 4 * D_c), "float32"),
         HAS_SEQUSED: T.int32,
@@ -841,9 +840,7 @@ def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8,
             ub_ape = T.alloc_shared((R, 2 * D_c), "float32")                # 8KB
             ub_norm = T.alloc_shared((D_c,), "bfloat16")                    # 1KB
             ub_pool = T.alloc_shared((P2_ROWS // R, D_c), "float32")        # 16KB
-            ub_raw = T.alloc_shared((P2_ROWS, UB_OUT_COLS), OUT_DTYPE)      # 8.7KB or 16KB
-            raw_bf = T.alloc_shared((P2_ROWS if want_raw else 1, D_c), "bfloat16")
-            ub_raw_u32 = T.view(ub_raw, (P2_ROWS, U32_STRIDE), dtype="uint32") if quant_mode == 1 else None
+            raw_bf = T.alloc_shared((P2_ROWS, D_c), "bfloat16")
             ub_cmp = T.alloc_shared((P2_ROWS // R, UB_OUT_COLS), OUT_DTYPE) # 4.4KB or 8KB
             ub_cmp_u32 = T.view(ub_cmp, (P2_ROWS // R, U32_STRIDE), dtype="uint32") if quant_mode == 1 else None
             ub_ridx = T.alloc_shared((P2_ROWS, 8), "int32") if emit_idx else None                 # 0.5KB
@@ -1146,7 +1143,7 @@ def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8,
                             T.ascend_set_flag("MTE2_V", 1)
                             T.ascend_wait_flag("MTE2_V", 1)
 
-                            # 1) Raw KV RMSNorm + output (quant_mode selects cache encoding; want_raw selects continuous KV_RAW) + RAW_IDX
+                            # 1) BF16 raw KV for both outputs, plus optional ring indices
                             with T.SimdVF():
                                 mask32 = S.pset(32)
                                 one_v = S.vdup(T.float32(1.0), T.float32)
@@ -1169,14 +1166,8 @@ def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8,
                                         nw1 = S.vcvt(S.vld(ub_norm[ch * 128 + 64], "UNPK_B16"), T.float32)
                                         y0 = S.vmul(S.vmul(v0, inv, mask32), nw0, mask32)
                                         y1 = S.vmul(S.vmul(v1, inv, mask32), nw1, mask32)
-                                        if want_raw:
-                                            S.vsts(raw_bf[r, ch*128], S.vcvt(y0,T.bfloat16), mask32, dist="PK_B32")
-                                            S.vsts(raw_bf[r, ch*128+64], S.vcvt(y1,T.bfloat16), mask32, dist="PK_B32")
-                                        if quant_mode == 1:
-                                            store_mxfp8_128_chunk(ub_raw, ub_raw_u32, r, ch, y0, y1, U32_STRIDE)
-                                        else:
-                                            S.vsts(ub_raw[r, ch * 128], S.vcvt(y0, T.bfloat16), mask32, dist="PK_B32")
-                                            S.vsts(ub_raw[r, ch * 128 + 64], S.vcvt(y1, T.bfloat16), mask32, dist="PK_B32")
+                                        S.vsts(raw_bf[r, ch*128], S.vcvt(y0,T.bfloat16), mask32, dist="PK_B32")
+                                        S.vsts(raw_bf[r, ch*128+64], S.vcvt(y1,T.bfloat16), mask32, dist="PK_B32")
                             if emit_idx:
                                 for r in T.serial(n_raw):
                                     ap = pos_start + r
@@ -1192,9 +1183,8 @@ def build_compress_d512(weight_dtype: int = 1, num_cores: int = 32, pool_size=8,
                             for rr in T.serial(n_raw):
                                 # Each physical slot has at most one writer across all tiles.
                                 if lp0 + rr >= u_len - W_ring:
-                                    T.copy(ub_raw[rr, :OUT_COLS], RING_CACHE[b, (pos_start+rr)%W_ring, :])
-                            if want_raw:
-                                T.copy(raw_bf[:n_raw, :], KV_RAW[t0:t0+n_raw, :])
+                                    T.copy(raw_bf[rr, :], RING_CACHE[b, (pos_start+rr)%W_ring, :])
+                            T.copy(raw_bf[:n_raw, :], KV_RAW[t0:t0+n_raw, :])
                             if emit_idx:
                                 T.copy(ub_ridx[0:n_raw, 0:3], RAW_IDX[t0 : t0 + n_raw, 0:3])
                             T.ascend_set_flag("MTE3_V", 1)
@@ -1356,13 +1346,13 @@ def build_kernel(
     max_q_len=None,
     weight_dtype=0,
     quant_mode=0,
-    want_raw=0,
+    want_raw=None,
 ):
     """Return a launcher that specializes on TND geometry and the input ring capacity."""
     if weight_dtype not in (0, 1) or quant_mode not in (0, 1):
         raise ValueError("invalid quantization mode")
-    if want_raw not in (0, 1) or (want_raw and dim != 512):
-        raise ValueError("want_raw must be 0 or 1 and requires D=512 when enabled")
+    if want_raw is not None and want_raw != int(dim == 512):
+        raise ValueError("prefill writes kv_raw exactly for D=512; omit want_raw to use the stage default")
     mx = bool(weight_dtype)
     packed = bool(quant_mode)
     stride = dim + dim // 32 if packed else dim
@@ -1492,19 +1482,12 @@ def build_kernel(
             valid = [v for v in destinations if v >= 0]
             if any(v < -1 or v >= cache_rows for v in destinations) or len(set(valid)) != len(valid):
                 raise ValueError("invalid physical destination or request start")
-        width = 0
         if wide:
-            if (
-                (bool(want_raw) != (kv_raw is not None))
-                or kv_fun_ring_cache is None
-            ):
-                raise ValueError("D=512 requires kv_fun_ring_cache, and kv_raw exactly when want_raw=1")
-            if kv_fun_ring_cache.ndim != 3:
-                raise ValueError("expected kv_fun_ring_cache[B,W,stride]")
+            if kv_raw is None or kv_fun_ring_cache is None or kv_fun_ring_cache.ndim != 3:
+                raise ValueError("prefill requires kv_raw[T,D] and kv_fun_ring_cache[B,W,D]")
             width = kv_fun_ring_cache.shape[1]
-            if want_raw:
-                check_tensor(kv_raw, (t, dim), torch.bfloat16)
-            check_tensor(kv_fun_ring_cache, (b, width, stride), cd)
+            check_tensor(kv_raw, (t, dim), torch.bfloat16)
+            check_tensor(kv_fun_ring_cache, (b, width, dim), torch.bfloat16)
             if raw_idx is not None:
                 check_tensor(raw_idx, (t, 3), torch.int32)
             if width < 1:
@@ -1525,15 +1508,13 @@ def build_kernel(
         sx,sk,sg = (tuple(_scale_words(a, torch.int16) for a in (x_scale,wkv_scale,wgate_scale))
                     if mx else (dummy,dummy,dummy))
         work = torch.empty((2,1024 if wide else 4096,4*dim),dtype=torch.float32,device=x.device)
-        if want_raw:
-            kv_raw.zero_()
         extra = ()
         if wide:
-            raw = kv_raw if want_raw else torch.empty((1,dim),dtype=torch.bfloat16,device=x.device)
-            extra = (kv_fun_ring_cache, raw, raw_idx if raw_idx is not None else state_indices)
+            kv_raw.zero_()
+            extra = (kv_fun_ring_cache, kv_raw, raw_idx if raw_idx is not None else state_indices)
         impl = build_compress_d512 if wide else build_compress_d128
         options = {"emit_idx": raw_idx is not None} if wide else {}
-        kernel = impl(weight_dtype,32,ring_rows,quant_mode,want_raw,online,wide_positions,**options)
+        kernel = impl(weight_dtype,32,ring_rows,quant_mode,online=online,wide_positions=wide_positions,**options)
         used = state_indices if seqused is None else seqused
         kernel(x,xbf,sx,wkv,wgate,sk,sg,cu_seqlens,start_pos,used,
                ape if has_ape else torch.zeros((2,2*dim),device=x.device,dtype=torch.float32),

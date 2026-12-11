@@ -356,7 +356,7 @@ state_cache[row, :, :]   shape [C, 4·D_c]   fp32   pre-ape
 
 ## 12. 验收口径
 
-PyTorch 参考入口为 `reference.launch_ref(x, cu_seqlens, start_pos, stage="prefill", **tensors)`。其张量参数名与设备 launch 一致。将构建时的 eps、weight_dtype、quant_mode、want_raw 作为关键字传入参考。stage 可选 prefill、chunkprefill、decode、target_verify；后两者限制段长 ≤ C−2。对拍时分别为参考与设备准备独立的缓存副本。接口表中的 comp 结果均指 comp_cache 内有效行。
+PyTorch 参考入口为 `test_csa.py::compress_ref(x, cu_seqlens, start_pos, wkv, wgate, ape, norm_w, ..., seqused=None, kv_fun_ring_cache=..., ...)`，其张量参数名与设备 launch 一致；`D_c / weight_dtype / norm_eps / seqused` 作为关键字传入。`build_kernel` 接受 `max_reqs, hidden, dim, slots, capacity, cache_rows, eps` 与 `max_T / max_q_len / weight_dtype / quant_mode / want_raw`。`compress_ref` 当前只实现一次前向（prefill / chunkprefill / decode 单步 / 整个 verify 候选段等价），不区分 stage。对拍时分别为参考与设备准备独立的缓存副本。接口表中的 comp 结果均指 comp_cache 内有效行。
 
 
 - **② compress**：`kv_comp` / `kv_raw` / `idx_comp` 与参考压缩器逐序列容差内一致（见 §16）；主/私有两次调用各自与对应实例独立路径一致。
@@ -446,12 +446,13 @@ data 使用 `E4M3FN`，沿通道每 `mx_block = 32` 元素一组，不跨行。�
 a          = max(abs(float(z)))
 clamped    = max(a, 1e-4)
 bits       = uint32_bits(float32(clamped * (1.0 / 448.0)))
-scale_byte = clamp(((bits - 1) >> 23) + 1, 0, 254)      # 向上取整到 2 的整数次幂；全 0 块固定得 105 (2^-22)
+scale_byte = clamp((bits + 0x007FFFFF) >> 23, 0, 254)   # 向上取整到 2 的整数次幂；全 0 块固定得 105 (2^-22)
 inv_scale  = float32_from_bits((254 - scale_byte) << 23) # 精确 2^(127 - scale_byte)
 data       = E4M3FN_RNE_SAT(float(z) * inv_scale)
 ```
 
 - **RNE** 为最近偶数舍入，**SAT** 为饱和到 `±448`，保留次正规数；全零组统一输出正零 `data`、固定 `scale_byte = 105`（对应 $2^{-22}$）。
+- `+ 0x007FFFFF`（尾数全置 1）与 `((bits - 1) >> 23) + 1` 在有限正输入上逐位等价，参考实现见 `test_csa.py::quantize_mxfp8_matrix`。
 - 因 scale 严格向上取整，所有有限输入缩放后天然落于 `[-448, 448]` 不溢出；解码公式为 `float(data[d]) * 2^(scale_byte[d // 32] - 127)`。
 - 指数选择遵循上述位运算精确定义，优化实现须在二次幂阈值及相邻值上与参考逐字节一致。
 - 第一版不支持 NaN/Inf 输入，要求有效路径 FP32 中间值有限且可表示。
@@ -470,4 +471,4 @@ data       = E4M3FN_RNE_SAT(float(z) * inv_scale)
 8. **实现自由度**：本统一规格本身不强制单 kernel，可拆分或融合，但调用完成时所有输出和持久缓存须满足契约，并保证旧历史读取与写回不竞争（Decode 专项交付仍以单次 launch 为性能目标）。
 9. **实施状态说明**：文档补全不代表现有 TileLang 代码已支持全部路径，W8A8 MXFP8 与 KV 缓存量化需按本契约分别实现与真机验证。
 
-在解压目录运行 `python -m unittest -v test_compressor` 可验证接口、参考结果和跨步缓存。在配置了 torch_npu 与 Ascend TileLang 的 9582 环境中，测试还会运行 prefill 与 decode 实卡用例。
+在解压目录运行 `python test_csa.py d512 <weight_dtype> [pool_size]`（或 `d128`）可验证接口、参考结果和跨步缓存；`csa_dim` 模块为本目录之外的集成封装。在配置了 torch_npu 与 Ascend TileLang 的 9582 环境中，测试还会运行 prefill 与 decode 实卡用例。

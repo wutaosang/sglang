@@ -481,10 +481,8 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # ``max_batch`` (= ``csa_num_request_slots``) already covers the
             # request pool and the padded graph batch, so a replay never runs
             # past the rows.
-            raw_row_width = (
-                self.csa_comp_row_width if self.csa_kv_mxfp8 else self.csa_head_dim
-            )
-            raw_dtype = torch.uint8 if self.csa_kv_mxfp8 else torch.bfloat16
+            raw_row_width = self.csa_head_dim
+            raw_dtype = torch.bfloat16
             # Per layer: each CSA layer has its own ``wkv`` raw projection.
             # ``empty`` (not ``zeros``): under graph capture a memset would be
             # recorded and wipe the compressor's ring output on every replay.

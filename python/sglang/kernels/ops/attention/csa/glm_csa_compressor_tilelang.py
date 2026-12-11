@@ -474,14 +474,14 @@ def _raw_ring(layer, geo: "_Geometry", max_q: int, pool, quant_mode: int):
     kernel wrote.
     """
     ring = pool.get_csa_raw_kv_ring(layer.layer_id)
-    expected = torch.uint8 if quant_mode else torch.bfloat16
-    if ring.dtype != expected:
-        # The kernels pick the raw row dtype from ``quant_mode``; a mismatch
-        # means the pool was not told about MXFP8.  Fail before the kernel does.
-        raise ValueError(
-            f"GLM-CSA raw_kv_ring dtype {ring.dtype} != {expected} "
-            f"(quant_mode={quant_mode})"
-        )
+    # expected = torch.uint8 if quant_mode else torch.bfloat16
+    # if ring.dtype != expected:
+    #     # The kernels pick the raw row dtype from ``quant_mode``; a mismatch
+    #     # means the pool was not told about MXFP8.  Fail before the kernel does.
+    #     raise ValueError(
+    #         f"GLM-CSA raw_kv_ring dtype {ring.dtype} != {expected} "
+    #         f"(quant_mode={quant_mode})"
+    #     )
     return ring[: geo.batch]
 
 

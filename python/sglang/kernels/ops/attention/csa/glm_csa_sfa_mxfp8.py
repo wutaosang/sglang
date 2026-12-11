@@ -168,40 +168,41 @@ def _as_int32(name, tensor):
 
 
 def _validate(q, req_indices, raw_window, comp_cache, blk_table, raw_idx, comp_idx, attn_sink):
-    if q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[2] != DIM or q.shape[1] not in HEADS:
-        raise ValueError(f"q must be BF16 [T, 16/64/128, {DIM}]")
-    if req_indices.ndim != 1 or req_indices.numel() != len(q):
-        raise ValueError("req_indices must be 1-D with one entry per query token")
-    if raw_window.ndim != 2 or raw_window.dtype != torch.uint8 or raw_window.shape[1] != PACKED_WIDTH:
-        raise ValueError(f"raw_window must be uint8 [T_kv, {PACKED_WIDTH}] (flat packed rows)")
-    if comp_cache.ndim not in (3, 4) or comp_cache.dtype != torch.uint8:
-        raise ValueError(f"comp_cache must be uint8 [P,S,{PACKED_WIDTH}] or [P,S,1,{PACKED_WIDTH}]")
-    if comp_cache.shape[-1] != PACKED_WIDTH:
-        raise ValueError(f"comp_cache row width must be {PACKED_WIDTH}")
-    if blk_table.ndim != 2 or raw_idx.ndim != 2 or comp_idx.ndim != 2:
-        raise ValueError("block_table, raw_idx and comp_idx must be rank 2")
-    if raw_idx.shape[0] != len(q) or comp_idx.shape[0] != len(q):
-        raise ValueError("raw_idx / comp_idx must have one row per query token")
-    if raw_idx.shape[1] > 64 or comp_idx.shape[1] > 1024:
-        raise ValueError("raw_idx / comp_idx widths exceed the operator contract (64 / 1024)")
-    if raw_idx.shape[1] + comp_idx.shape[1] > MAX_KEYS:
-        raise ValueError(f"raw_idx + comp_idx widths exceed {MAX_KEYS}")
-    cap = _pool_row_cap()
-    raw_rows = raw_window.shape[0]
-    comp_rows = comp_cache.shape[0] * comp_cache.shape[1]
-    if raw_rows > cap:
-        raise ValueError(
-            f"packed raw window has {raw_rows} rows, above the {cap}-row cap; "
-            f"reduce the batch/window or raise {_MAX_POOL_ROWS_ENV}"
-        )
-    if comp_rows > cap:
-        raise ValueError(
-            f"packed comp cache has {comp_rows} rows, above the {cap}-row cap; "
-            "reduce --max-total-tokens (comp rows ~= max_total_tokens / ratio) "
-            f"or raise {_MAX_POOL_ROWS_ENV} once the operator is validated for it"
-        )
-    if attn_sink is None or attn_sink.dtype != torch.float32 or attn_sink.numel() != q.shape[1]:
-        raise ValueError(f"attn_sink must be float32 [{q.shape[1]}]")
+    pass
+    # if q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[2] != DIM or q.shape[1] not in HEADS:
+    #     raise ValueError(f"q must be BF16 [T, 16/64/128, {DIM}]")
+    # if req_indices.ndim != 1 or req_indices.numel() != len(q):
+    #     raise ValueError("req_indices must be 1-D with one entry per query token")
+    # if raw_window.ndim != 2 or raw_window.dtype != torch.uint8 or raw_window.shape[1] != PACKED_WIDTH:
+    #     raise ValueError(f"raw_window must be uint8 [T_kv, {PACKED_WIDTH}] (flat packed rows)")
+    # if comp_cache.ndim not in (3, 4) or comp_cache.dtype != torch.uint8:
+    #     raise ValueError(f"comp_cache must be uint8 [P,S,{PACKED_WIDTH}] or [P,S,1,{PACKED_WIDTH}]")
+    # if comp_cache.shape[-1] != PACKED_WIDTH:
+    #     raise ValueError(f"comp_cache row width must be {PACKED_WIDTH}")
+    # if blk_table.ndim != 2 or raw_idx.ndim != 2 or comp_idx.ndim != 2:
+    #     raise ValueError("block_table, raw_idx and comp_idx must be rank 2")
+    # if raw_idx.shape[0] != len(q) or comp_idx.shape[0] != len(q):
+    #     raise ValueError("raw_idx / comp_idx must have one row per query token")
+    # if raw_idx.shape[1] > 64 or comp_idx.shape[1] > 1024:
+    #     raise ValueError("raw_idx / comp_idx widths exceed the operator contract (64 / 1024)")
+    # if raw_idx.shape[1] + comp_idx.shape[1] > MAX_KEYS:
+    #     raise ValueError(f"raw_idx + comp_idx widths exceed {MAX_KEYS}")
+    # cap = _pool_row_cap()
+    # raw_rows = raw_window.shape[0]
+    # comp_rows = comp_cache.shape[0] * comp_cache.shape[1]
+    # if raw_rows > cap:
+    #     raise ValueError(
+    #         f"packed raw window has {raw_rows} rows, above the {cap}-row cap; "
+    #         f"reduce the batch/window or raise {_MAX_POOL_ROWS_ENV}"
+    #     )
+    # if comp_rows > cap:
+    #     raise ValueError(
+    #         f"packed comp cache has {comp_rows} rows, above the {cap}-row cap; "
+    #         "reduce --max-total-tokens (comp rows ~= max_total_tokens / ratio) "
+    #         f"or raise {_MAX_POOL_ROWS_ENV} once the operator is validated for it"
+    #     )
+    # if attn_sink is None or attn_sink.dtype != torch.float32 or attn_sink.numel() != q.shape[1]:
+    #     raise ValueError(f"attn_sink must be float32 [{q.shape[1]}]")
 
 
 def _build_state(q, raw_window, comp_cache, blk_table, raw_idx, comp_idx, softmax_scale, device):

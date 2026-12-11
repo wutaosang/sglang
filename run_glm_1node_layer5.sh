@@ -11,7 +11,7 @@ sleep 3
 
 
 NODE_IPS=(
-    '141.61.45.121'
+    '141.61.45.122'
 )
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang/python:$PYTHONPATH
@@ -48,15 +48,18 @@ export DEEPEP_HCCL_BUFFSIZE=600
 # while sfa_decode.o is a device ELF.
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8_DIR=/mnt/share/t00882532/Code1209/sfaop
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_DIR=/mnt/share/t00882532/Code1209/sfaop
-export SGLANG_GLM_CSA_SFA_PREFILL_MAX_POOL_ROWS=16777216
+
 export SGLANG_GLM_CSA_SFA_PREFILL=1
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8=1
 #export ASCEND_FAKE_TOPK=1
 
  
-export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang  # compressor_v2
+export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang
 export SGLANG_GLM_CSA_INDEXER_P128=1
+
+# export SGLANG_GLM_CSA_COMPRESSOR_IMPL=compressor_v2
+# export SGLANG_GLM_CSA_INDEXER_P128=1
 
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
@@ -80,7 +83,7 @@ for i in "${!NODE_IPS[@]}"; do
             --chunked-prefill-size $((1024 * DP_SIZE)) \
             --max-prefill-tokens 160000 \
             --trust-remote-code \
-            --mem-fraction-static 0.79 \
+            --mem-fraction-static 0.7 \
             --disable-prefill-cuda-graph \
             --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
             --cuda-graph-bs-decode 2 4 \
@@ -98,6 +101,9 @@ for i in "${!NODE_IPS[@]}"; do
 done
 exit
 
+            # --disable-decode-cuda-graph \
+            # --cuda-graph-backend-decode=disabled \
+            # --cuda-graph-bs-decode 2 4 \
 # --cuda-graph-max-bs-decode $((PER_RANK_BS * ATTN_TP_SIZE)) \
 #/mnt/share/t00882532/weight/glmx-w4a8
 # --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \

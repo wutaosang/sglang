@@ -137,13 +137,13 @@ def build_kernel(
     max_q_len=None,
     weight_dtype=0,
     quant_mode=0,
-    want_raw=0,
+    want_raw=None,
 ):
     """Return a launcher that specializes on TND geometry and the input ring capacity."""
     if weight_dtype not in (0, 1) or quant_mode not in (0, 1):
         raise ValueError("invalid quantization mode")
-    if want_raw not in (0, 1) or (want_raw and dim != 512):
-        raise ValueError("want_raw must be 0 or 1 and requires D=512 when enabled")
+    if want_raw not in (None, 0):
+        raise ValueError("decode only writes raw KV to the ring; use want_raw=0 or omit it")
     mx = bool(weight_dtype)
     packed = bool(quant_mode)
     operand = "float8_e4m3fn" if mx else BF16
@@ -211,7 +211,6 @@ def build_kernel(
             Ring,
             Cache,
             Work,
-            Raw,
             Window,
             Idx,
         ):
@@ -469,34 +468,10 @@ def build_kernel(
                                                     )
                                         for r in T.serial(tile_len):
                                             if r < valid_tile:
-                                                if want_raw:
-                                                    T.copy(raw_six[r, :], Raw[begin + offset + r, :])
-                                                if packed:
-                                                    encode_vector_row(
-                                                        T.view(raw_six, (6 * dim,), BF16),
-                                                        encoded,
-                                                        encoded,
-                                                        r * dim,
-                                                        dim,
-                                                        dim,
-                                                    )
-                                                    T.copy(encoded, Window[b, (start + offset + r) % max(width, 1), :])
-                                                else:
-                                                    T.copy(raw_six[r, :], Window[b, (start + offset + r) % max(width, 1), :])
+                                                T.copy(raw_six[r, :], Window[b, (start + offset + r) % max(width, 1), :])
                                             else:
-                                                if want_raw:
-                                                    T.fill(out, 0.0)
-                                                    T.copy(out, Raw[begin + offset + r, :])
-                                                if packed:
-                                                    T.fill(T.view(encoded, (stride // 4,), I32), 0)
-                                                    T.copy(encoded, Window[b, (start + offset + r) % max(width, 1), :])
-                                                else:
-                                                    T.fill(out, 0.0)
-                                                    T.copy(out, Window[b, (start + offset + r) % max(width, 1), :])
-                            elif want_raw and not dual_vector:
-                                T.fill(out, 0.0)
-                                for r in T.serial(length):
-                                    T.copy(out, Raw[begin + r, :])
+                                                T.fill(out, 0.0)
+                                                T.copy(out, Window[b, (start + offset + r) % max(width, 1), :])
                     if wide and shard == 0 and not dual_vector:
                         for b_idx in T.serial(batch):
                             s0 = T.int64(Starts[b_idx])
@@ -586,37 +561,12 @@ def build_kernel(
                                         S.vsts(raw_six[r, c], S.vcvt(y, BF16, mask), mask, "PK_B32")
                             for r in T.serial(length):
                                 if r < valid_length:
-                                    if want_raw:
-                                        T.copy(raw_six[r, :], Raw[begin + r, :])
-                                    if packed:
-                                        encode_vector_row(
-                                            T.view(raw_six, (6 * dim,), BF16),
-                                            encoded,
-                                            encoded,
-                                            r * dim,
-                                            dim,
-                                            dim,
-                                        )
-                                        T.copy(encoded, Window[b, (start + r) % max(width, 1), :])
-                                    else:
-                                        T.copy(raw_six[r, :], Window[b, (start + r) % max(width, 1), :])
+                                    T.copy(raw_six[r, :], Window[b, (start + r) % max(width, 1), :])
                                 else:
-                                    if want_raw:
-                                        T.fill(out, 0.0)
-                                        T.copy(out, Raw[begin + r, :])
-                                    if packed:
-                                        T.fill(T.view(encoded, (stride // 4,), I32), 0)
-                                        T.copy(encoded, Window[b, (start + r) % max(width, 1), :])
-                                    else:
-                                        T.fill(out, 0.0)
-                                        T.copy(out, Window[b, (start + r) % max(width, 1), :])
-                        elif want_raw:
-                            # In the dual-vector schedule subcore 1 owns every Raw row, including pad requests.
-                            T.fill(out, 0.0)
-                            for r in T.unroll(6):
-                                T.copy(out, Raw[begin + r, :])
+                                    T.fill(out, 0.0)
+                                    T.copy(out, Window[b, (start + r) % max(width, 1), :])
 
-        if mx and want_raw:
+        if mx and wide:
 
             @T.prim_func
             def compressor_decode(
@@ -638,8 +588,7 @@ def build_kernel(
                 Ring: T.Tensor((slots, ring_rows, 4 * dim), F32),
                 Cache: T.Tensor((cache_rows, stride), cache_type),
                 Work: T.Tensor((8, 4, m_rows, n_col), F32),
-                Raw: T.Tensor((total, dim), BF16),
-                Window: T.Tensor((batch, width, stride), cache_type),
+                Window: T.Tensor((batch, width, dim), BF16),
                 Idx: T.Tensor((total, 3), I32),
             ):
                 run(
@@ -661,55 +610,6 @@ def build_kernel(
                     Ring,
                     Cache,
                     Work,
-                    Raw,
-                    Window,
-                    Idx,
-                )
-        elif mx and wide:
-
-            @T.prim_func
-            def compressor_decode(
-                X: T.Tensor((total, hidden), source_type),
-                Wkv: T.Tensor((2 * dim, hidden), operand),
-                Wgate: T.Tensor((2 * dim, hidden), operand),
-                SX: T.Tensor((total, hidden // 64), "uint16"),
-                SWK: T.Tensor((2 * dim, hidden // 64), "uint16"),
-                SWG: T.Tensor((2 * dim, hidden // 64), "uint16"),
-                XQ: T.Tensor((total, hidden), "uint8"),
-                XS: T.Tensor((total, hidden // 32), "uint8"),
-                Gamma: T.Tensor((dim,), BF16),
-                Bias: T.Tensor((2, 2 * dim), F32),
-                Cu: T.Tensor((batch + 1,), I32),
-                Starts: T.Tensor((batch,), I32),
-                Used: T.Tensor((batch,), I32),
-                Ids: T.Tensor((batch,), I32),
-                Dest: T.Tensor((batch, dest_width), I32),
-                Ring: T.Tensor((slots, ring_rows, 4 * dim), F32),
-                Cache: T.Tensor((cache_rows, stride), cache_type),
-                Work: T.Tensor((8, 4, m_rows, n_col), F32),
-                Window: T.Tensor((batch, width, stride), cache_type),
-                Idx: T.Tensor((total, 3), I32),
-            ):
-                run(
-                    X,
-                    SX,
-                    SWK,
-                    SWG,
-                    XQ,
-                    XS,
-                    Wkv,
-                    Wgate,
-                    Gamma,
-                    Bias,
-                    Cu,
-                    Starts,
-                    Used,
-                    Ids,
-                    Dest,
-                    Ring,
-                    Cache,
-                    Work,
-                    Cache,
                     Window,
                     Idx,
                 )
@@ -756,52 +656,7 @@ def build_kernel(
                     Cache,
                     Work,
                     Cache,
-                    Cache,
                     Ids,
-                )
-        elif want_raw:
-
-            @T.prim_func
-            def compressor_decode(
-                X: T.Tensor((total, hidden), source_type),
-                Wkv: T.Tensor((2 * dim, hidden), operand),
-                Wgate: T.Tensor((2 * dim, hidden), operand),
-                Gamma: T.Tensor((dim,), BF16),
-                Bias: T.Tensor((2, 2 * dim), F32),
-                Cu: T.Tensor((batch + 1,), I32),
-                Starts: T.Tensor((batch,), I32),
-                Used: T.Tensor((batch,), I32),
-                Ids: T.Tensor((batch,), I32),
-                Dest: T.Tensor((batch, dest_width), I32),
-                Ring: T.Tensor((slots, ring_rows, 4 * dim), F32),
-                Cache: T.Tensor((cache_rows, stride), cache_type),
-                Work: T.Tensor((8, 4, m_rows, n_col), F32),
-                Raw: T.Tensor((total, dim), BF16),
-                Window: T.Tensor((batch, width, stride), cache_type),
-                Idx: T.Tensor((total, 3), I32),
-            ):
-                run(
-                    X,
-                    Cu,
-                    Cu,
-                    Cu,
-                    Cu,
-                    Cu,
-                    Wkv,
-                    Wgate,
-                    Gamma,
-                    Bias,
-                    Cu,
-                    Starts,
-                    Used,
-                    Ids,
-                    Dest,
-                    Ring,
-                    Cache,
-                    Work,
-                    Raw,
-                    Window,
-                    Idx,
                 )
         elif wide:
 
@@ -820,7 +675,7 @@ def build_kernel(
                 Ring: T.Tensor((slots, ring_rows, 4 * dim), F32),
                 Cache: T.Tensor((cache_rows, stride), cache_type),
                 Work: T.Tensor((8, 4, m_rows, n_col), F32),
-                Window: T.Tensor((batch, width, stride), cache_type),
+                Window: T.Tensor((batch, width, dim), BF16),
                 Idx: T.Tensor((total, 3), I32),
             ):
                 run(
@@ -842,11 +697,10 @@ def build_kernel(
                     Ring,
                     Cache,
                     Work,
-                    Cache,
                     Window,
                     Idx,
                 )
-        elif True:
+        else:
 
             @T.prim_func
             def compressor_decode(
@@ -883,7 +737,6 @@ def build_kernel(
                     Ring,
                     Cache,
                     Work,
-                    Cache,
                     Cache,
                     Ids,
                 )
@@ -968,8 +821,10 @@ def build_kernel(
                 or max(expected, default=0) > slot.shape[1]
             ):
                 raise ValueError("invalid compression counts")
-        if not wide and any(a is not None for a in (kv_raw, kv_fun_ring_cache, raw_idx)):
-            raise ValueError("raw buffers require D=512")
+        if kv_raw is not None:
+            raise ValueError("decode writes only the raw ring; omit kv_raw")
+        if (raw_idx is not None) != wide:
+            raise ValueError("raw_idx is required exactly for D=512 decode")
 
         wd = torch.float8_e4m3fn if mx else torch.bfloat16
         cd = torch.uint8 if packed else torch.bfloat16
@@ -1005,26 +860,18 @@ def build_kernel(
             valid = [v for v in destinations if v >= 0]
             if any(v < -1 or v >= cache_rows for v in destinations) or len(set(valid)) != len(valid):
                 raise ValueError("invalid physical destination or request start")
+        if not wide and kv_fun_ring_cache is not None:
+            raise ValueError("raw buffers require D=512")
         width = 0
         if wide:
-            if (
-                (bool(want_raw) != (kv_raw is not None))
-                or any(a is None for a in (kv_fun_ring_cache, raw_idx))
-            ):
-                raise ValueError("D=512 requires kv_fun_ring_cache and raw_idx, and kv_raw exactly when want_raw=1")
-            if kv_fun_ring_cache.ndim != 3:
-                raise ValueError("expected kv_fun_ring_cache[B,W,stride]")
+            if kv_fun_ring_cache is None or kv_fun_ring_cache.ndim != 3:
+                raise ValueError("decode requires kv_fun_ring_cache[B,W,D]")
             width = kv_fun_ring_cache.shape[1]
-            if want_raw:
-                check_tensor(kv_raw, (t, dim), torch.bfloat16)
-            check_tensor(kv_fun_ring_cache, (b, width, stride), cd)
+            check_tensor(kv_fun_ring_cache, (b, width, dim), torch.bfloat16)
             check_tensor(raw_idx, (t, 3), torch.int32)
             if not capturing:
                 for request_slot, length, start in zip(ids, lengths, starts):
-                    if request_slot < 0 or length == 0:
-                        continue
-                    history = min(2, start)
-                    if history + length > width:
+                    if request_slot >= 0 and length and min(2, start) + length > width:
                         raise ValueError("raw window does not cover history")
         if not t:
             return
@@ -1086,7 +933,6 @@ def build_kernel(
             state_cache,
             comp_cache.view(cache_rows, stride),
             work,
-            *((kv_raw,) if want_raw else ()),
             *((kv_fun_ring_cache, raw_idx) if wide else ()),
         )
 
@@ -1120,12 +966,9 @@ def build_kernel(
 #     dest = torch.arange(batch * stride, device=device, dtype=torch.int32).reshape(batch, stride)
 #     extras = {}
 #     if dim == 512:
-#         extras = dict(
-#             kv_raw=zeros((total, dim), torch.bfloat16),
-#             kv_fun_ring_cache=zeros((batch, 2 + q, dim), torch.bfloat16),
-#             raw_idx=zeros((total, 3), torch.int32),
-#         )
-#     fn = build_kernel(batch, 7168, dim, batch, cache_rows=pages * 128, want_raw=int(dim == 512))
+#         extras["kv_fun_ring_cache"] = zeros((batch, 2 + q, dim), torch.bfloat16)
+#         extras["raw_idx"] = zeros((total, 3), torch.int32)
+#     fn = build_kernel(batch, 7168, dim, batch, cache_rows=pages * 128)
 #     fn(
 #         zeros((total, 7168), torch.bfloat16),
 #         bounds,

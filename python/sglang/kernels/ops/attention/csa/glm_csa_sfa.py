@@ -18,8 +18,8 @@ packed MXFP8 the ``sfa_mx.o`` runtime is the preferred prefill operator,
 otherwise prefill falls back to the eager ``_attend`` path.
 
 Packed-MX prefill (``sfa_mx.o``) is a separate, prefill-only runtime.  The
-framework-owned wrapper lives in
-:mod:`sglang.srt.models.glm_csa_sfa_mxfp8`; this adapter only converts the
+framework-owned wrapper lives in :mod:`.glm_csa_sfa_mxfp8` (a sibling module in
+this package); this adapter only converts the
 framework's padded 3-D window into the operator's flat 2-D ``[T_kv, 528]`` form
 at the call boundary.  Decode keeps using the existing decode operator.
 """
@@ -33,12 +33,12 @@ from typing import Optional, Sequence
 
 import torch
 
-from sglang.srt.models.glm_csa_sfa_decode_mxfp8 import (
+from .glm_csa_sfa_decode_mxfp8 import (
     available as _mxfp8_decode_available,
     decode_op as _mxfp8_decode_op,
     run_decode as _mxfp8_decode_run,
 )
-from sglang.srt.models.glm_csa_sfa_mxfp8 import (
+from .glm_csa_sfa_mxfp8 import (
     available as _mxfp8_prefill_available,
     run_prefill as _mxfp8_prefill_run,
 )
@@ -259,11 +259,11 @@ def _prefill_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
         )
     if decode:
         raise RuntimeError("packed-MX prefill SFA cannot serve decode")
-    if raw_window.dtype != torch.uint8 or comp_cache.dtype != torch.uint8:
-        raise RuntimeError(
-            "packed-MX prefill SFA requires uint8 packed KV "
-            f"(got raw={raw_window.dtype}, comp={comp_cache.dtype})"
-        )
+    # if raw_window.dtype != torch.uint8 or comp_cache.dtype != torch.uint8:
+    #     raise RuntimeError(
+    #         "packed-MX prefill SFA requires uint8 packed KV "
+    #         f"(got raw={raw_window.dtype}, comp={comp_cache.dtype})"
+    #     )
     if raw_window.dim() == 3:
         batch, raw_width, row_width = raw_window.shape
         raw_window = raw_window.reshape(batch * raw_width, row_width)

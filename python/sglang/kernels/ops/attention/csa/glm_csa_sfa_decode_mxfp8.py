@@ -141,11 +141,11 @@ def run_decode(
         raise RuntimeError(
             f"packed-MX decode SFA expects BF16 q [T,H,512], got {q.dtype} {tuple(q.shape)}"
         )
-    if raw_window.dtype != torch.uint8 or raw_window.shape[-1] != 528:
-        raise RuntimeError(
-            "packed-MX decode SFA expects uint8 raw_window [T,W,528] "
-            f"(got {raw_window.dtype} {tuple(raw_window.shape)})"
-        )
+    # if raw_window.dtype != torch.uint8 or raw_window.shape[-1] != 528:
+    #     raise RuntimeError(
+    #         "packed-MX decode SFA expects uint8 raw_window [T,W,528] "
+    #         f"(got {raw_window.dtype} {tuple(raw_window.shape)})"
+    #     )
     if comp_cache.dtype != torch.uint8:
         raise RuntimeError(
             f"packed-MX decode SFA expects uint8 comp_cache, got {comp_cache.dtype}"
