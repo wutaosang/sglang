@@ -165,6 +165,16 @@ class ExpertDistributionRecorder(ABC):
     def on_select_experts(self, topk_ids: torch.Tensor):
         pass
 
+    def _hook_enabled(self) -> bool:
+        """Whether on_select_experts will actually consume its argument.
+
+        The noop base never consumes; the real recorder overrides this to also
+        return True during recording or CUDA-graph capture. Call sites that
+        build recorder-only tensors (e.g. NPU padded-row masks) use this to skip
+        the construction work when the result would be discarded.
+        """
+        return False
+
     def get_current_pass_count_buffer(self):
         return None
 
