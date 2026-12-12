@@ -1830,6 +1830,29 @@ class HybridLinearAttnBackend(AttentionBackend):
                 **kwargs,
             )
 
+    @property
+    def supports_post_verify_state_commit(self) -> bool:
+        return getattr(self.full_attn_backend, "supports_post_verify_state_commit", False)
+
+    def commit_state_after_mtp_verify(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        last_correct_step_indices: torch.Tensor,
+        accept_lens: torch.Tensor,
+        seq_lens: torch.Tensor,
+        state_slots: Optional[ForwardStateSlots] = None,
+        steps_to_track: Optional[torch.Tensor] = None,
+    ) -> None:
+        self.full_attn_backend.commit_state_after_mtp_verify(
+            req_pool_indices=req_pool_indices,
+            last_correct_step_indices=last_correct_step_indices,
+            accept_lens=accept_lens,
+            seq_lens=seq_lens,
+            state_slots=state_slots,
+            steps_to_track=steps_to_track,
+        )
+
     def forward_state_slots(
         self, num_requests: int, track_ids: Optional[torch.Tensor]
     ) -> ForwardStateSlots:

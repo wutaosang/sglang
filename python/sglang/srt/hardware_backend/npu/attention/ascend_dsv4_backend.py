@@ -16,7 +16,6 @@ from sgl_kernel_npu.operators import indexer as npu_indexer_ops
 from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
 from sgl_kernel_npu.operators import norm as npu_norm_ops
 from sgl_kernel_npu.operators import quant as npu_quant_ops
-
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -28,6 +27,18 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsv4.metadata import (
+    gather_request_token_slots,
+    low_ratio_compression_rows,
+    stable_compact_1d,
+)
+from sglang.srt.layers.attention.glm_csa_backend import (
+    GlmCsaAttentionMixin,
+)
+from sglang.srt.layers.attention.glm_csa_backend import (
+    _dcp_decode_enabled as _glm_csa_dcp_decode_enabled,
+)
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -46,6 +57,8 @@ from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.glm_csa_backend import CsaLayerInputs
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -260,7 +273,9 @@ def _build_explicit_state_block_table(
     if compress_ratio == 4:
         # Masked history/ragged columns are still indexed before torch.where.
         safe_positions = positions.clamp(0, req_to_token.shape[1] - 1)
-        full_locs = req_to_token[req_pool_indices[:, None], safe_positions]
+        full_locs = gather_request_token_slots(
+            req_to_token, req_pool_indices, safe_positions
+        )
         swa_locs = token_to_kv_pool.translate_loc_from_full_to_swa(full_locs)
         state_locs = state_pool.translate_from_swa_loc_to_state_loc(swa_locs)
     else:
@@ -2293,31 +2308,7 @@ class LowRatioCompressAscendBackendMixin:
             for ratio in ratios:
                 self._build_dsv41_ratio_metadata(forward_batch, ratio)
 
-    @staticmethod
-    def _dsv41_ratio_row_values(
-        positions: torch.Tensor,
-        out_loc: torch.Tensor,
-        ratio: int,
-        page_size: int,
-        row_live: Optional[torch.Tensor] = None,
-    ):
-        """Shared eager/replay row selection for one low ratio.
-
-        Returns ``(keep, pos_values, slot_values)`` over the flat token rows:
-        ``keep`` marks rows closing a ``ratio``-token group with a real slot
-        (slots below one page are the reserved dummy page), ``pos_values`` the
-        group-start position ``(position // ratio) * ratio``, ``slot_values``
-        the compressed slot ``full_loc // ratio``. ``row_live`` optionally drops
-        padding rows. Callers compact (ratio > 1) or mask in place (ratio == 1,
-        whose row order must not shift), so eager and every replay variant
-        share one formula.
-        """
-        keep = ((positions % ratio) == (ratio - 1)) & (out_loc >= page_size)
-        if row_live is not None:
-            keep = keep & (row_live > 0)
-        if ratio == 1:
-            return keep, positions, out_loc
-        return keep, (positions // ratio) * ratio, out_loc // ratio
+    _dsv41_ratio_row_values = staticmethod(low_ratio_compression_rows)
 
     def _build_dsv41_ratio_metadata(
         self, forward_batch: ForwardBatch, ratio: int
@@ -2772,6 +2763,7 @@ class DeepseekV4AscendAttnBackend(
     C4IndexerAscendBackendMixin,
     CompressorAscendBackendMixin,
     LowRatioCompressAscendBackendMixin,
+    GlmCsaAttentionMixin,
 ):
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
@@ -2797,15 +2789,31 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _is_glm_csa = False
 
     def __init__(
         self,
         model_runner: ModelRunner,
         speculative_step_id: int = 0,
     ):
-        super().__init__(model_runner, speculative_step_id=speculative_step_id)
-        self.use_graph_swa_mask = False
         cfg = model_runner.model_config
+        self._is_glm_csa = getattr(cfg.hf_config, "model_type", None) == "glm_csa"
+        self.use_graph_swa_mask = False
+        if self._is_glm_csa:
+            # CSA uses the GLM packed KV ABI and only records static verify.
+            # AscendAttnBackend init otherwise stages native MLA/FIA state.
+            AttentionBackend.__init__(self)
+            self.device = model_runner.device
+            self.page_size = model_runner.page_size
+            self.is_draft_worker = model_runner.is_draft_worker
+            self.forward_metadata = None
+            self.graph_metadata = {}
+            self.supports_ragged_verify_graph = False
+            self.supports_post_verify_state_commit = True
+            self.needs_npu_graph_seq_len_update = False
+            self._init_glm_csa(model_runner, speculative_step_id)
+            return
+        super().__init__(model_runner, speculative_step_id=speculative_step_id)
         self._dsv4_config = cfg
         tp_size = get_parallel().attn_tp_size
         self._dsv4_q_head_num = cfg.num_attention_heads // tp_size
@@ -2908,6 +2916,12 @@ class DeepseekV4AscendAttnBackend(
                 "max %d request(s) per replay.",
                 MAX_PREFILL_GRAPH_REQS,
             )
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        if self._is_glm_csa:
+            self._init_glm_csa_graph_state(max_bs, max_num_tokens)
+        else:
+            super().init_cuda_graph_state(max_bs, max_num_tokens)
 
     def _supports_dsv4_prefill_graph_capture(self) -> bool:
         if not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
@@ -3345,6 +3359,9 @@ class DeepseekV4AscendAttnBackend(
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        if self._is_glm_csa:
+            self._init_glm_csa_metadata_out_graph(forward_batch, in_capture=in_capture)
+            return
         bs = forward_batch.batch_size
         ragged_layout = self._dspark_ragged_verify_layout(forward_batch)
         metadata_key = (
@@ -3363,6 +3380,12 @@ class DeepseekV4AscendAttnBackend(
             forward_batch=forward_batch,
             in_capture=in_capture,
         )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if self._is_glm_csa:
+            self._init_glm_csa_metadata_in_graph(forward_batch)
+        else:
+            super().init_forward_metadata_in_graph(forward_batch)
 
     def _init_dsv4_graph_metadata(
         self,
@@ -3555,54 +3578,7 @@ class DeepseekV4AscendAttnBackend(
         if n < dst.shape[0]:
             dst[n:].fill_(_loc_pad_value())
 
-    @staticmethod
-    def _stable_compact_1d(
-        dst: torch.Tensor,
-        values: torch.Tensor,
-        keep: torch.Tensor,
-        fill: int = 0,
-    ) -> None:
-        """Compact selected values into a fixed graph buffer without NonZero.
-
-        For every selected element, ``cumsum(keep) - 1`` is exactly its ordinal
-        in ``nonzero(keep)``.  Selected elements therefore have unique scatter
-        destinations, while rejected elements contribute integer zero only.
-        This preserves the stable boolean-index order without a dynamic output
-        shape or a device-to-host size read.
-
-        The scatter *adds* into ``dst``, so it must start at zero: filling it
-        with ``fill`` first would corrupt every written slot.  The tail rows
-        beyond the written count are masked in with ``fill`` afterwards (V4.1
-        passes its ``_DSV41_SLOT_SKIP``); device-only, aclgraph-safe.
-        """
-        values = values.reshape(-1)
-        keep = keep.reshape(-1)
-        if values.numel() != keep.numel():
-            raise ValueError(
-                "stable compact requires value/mask size equality, got "
-                f"{values.numel()} and {keep.numel()}"
-            )
-        dst.zero_()
-        if dst.numel() == 0 or values.numel() == 0:
-            if fill != 0:
-                dst.fill_(fill)
-            return
-
-        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
-        in_bounds = keep & (ranks < dst.numel())
-        safe_ranks = ranks.clamp(min=0, max=dst.numel() - 1)
-        compact_values = torch.where(
-            in_bounds,
-            values.to(dst.dtype),
-            torch.zeros_like(values, dtype=dst.dtype),
-        )
-        dst.scatter_add_(0, safe_ranks, compact_values)
-        if fill != 0:
-            # Written slots are exactly [0, kept); summing keeps the count
-            # on device.
-            kept = in_bounds.to(torch.int64).sum()
-            tail = torch.arange(dst.numel(), device=dst.device) >= kept
-            dst.masked_fill_(tail, fill)
+    _stable_compact_1d = staticmethod(stable_compact_1d)
 
     def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
         graph_mode = forward_batch.forward_mode
@@ -4245,6 +4221,9 @@ class DeepseekV4AscendAttnBackend(
         self.forward_metadata = ctx.fm
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        if self._is_glm_csa:
+            self._init_glm_csa_metadata(forward_batch)
+            return
         super().init_forward_metadata(forward_batch)
         fm = self.forward_metadata
 
@@ -4626,7 +4605,14 @@ class DeepseekV4AscendAttnBackend(
         compress_ratio: int = 0,
         attn_sink: Optional[torch.Tensor] = None,
         save_kv_cache: bool = True,
+        csa_inputs: Optional[CsaLayerInputs] = None,
     ) -> torch.Tensor:
+        if self._is_glm_csa:
+            if compress_ratio != 2:
+                raise ValueError("GLM indexed attention requires compress_ratio=2.")
+            return self._forward_c2_indexed(
+                q, layer, forward_batch, attn_sink, csa_inputs=csa_inputs
+            )
         # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
         # V4 in (0, 4, 128); mixing them would route a ratio to an operator
         # that has no metadata for it.
@@ -4655,6 +4641,99 @@ class DeepseekV4AscendAttnBackend(
             return self._forward_swa(q, layer, forward_batch, attn_sink)
         return self._forward_compressed(
             q, layer, forward_batch, attn_sink, compress_ratio
+        )
+
+    def forward_decode(
+        self,
+        q,
+        k,
+        v,
+        layer,
+        forward_batch,
+        save_kv_cache=True,
+        *args,
+        csa_inputs: Optional[CsaLayerInputs] = None,
+        **kwargs,
+    ):
+        if self._is_glm_csa:
+            return self.forward(
+                q, k, v, layer, forward_batch,
+                compress_ratio=kwargs.get("compress_ratio", 2),
+                attn_sink=kwargs.get("attn_sink"),
+                csa_inputs=csa_inputs,
+            )
+        return super().forward_decode(
+            q, k, v, layer, forward_batch, save_kv_cache, *args, **kwargs
+        )
+
+    def forward_extend(
+        self,
+        q,
+        k,
+        v,
+        layer,
+        forward_batch,
+        save_kv_cache=True,
+        *args,
+        csa_inputs: Optional[CsaLayerInputs] = None,
+        **kwargs,
+    ):
+        if self._is_glm_csa:
+            return self.forward(
+                q, k, v, layer, forward_batch,
+                compress_ratio=kwargs.get("compress_ratio", 2),
+                attn_sink=kwargs.get("attn_sink"),
+                csa_inputs=csa_inputs,
+            )
+        return super().forward_extend(
+            q, k, v, layer, forward_batch, save_kv_cache, *args, **kwargs
+        )
+
+    def _forward_c2_indexed(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        attn_sink: Optional[torch.Tensor],
+        *,
+        csa_inputs: Optional[CsaLayerInputs] = None,
+    ) -> torch.Tensor:
+        """Use indexer-selected C2 blocks and the paged raw window."""
+        if forward_batch.forward_mode.is_idle() or forward_batch.batch_size == 0:
+            return torch.zeros_like(q)
+        if csa_inputs is None:
+            raise ValueError("Indexed C2 attention requires CSA layer inputs.")
+        csa_layer = csa_inputs.layer
+        if layer.layer_id != csa_layer.layer_id:
+            raise ValueError("CSA inputs and the dispatched layer must agree.")
+
+        pool = self.token_to_kv_pool
+        dcp_decode = _glm_csa_dcp_decode_enabled(forward_batch, pool)
+        if dcp_decode:
+            from sglang.kernels.ops.attention.csa.glm_csa_sfa import (
+                require_sfa_dcp,
+                sfa_dcp_ready,
+            )
+
+            if not sfa_dcp_ready():
+                require_sfa_dcp("decode")
+        mode = forward_batch.forward_mode
+        use_graph = (
+            forward_batch.can_run_decode_cuda_graph
+            and (mode.is_decode() or mode.is_target_verify())
+            and self._graph_operators_ready(dcp_decode)
+        )
+        forward = self._forward_glm_csa_graph if use_graph else self._forward_glm_csa_eager
+        return forward(
+            csa_layer,
+            q,
+            csa_inputs.hidden_states,
+            csa_inputs.q_lora,
+            csa_inputs.positions,
+            forward_batch,
+            pool,
+            dcp_decode=dcp_decode,
+            attn_sink=attn_sink if attn_sink is not None else csa_layer.attn_sink,
         )
 
     def _dsv41_a3_draft_attention_kwargs(self, metadata=None):
@@ -4954,6 +5033,9 @@ class DeepseekV4AscendAttnBackend(
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info, cuda_graph_bs: Optional[int]
     ):
+        if self._is_glm_csa:
+            # Indexed C2 graph refresh reads the live draft slots and lengths.
+            return
         # V4-only: V4.1 keeps no c4/c128 verify buffers. This must stay on
         # the concrete class: AscendAttnBackend defines the same name and
         # precedes the mixins in the MRO, so a mixin override would be
@@ -4989,6 +5071,26 @@ class DeepseekV4AscendAttnBackend(
             positions, c128_positions, 128, seq_lens_cpu, n_draft=n_draft
         )
 
+    def commit_state_after_mtp_verify(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        last_correct_step_indices: torch.Tensor,
+        accept_lens: torch.Tensor,
+        seq_lens: torch.Tensor,
+        state_slots: Optional[ForwardStateSlots] = None,
+        steps_to_track: Optional[torch.Tensor] = None,
+    ) -> None:
+        if self._is_glm_csa:
+            self._commit_glm_csa_verify_state(
+                req_pool_indices=req_pool_indices,
+                last_correct_step_indices=last_correct_step_indices,
+                accept_lens=accept_lens,
+                seq_lens=seq_lens,
+                state_slots=state_slots,
+                steps_to_track=steps_to_track,
+            )
+
 
 def _get_kv_indices(
     forward_batch: ForwardBatch,
@@ -5011,6 +5113,9 @@ def _get_kv_indices(
 
 
 class DeepseekV4AscendMultiStepDraftBackend:
+    def _make_step_backend(self, model_runner: ModelRunner, step_id: int):
+        return DeepseekV4AscendAttnBackend(model_runner, speculative_step_id=step_id)
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -5020,7 +5125,7 @@ class DeepseekV4AscendMultiStepDraftBackend:
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
         self.attn_backends = [
-            DeepseekV4AscendAttnBackend(model_runner, speculative_step_id=step_id)
+            self._make_step_backend(model_runner, step_id)
             for step_id in range(speculative_num_steps)
         ]
 
@@ -5200,5 +5305,60 @@ class DeepseekV4AscendMultiStepDraftBackend:
                 self.attn_backends[i]._replay_forward_batch = None
                 forward_batch.out_cache_loc = old_oc
                 forward_batch.out_cache_loc_dsv4 = old_bundle
+
+        self.common_template(forward_batch, call_fn)
+
+
+class GlmCsaAscendMultiStepDraftBackend(DeepseekV4AscendMultiStepDraftBackend):
+    """Stage one CSA decode batch per speculative step of a top-k=1 chain."""
+
+    needs_cpu_seq_lens = True
+    needs_npu_graph_seq_len_update = False
+
+    def __init__(
+        self, model_runner: ModelRunner, topk: int, speculative_num_steps: int
+    ):
+        if topk != 1:
+            raise ValueError("GLM CSA draft decode requires topk=1.")
+        super().__init__(model_runner, topk, speculative_num_steps)
+        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.token_to_kv_pool = model_runner.token_to_kv_pool
+
+    def _build_step_forward_batch(
+        self, forward_batch: ForwardBatch, step_id: int
+    ) -> ForwardBatch:
+        step_fb = super()._build_step_forward_batch(forward_batch, step_id)
+        if forward_batch.forward_mode.is_idle():
+            step_fb.forward_mode = ForwardMode.IDLE
+        step_fb.can_run_decode_cuda_graph = forward_batch.can_run_decode_cuda_graph
+        # The draft input occupies the first slot beyond the committed prefix.
+        # The model loop advances its own positions, after metadata preparation.
+        step_fb.positions = forward_batch.positions + step_id
+        seq_lens = forward_batch.seq_lens
+        step_fb.seq_lens = torch.where(seq_lens > 0, seq_lens + step_id + 1, seq_lens)
+        return step_fb
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        forward_batch.can_run_decode_cuda_graph = False
+
+        def call_fn(i, batch):
+            self.attn_backends[i].init_forward_metadata(
+                self._build_step_forward_batch(batch, i)
+            )
+
+        self.common_template(forward_batch, call_fn)
+
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ) -> None:
+        if in_capture:
+            forward_batch.can_run_decode_cuda_graph = True
+            super().init_forward_metadata_out_graph(forward_batch, in_capture=True)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        def call_fn(i, batch):
+            self.attn_backends[i].init_forward_metadata_in_graph(
+                self._build_step_forward_batch(batch, i)
+            )
 
         self.common_template(forward_batch, call_fn)

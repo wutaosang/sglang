@@ -716,6 +716,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # TODO: support draft extend cuda graph for more attention backends
         if (
             self.draft_extend_attn_backend
+            and getattr(self.draft_runner.model_config.hf_config, "model_type", None)
+            != "glm_csa"
             and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
             and extend_runner_cls is not None
         ):

@@ -321,6 +321,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     """
 
     def __init__(self, kvc: KVCacheConfigurator):
+        self._is_glm_csa = kvc.is_glm_csa
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         dcp_size = get_parallel().attn_dcp_size
         # Determine effective number of layers for KV cache
@@ -488,6 +489,20 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             else get_glm_dsa_layer_split_effective_num_layers(kvc, num_layers)
         )
 
+        if kvc.is_glm_csa:
+            from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
+
+            config = model_config.hf_text_config
+            return GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
+                head_dim=int(config.head_dim),
+                index_head_dim=int(config.index_head_dim),
+                num_layers=num_layers,
+                element_size=torch._utils._element_size(kv_cache_dtype),
+                ratio=int(config.compress_ratio),
+                mxfp8=kvc.kv_cache_dtype_str == "mxfp8",
+                dcp_size=dcp_size if dcp_size is not None else get_parallel().attn_dcp_size,
+            )
+
         kv_size = torch._utils._element_size(kv_cache_dtype)
         tp_size = get_parallel().attn_tp_size
         if dcp_size is None:
@@ -551,24 +566,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     indexer_cell_size *= dcp_size
                 cell_size += indexer_cell_size
 
-            # GLM-CSA keeps its raw and compressed attention state in the same
-            # radix-addressed slot space as the full-KV pool.
-            if (
-                getattr(model_config.hf_config, "model_type", None) == "glm_csa"
-                and num_layers
-            ):
-                from sglang.srt.mem_cache.glm_csa_memory_pool import (
-                    GlmCsaTokenToKVPool,
-                )
-
-                text_config = model_config.hf_config.get_text_config()
-                cell_size += GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
-                    head_dim=model_config.head_dim,
-                    index_head_dim=int(text_config.index_head_dim),
-                    num_layers=num_layers,
-                    element_size=kv_size,
-                    mxfp8=self.kv_cache_dtype_str == "mxfp8",
-                )
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 
@@ -863,13 +860,24 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             else self._zero_kv_max_tokens
         )
         max_total_num_tokens = max_total_num_tokens // page_size * page_size
-        return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
+        return self._token_config(max_total_num_tokens)
 
     def calculate_pool_sizes_from_max_tokens(
         self, max_total_num_tokens: int, page_size: int
     ) -> MemoryPoolConfig:
         max_total_num_tokens = max_total_num_tokens // page_size * page_size
-        return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
+        return self._token_config(max_total_num_tokens)
+
+    def _token_config(self, tokens: int) -> MemoryPoolConfig:
+        if self._is_glm_csa:
+            # Start with a page-aligned window pool large enough for the full
+            # working set. The radix cache owns both allocators' reclamation.
+            return MemoryPoolConfig(
+                max_total_num_tokens=tokens,
+                full_max_total_num_tokens=tokens,
+                swa_max_total_num_tokens=tokens,
+            )
+        return MemoryPoolConfig(max_total_num_tokens=tokens)
 
 
 class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
@@ -2062,6 +2070,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 def create_memory_pool_configurator(
     kvc: KVCacheConfigurator,
 ) -> MemoryPoolConfigurator:
+    if kvc.is_glm_csa:
+        return DefaultPoolConfigurator(kvc)
     if uses_compressed_kv_attention(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
         if kvc.model_config.mla_layer_ids:
             from sglang.srt.mem_cache.ernie55_memory_pool import (

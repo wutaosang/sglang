@@ -68,7 +68,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.activation import SiluAndMul, soft_clamped_swiglu
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
@@ -306,8 +306,12 @@ class DeepseekV2MLP(nn.Module):
         allow_fused_down: Optional[bool] = None,
         *,
         parallel_group: LinearParallelGroup = "tp",
+        swiglu_soft_clamp: bool = False,
     ) -> None:
         super().__init__()
+        self.swiglu_soft_clamp = swiglu_soft_clamp
+        if swiglu_soft_clamp and (swiglu_limit is None or swiglu_limit <= 0):
+            raise ValueError("Soft-clamped SwiGLU requires a positive swiglu_limit")
         self.is_replicated = parallel_group == "replicated"
         self.swiglu_limit = swiglu_limit
         # The fused down path calls deepgemm directly and runs no all-reduce.
@@ -403,6 +407,10 @@ class DeepseekV2MLP(nn.Module):
                 x = (x, None, y)
 
             gate_up, _ = self.gate_up_proj(x)
+
+        if self.swiglu_soft_clamp:
+            out, _ = self.down_proj(soft_clamped_swiglu(gate_up, self.swiglu_limit))
+            return out
 
         if _is_sail and self.allow_fused_down:
             # Imported here so that no other platform loads the SAIL package.
@@ -796,6 +804,7 @@ class DeepseekV2MoE(nn.Module):
                 config, "routing_method_type", RoutingMethodType.DeepSeekV3
             ),
             swiglu_limit=getattr(config, "swiglu_limit", None),
+            swiglu_soft_clamp=getattr(config, "swiglu_soft_clamp", False),
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
         )
@@ -927,6 +936,7 @@ class DeepseekV2MoE(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 swiglu_limit=getattr(config, "swiglu_limit", None),
+                swiglu_soft_clamp=getattr(config, "swiglu_soft_clamp", False),
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )

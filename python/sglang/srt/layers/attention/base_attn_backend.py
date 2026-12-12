@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         BaseIndexerMetadata,
     )
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
     from sglang.srt.layers.attention.verify_mask import VerifyMask
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
@@ -399,6 +400,26 @@ class AttentionBackend(ABC):
         that depends on tree mask and position buffers.
         """
         raise NotImplementedError()
+
+    supports_post_verify_state_commit = False
+
+    def commit_state_after_mtp_verify(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        last_correct_step_indices: torch.Tensor,
+        accept_lens: torch.Tensor,
+        seq_lens: torch.Tensor,
+        state_slots: Optional[ForwardStateSlots] = None,
+        steps_to_track: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Advance persistent attention state after target verify.
+
+        The lengths describe the prefix before verification, and the accept
+        lengths count input rows to commit, including the row for the bonus step.
+        When present, steps_to_track identifies the accepted row at which to
+        save a prefix-cache checkpoint. A negative step skips that request.
+        """
 
     @debug_kernel_api
     def forward(

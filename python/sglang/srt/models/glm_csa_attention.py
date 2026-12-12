@@ -13,7 +13,7 @@ This module owns the learnable projections of the CSA full-attention layer
 *compute* — compressor dispatch, indexer call, raw-window gather, SFA / torch
 attention, and the per-forward graph metadata — lives in the companion backend
 :mod:`sglang.srt.layers.attention.glm_csa_backend`
-(:class:`GlmCsaAttnBackend`), following the same split as the upstream
+(``DeepseekV4AscendAttnBackend``), following the same split as the upstream
 ``sglang-glm-5.5`` patch.
 """
 
@@ -23,20 +23,6 @@ import os
 from typing import Optional, Tuple
 
 import torch
-from torch import nn
-
-from sglang.srt.distributed.utils import divide
-from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
-from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
-from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
-from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.kernels.ops.attention.csa import (
     compressed_block_topk,
     compressed_block_topk_indexer_opentile,
@@ -44,9 +30,23 @@ from sglang.kernels.ops.attention.csa import (
     indexer_opentile_unavailable_reason,
     lightning_indexer_unavailable_reason,
 )
+from sglang.srt.distributed.utils import divide
+from sglang.srt.layers.attention.glm_csa_backend import CsaLayerInputs
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
+from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
+from torch import nn
 
 
 def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -262,9 +262,7 @@ class GlmCsaCompressor(nn.Module):
     def norm_window(self, raw: torch.Tensor) -> torch.Tensor:
         """Finish :meth:`raw_window` when the caller already sliced ``[D:2D]``.
 
-        ``raw`` is the fp32 raw KV window (``[..., D]``), e.g. gathered
-        directly by ``GlmCsaTokenToKVPool.get_csa_raw_window_by_loc`` so the
-        full ``2*coff*D`` state row never materialises.
+        The raw half may come from a fresh projection or the compressor ring.
         """
         return self.norm(raw.to(torch.bfloat16))
 
@@ -515,7 +513,7 @@ class GlmCsaIndexer(nn.Module):
             return out
 
         if buckets is not None:
-            # Prebuilt once per forward by ``GlmCsaMetadata.update_prefill``:
+            # Prebuilt once per forward by the Ascend C2 metadata refresh:
             # the page table / causal key length / row gather are layer
             # independent, so only this layer's q/weights select remains here.
             for b in buckets:
@@ -725,7 +723,7 @@ class GlmCsaIndexer(nn.Module):
         block would be wrong.
 
         ``key_lens`` and ``cu_seqlens_q`` are layer-independent per-forward
-        tensors the CSA backend builds once (``GlmCsaMetadata``).  When
+        tensors the CSA backend builds once (``ForwardMetadata``).  When
         passed, they are used as-is instead of being rebuilt here for every
         CSA layer.
         """
@@ -944,14 +942,10 @@ class GlmCsaAttention(nn.Module):
     in :meth:`forward`.  The attention *compute* — compressor dispatch, indexer
     call, raw-window gather, SFA / torch attention, and the per-forward graph
     metadata — is delegated to
-    :class:`sglang.srt.layers.attention.glm_csa_backend.GlmCsaAttnBackend`,
+    ``DeepseekV4AscendAttnBackend._forward_c2_indexed``,
     following the same split as the upstream ``sglang-glm-5.5`` patch.
 
-    The backend is stateless aside from a class-level graph-metadata cache, so
-    every CSA layer in the process shares one metadata buffer per
-    ``(batch_size, dn)`` shape.  CSA layers call the static compute methods
-    directly (``GlmCsaAttnBackend.forward``); the framework creates a wrapper
-    instance for the metadata lifecycle via :func:`attn_backend_wrapper`.
+    Each runner owns the attention backend and its metadata.
     """
 
     def __init__(
@@ -976,18 +970,6 @@ class GlmCsaAttention(nn.Module):
         self.eps = config.rms_norm_eps
         self.softmax_scale = self.head_dim**-0.5
 
-        # Publish the (config-wide) constants to the CSA attention backend so
-        # its prepare_graph_metadata classmethod can build the shared metadata
-        # without a layer instance. All CSA layers share the same
-        # ratio / raw_width.
-        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
-
-        GlmCsaAttnBackend.configure(
-            self.compress_ratio,
-            self.raw_width,
-            int(os.environ.get("SGLANG_GLM_CSA_GRAPH_MAX_NBLK", "4096")),
-        )
-
         parallel = get_parallel()
         self.tp_size = parallel.attn_tp_size
         self.tp_rank = parallel.attn_tp_rank
@@ -996,6 +978,16 @@ class GlmCsaAttention(nn.Module):
         self.heads_per_group = divide(self.n_heads, self.o_groups)
         self.local_heads_per_group = divide(self.n_local_heads, self.n_local_groups)
         self.per_group_dim = self.heads_per_group * self.head_dim
+
+        self.attn = RadixAttention(
+            num_heads=self.n_local_heads,
+            head_dim=self.head_dim,
+            scaling=self.softmax_scale,
+            num_kv_heads=1,
+            layer_id=layer_id,
+            sliding_window_size=self.raw_width,
+        )
+        self.attn.compress_ratio = self.compress_ratio
 
         self.wq_a = ReplicatedLinear(
             self.hidden_size,
@@ -1153,19 +1145,15 @@ class GlmCsaAttention(nn.Module):
         # rms_norm shifts the attention logits enough to change greedy output.
         q = _rms_unit_norm(q, self.eps)
 
-        pool = get_token_to_kv_pool()
-        assert isinstance(pool, GlmCsaTokenToKVPool), (
-            "GLM-CSA requires the GlmCsaTokenToKVPool; got "
-            f"{type(pool).__name__}"
-        )
-
-        # Delegate the attention compute (compressor dispatch, indexer call,
-        # raw-window gather, SFA / torch attention, graph metadata) to the
-        # CSA attention backend. Returns [T, n_local_heads, head_dim].
-        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
-
-        out = GlmCsaAttnBackend.forward(
-            self, q, x, q_lora, positions, forward_batch, pool
+        out = get_attn_backend().forward(
+            q=q,
+            k=None,
+            v=None,
+            layer=self.attn,
+            forward_batch=forward_batch,
+            compress_ratio=self.compress_ratio,
+            attn_sink=self.attn_sink,
+            csa_inputs=CsaLayerInputs(self, x, q_lora, positions),
         )
 
         # Output projection (shared by the graph and eager paths).

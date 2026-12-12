@@ -176,6 +176,12 @@ PURE_MAMBA1_ARCHITECTURES = (
 PURE_SSM_ARCHITECTURES = ("Mamba2ForCausalLM",) + PURE_MAMBA1_ARCHITECTURES
 
 
+GLM_CSA_ARCHITECTURES = (
+    "GlmCsaForConditionalGeneration",
+    "GlmCsaForConditionalGenerationNextN",
+)
+
+
 class ModelImpl(str, Enum):
     AUTO = "auto"
     SGLANG = "sglang"
@@ -1294,10 +1300,20 @@ class ModelConfig:
                 "GlmCsaForConditionalGeneration",
             )
         ):
-            self.hf_config.architectures[0] = "Glm5NextForConditionalGenerationNextN"
+            is_glm_csa = self.hf_config.architectures[0] == GLM_CSA_ARCHITECTURES[0]
+            self.hf_config.architectures[0] = (
+                "GlmCsaForConditionalGenerationNextN"
+                if is_glm_csa
+                else "Glm5NextForConditionalGenerationNextN"
+            )
             self.hf_text_config.architectures = list(self.hf_config.architectures)
             self.hf_text_config.num_nextn_predict_layers = 1
             self.hf_text_config.linear_attn_config = None
+            if is_glm_csa:
+                # The draft model's only layer has logical id 0.
+                self.hf_text_config.compress_ratios = [2]
+                self.hf_text_config.kv_source_layer_ids = [0]
+                self.hf_text_config.index_source_layer_ids = [0]
 
         if is_draft_model and self.hf_config.architectures[0] in [
             "GlmOcrForConditionalGeneration",
@@ -1520,7 +1536,7 @@ class ModelConfig:
         attention.  Not every hybrid-SWA model uses them.
         """
         archs = self.hf_config.architectures or []
-        if any(a in SWA_SINK_ARCHS for a in archs):
+        if any(a in SWA_SINK_ARCHS or a in GLM_CSA_ARCHITECTURES for a in archs):
             return True
 
         # MiMoV2 creates sinks only when the config flags are set.
@@ -1782,7 +1798,7 @@ class ModelConfig:
         elif (
             "SarvamMLAForCausalLM" in self.hf_config.architectures
             or "Glm5NextForConditionalGeneration" in self.hf_config.architectures
-            or "GlmCsaForConditionalGeneration" in self.hf_config.architectures
+            or self.hf_config.architectures[0] in GLM_CSA_ARCHITECTURES
         ):
             self.head_dim = (
                 self.hf_config.qk_nope_head_dim + self.hf_config.qk_rope_head_dim
@@ -2296,6 +2312,8 @@ class ModelConfig:
             return "fp8"  # Default fallback
 
     def _get_sliding_window_size(self) -> Optional[int]:
+        if _hf_arch(self.hf_config) in GLM_CSA_ARCHITECTURES:
+            return 3
         for key in ("sliding_window_size", "sliding_window", "window_size"):
             value = getattr(self.hf_text_config, key, None)
             if value is not None:
@@ -3070,6 +3088,7 @@ def _is_listed_hybrid_swa_model(
     hf_text_config: Optional[PretrainedConfig] = None,
 ):
     hybrid_swa_archs = {
+        *GLM_CSA_ARCHITECTURES,
         "BeamForCausalLM",
         "Llama4ForConditionalGeneration",
         "DeepseekV4ForCausalLM",
@@ -3119,6 +3138,11 @@ def get_hybrid_layer_ids(
     hf_text_config: PretrainedConfig,
 ):
     num_hidden_layers = hf_text_config.num_hidden_layers
+    if "GlmCsaForConditionalGenerationNextN" in model_architectures:
+        return [0], [0]
+    if "GlmCsaForConditionalGeneration" in model_architectures:
+        layer_ids = list(hf_text_config.full_attention_layer_ids)
+        return layer_ids, layer_ids.copy()
     if "Llama4ForConditionalGeneration" in model_architectures:
         swa_attention_layer_ids = [
             i for i in range(num_hidden_layers) if (i + 1) % 4 != 0

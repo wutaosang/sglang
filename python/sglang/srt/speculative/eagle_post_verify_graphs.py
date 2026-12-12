@@ -241,7 +241,10 @@ class EaglePostVerifyGraphs:
         )
 
     def _commit(self, slot: SimpleNamespace, outputs: tuple) -> None:
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
+        from sglang.srt.speculative.spec_utils import (
+            commit_full_attention_state_after_verify,
+            commit_mamba_states_after_verify,
+        )
 
         # the batch fields the commit reads, on the slot's staged copies
         staged = slot.staged
@@ -260,6 +263,15 @@ class EaglePostVerifyGraphs:
                 staged.get("ring_rows"),
             )
         commit_mamba_states_after_verify(
+            self._target_worker,
+            batch_view,
+            outputs[1],
+            outputs[2],
+            slot.tokens_per_request,
+            prepared_step_indices=outputs[6],
+            state_slots=state_slots,
+        )
+        commit_full_attention_state_after_verify(
             self._target_worker,
             batch_view,
             outputs[1],

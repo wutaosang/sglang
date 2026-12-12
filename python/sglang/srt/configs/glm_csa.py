@@ -37,6 +37,8 @@ def _normalize_text_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         kw.setdefault("rms_norm_eps", kw.pop("norm_eps"))
     if "swiglu_clamp_limit" in kw:
         kw.setdefault("swiglu_limit", kw.pop("swiglu_clamp_limit"))
+    if kw.get("swiglu_soft_clamp"):
+        kw.setdefault("swiglu_limit", 10.0)
 
     linear_attn_config = kw.get("linear_attn_config")
     if isinstance(linear_attn_config, dict):
@@ -65,9 +67,8 @@ def _normalize_text_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         kw.setdefault("kv_source_layer_ids", full_layers)
         kw.setdefault("index_source_layer_ids", full_layers)
 
-    # g123 has no sliding-window branch; keep the field present for the generic
-    # model-config code but do not advertise hybrid SWA.
-    kw.setdefault("sliding_window", 0)
+    # Raw CSA KV uses the hybrid token window.
+    kw["sliding_window"] = 2 * int(kw.get("compress_ratio", 2)) - 1
     kw.setdefault("rope_scaling", None)
     kw.setdefault("is_csa", True)
     return kw

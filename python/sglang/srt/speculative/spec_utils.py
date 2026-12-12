@@ -1221,6 +1221,43 @@ def commit_mamba_states_after_verify(
         )
 
 
+def commit_full_attention_state_after_verify(
+    target_worker: TpModelWorker,
+    batch: ScheduleBatch,
+    accept_lens: torch.Tensor,
+    accept_index: torch.Tensor,
+    draft_token_num: int,
+    prepared_step_indices: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
+    state_slots: Optional[ForwardStateSlots] = None,
+) -> None:
+    """Commit the target backend's accepted verify rows to its persistent state."""
+    attn_backend = target_worker.model_runner.attn_backend
+    if not getattr(attn_backend, "supports_post_verify_state_commit", False):
+        return
+    if batch.forward_mode.is_idle() or accept_index.numel() == 0:
+        return
+    if prepared_step_indices is None:
+        prepared_step_indices = _verify_commit_step_indices(
+            batch=batch,
+            accept_index=accept_index,
+            accept_lens=accept_lens,
+            draft_token_num=draft_token_num,
+        )
+    if state_slots is None and prepared_step_indices[1] is not None:
+        state_slots = attn_backend.forward_state_slots(
+            accept_lens.shape[0], batch.mamba_track_indices
+        )
+    bs = accept_lens.shape[0]
+    attn_backend.commit_state_after_mtp_verify(
+        req_pool_indices=batch.req_pool_indices[:bs],
+        last_correct_step_indices=prepared_step_indices[0],
+        accept_lens=accept_lens,
+        seq_lens=batch.seq_lens[:bs],
+        state_slots=state_slots,
+        steps_to_track=prepared_step_indices[1],
+    )
+
+
 def relayed_commit_state_slots(
     target_worker: TpModelWorker, batch: ScheduleBatch
 ) -> Optional[ForwardStateSlots]:

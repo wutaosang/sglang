@@ -116,6 +116,97 @@ def iter_row_chunks(*, num_rows: int, rows_per_chunk: Optional[int]) -> Iterator
         yield slice(start, min(start + rows_per_chunk, num_rows))
 
 
+def gather_request_token_slots(
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    """Gather valid token positions by request without a broadcasted 2-D index."""
+    request_rows = req_pool_indices.to(torch.int64)
+    # Match the signed request-row indices of req_to_token[request, position].
+    request_rows = torch.where(
+        request_rows < 0, request_rows + req_to_token.shape[0], request_rows
+    )
+    request_offsets = request_rows.reshape(-1, *([1] * (positions.ndim - 1)))
+    indices = request_offsets * req_to_token.shape[1] + positions
+    return req_to_token.reshape(-1).gather(0, indices.reshape(-1)).view(positions.shape)
+
+
+def low_ratio_compression_rows(
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    ratio: int,
+    page_size: int,
+    row_live: Optional[torch.Tensor] = None,
+):
+    """Shared eager/replay row selection for one low ratio.
+
+    Returns ``(keep, pos_values, slot_values)`` over the flat token rows:
+    ``keep`` marks rows closing a ``ratio``-token group with a real slot
+    (slots below one page are the reserved dummy page), ``pos_values`` the
+    group-start position ``(position // ratio) * ratio``, ``slot_values``
+    the compressed slot ``full_loc // ratio``. ``row_live`` optionally drops
+    padding rows. Callers compact (ratio > 1) or mask in place (ratio == 1,
+    whose row order must not shift), so eager and every replay variant
+    share one formula.
+    """
+    keep = ((positions % ratio) == (ratio - 1)) & (out_loc >= page_size)
+    if row_live is not None:
+        keep = keep & (row_live > 0)
+    if ratio == 1:
+        return keep, positions, out_loc
+    return keep, (positions // ratio) * ratio, out_loc // ratio
+
+
+def stable_compact_1d(
+    dst: torch.Tensor,
+    values: torch.Tensor,
+    keep: torch.Tensor,
+    fill: int = 0,
+) -> None:
+    """Compact selected values into a fixed graph buffer without NonZero.
+
+    For every selected element, ``cumsum(keep) - 1`` is exactly its ordinal
+    in ``nonzero(keep)``.  Selected elements therefore have unique scatter
+    destinations, while rejected elements contribute integer zero only.
+    This preserves the stable boolean-index order without a dynamic output
+    shape or a device-to-host size read.
+
+    The scatter *adds* into ``dst``, so it must start at zero: filling it
+    with ``fill`` first would corrupt every written slot.  The tail rows
+    beyond the written count are masked in with ``fill`` afterwards (V4.1
+    passes its ``_DSV41_SLOT_SKIP``); device-only, aclgraph-safe.
+    """
+    values = values.reshape(-1)
+    keep = keep.reshape(-1)
+    if values.numel() != keep.numel():
+        raise ValueError(
+            "stable compact requires value/mask size equality, got "
+            f"{values.numel()} and {keep.numel()}"
+        )
+    dst.zero_()
+    if dst.numel() == 0 or values.numel() == 0:
+        if fill != 0:
+            dst.fill_(fill)
+        return
+
+    ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
+    in_bounds = keep & (ranks < dst.numel())
+    safe_ranks = ranks.clamp(min=0, max=dst.numel() - 1)
+    compact_values = torch.where(
+        in_bounds,
+        values.to(dst.dtype),
+        torch.zeros_like(values, dtype=dst.dtype),
+    )
+    dst.scatter_add_(0, safe_ranks, compact_values)
+    if fill != 0:
+        # Written slots are exactly [0, kept); summing keeps the count
+        # on device.
+        kept = in_bounds.to(torch.int64).sum()
+        tail = torch.arange(dst.numel(), device=dst.device) >= kept
+        dst.masked_fill_(tail, fill)
+
+
 def copy_metadata(
     *,
     src,

@@ -80,6 +80,8 @@ def request_scoped_state_transfer_indices(
 
 
 class CompressStatePool:
+    _padding_state_loc = -1
+
     def __init__(
         self,
         size: int,
@@ -95,6 +97,8 @@ class CompressStatePool:
         swa_page_size: int = 0,
         online_mtp_max_draft_tokens: int = 0,
         state_cache_page_size: int = 1,
+        *,
+        reserve_zero_bank: bool = False,
     ):
         self.ratio = ratio
         # Request-scoped state is addressed by req_pool_idx (one ring per request
@@ -109,7 +113,22 @@ class CompressStatePool:
         self.online_mtp_state_slot_offset = 0
         self.online_mtp_max_draft_tokens = 0
 
-        if online:
+        if reserve_zero_bank:
+            # The caller already accounted for a complete padding bank at
+            # slot zero. Allocate exactly the priced request-state rows.
+            if (
+                online
+                or not request_scoped
+                or ring_size <= 1
+                or state_cache_page_size != ring_size
+                or size < ring_size
+                or size % _lcm(ring_size, ratio) != 0
+            ):
+                raise ValueError("A reserved zero bank requires complete request rings")
+            self._padding_state_loc = 0
+            self._logical_size = self._size = size
+            last_dim = 2 * (1 + overlap) * head_dim
+        elif online:
             assert ring_size == 1, "online compress requires ring_size=1"
             self._logical_size = size + self.ring_size + 1
             if online_mtp_max_draft_tokens > 0:
@@ -135,7 +154,9 @@ class CompressStatePool:
         self._alloc_kv_score_buffer(
             dtype=dtype, device=device, enable_memory_saver=enable_memory_saver
         )
-        if not online:
+        if reserve_zero_bank:
+            self.kv_score_buffer.kv_score[:ring_size].zero_()
+        elif not online:
             if ratio == 2 or (_is_hip and ratio == 128):
                 # Request-scoped rings reset all rows; C4 only its -1 sentinel row.
                 self.kv_score_buffer.clear()
@@ -235,18 +256,21 @@ class CompressStatePool:
         state_loc = swa_pages * self.ring_size + (swa_loc % self.ring_size)
         # Not where(cond, -1, x): its scalar overload may stage a host tensor,
         # which a CUDA graph capture cannot run.
-        return state_loc.masked_fill_(swa_loc < 0, -1)
+        return state_loc.masked_fill_(swa_loc < 0, self._padding_state_loc)
 
     def translate_from_req_position_to_state_loc(
         self, req_pool_indices: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         state_loc = req_pool_indices * self.ring_size + positions % self.ring_size
-        # A negative position means "no slot"; it lands on the empty row -1.
-        return state_loc.masked_fill_(positions < 0, -1)
+        return state_loc.masked_fill_(positions < 0, self._padding_state_loc)
 
     def get_state_by_state_loc(self, state_loc: torch.Tensor) -> KVAndScore:
         return self.kv_score_buffer[state_loc]
 
     def set_state_by_state_loc(self, state_loc: torch.Tensor, value: KVAndScore):
         self.kv_score_buffer[state_loc] = value
-        self.kv_score_buffer[-1].clear()
+        padding = self.kv_score_buffer[self._padding_state_loc]
+        if self._padding_state_loc == 0:
+            padding.kv_score.zero_()
+        else:
+            padding.clear()

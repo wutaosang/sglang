@@ -199,6 +199,12 @@ class SiluAndMul(BaseFusedOp):
         return self.forward_native(x)
 
 
+def soft_clamped_swiglu(x: torch.Tensor, limit: float) -> torch.Tensor:
+    """Bound the gate and up projections smoothly before SwiGLU."""
+    gate, up = (limit * torch.tanh(x.float() / limit)).chunk(2, dim=-1)
+    return (torch.nn.functional.silu(gate) * up).to(x.dtype)
+
+
 class SituAndMul(BaseFusedOp):
     """SituGLU activation used by Kimi K3.
 

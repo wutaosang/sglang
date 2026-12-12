@@ -15,6 +15,7 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     NPUGeluAndMul,
     NPUSitu,
     NPUSituMXFP8Quant,
+    NPUSoftClampedSwiglu,
     NPUSwiglu,
     NPUSwigluDeepEPKernel,
     NPUSwigluMxfp8Quant,
@@ -180,7 +181,15 @@ class AscendRunnerCore(MoeRunnerCore):
         )
 
         # W13 decides fusion; W2 determines the separate activation's format.
-        if _uses_fused_gmm1(config.layer.w13_kernel, config):
+        if config.swiglu_soft_clamp:
+            if (
+                not isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod))
+                or config.swiglu_limit is None
+                or config.swiglu_limit <= 0
+            ):
+                raise ValueError("Soft-clamped SwiGLU requires an Ascend MXFP W4A8/W8A8 runner")
+            self.activation = NPUSoftClampedSwiglu(config.swiglu_limit)
+        elif _uses_fused_gmm1(config.layer.w13_kernel, config):
             # Fused methods (MXFP8, W4A8, and no-A2A W4A4) fold
             # gate/up + swiglu + requant into gmm1, so there is no separate
             # activation step — run() skips it. Left None on purpose so that
@@ -283,6 +292,10 @@ class AscendRunnerCore(MoeRunnerCore):
         Execute the MoE layer using NPU‑specific grouped matmul ops.
         """
         x = runner_input.hidden_states
+        if self.config.swiglu_soft_clamp and (
+            runner_input.mega_moe is not None or runner_input.deep_gemm_mega_moe is not None
+        ):
+            raise ValueError("Ascend MegaMoE does not support soft-clamped SwiGLU")
         if runner_input.mega_moe is not None:
             return AscendRunnerOutput(
                 run_mega_moe(x, self.config, runner_input.mega_moe)
@@ -335,6 +348,7 @@ class AscendRunnerCore(MoeRunnerCore):
                     NPUSitu,
                     NPUSituMXFP8Quant,
                     NPUSwigluMxfp8Quant,
+                    NPUSoftClampedSwiglu,
                 ),
             ):
                 hidden_states, pertoken_scale = self.activation._apply_activation(

@@ -247,7 +247,17 @@ def create_qsa_backend(runner):
 
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
-    if (_is_hip or _is_npu) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
+    is_glm_csa = (
+        getattr(runner.model_config.hf_config, "model_type", None) == "glm_csa"
+    )
+    if is_glm_csa and not _is_npu:
+        raise ValueError("GLM CSA requires the NPU dsv4 attention backend.")
+
+    if (
+        not is_glm_csa
+        and (_is_hip or _is_npu)
+        and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16"
+    ):
         platform = "HIP" if _is_hip else "NPU"
         raise ValueError(
             f"DeepSeek-V4 cutedsl_h16 prefill requires CUDA SM90, not {platform}."
@@ -638,18 +648,6 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     runner, KDAAttnBackend
                 )
         elif glm5_next_config(runner.model_config) is not None:
-            # When the model has CSA full-attention layers, wrap the resolved
-            # full_attn_backend so the framework's standard init_forward_metadata
-            # lifecycle (out_graph + in_graph) also drives CSA's per-forward
-            # graph-metadata prep.  The wrapper delegates every non-CSA method
-            # to the inner backend, so MLA full-attention layers (if any) and
-            # the framework's generic backend queries keep working unchanged.
-            if getattr(cfg, "is_csa", False):
-                from sglang.srt.layers.attention.glm_csa_backend import (
-                    GlmCsaAttnBackend,
-                )
-
-                full_attn_backend = GlmCsaAttnBackend(runner, full_attn_backend)
             if _is_npu:
                 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
                     AscendKDAAttnBackend,

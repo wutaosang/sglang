@@ -420,11 +420,20 @@ class DraftBackendFactory:
         if is_npu():
             from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
                 DeepseekV4AscendMultiStepDraftBackend,
+                GlmCsaAscendMultiStepDraftBackend,
             )
 
+            model_type = getattr(
+                self.draft_model_runner.model_config.hf_config, "model_type", None
+            )
+            backend_cls = (
+                GlmCsaAscendMultiStepDraftBackend
+                if model_type == "glm_csa"
+                else DeepseekV4AscendMultiStepDraftBackend
+            )
             return (
                 "dsv4",
-                DeepseekV4AscendMultiStepDraftBackend(
+                backend_cls(
                     self.draft_model_runner, self.topk, self.speculative_num_steps
                 ),
             )

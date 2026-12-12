@@ -453,6 +453,7 @@ class FusedMoE(torch.nn.Module):
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
+        swiglu_soft_clamp: bool = False,
     ):
         super().__init__()
         if params_dtype is None:
@@ -564,6 +565,7 @@ class FusedMoE(torch.nn.Module):
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
             swiglu_limit=swiglu_limit,
+            swiglu_soft_clamp=swiglu_soft_clamp,
             is_gated=is_gated,
             routing_method_type=routing_method_type,
             gate_up_interleaved=gate_up_interleaved,

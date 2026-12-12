@@ -35,6 +35,7 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_sample,
 )
 from sglang.srt.speculative.spec_utils import (
+    commit_full_attention_state_after_verify,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
@@ -879,6 +880,14 @@ def run_eagle_verify(
 
     # Update mamba state for hybrid GDN models after verification
     commit_mamba_states_after_verify(
+        target_worker,
+        batch,
+        accept_lens,
+        accept_index,
+        num_draft_tokens,
+        prepared_step_indices=prepared_commit_steps,
+    )
+    commit_full_attention_state_after_verify(
         target_worker,
         batch,
         accept_lens,

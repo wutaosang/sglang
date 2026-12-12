@@ -274,6 +274,38 @@ class NPUSwigluStepAndMul(BaseActivation):
         return gate * up
 
 
+class NPUSoftClampedSwiglu(BaseActivation):
+    """Soft-clamped floating activations for MXFP8-quantizing GMM2."""
+
+    def __init__(self, limit: float):
+        self.limit = limit
+
+    def _apply_activation(
+        self,
+        hidden_states: torch.Tensor,
+        group_list: torch.Tensor,
+        group_list_type: int,
+    ):
+        from sglang.srt.layers.activation import soft_clamped_swiglu
+
+        if group_list_type == 0:
+            counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
+        elif group_list_type == 1:
+            counts = group_list
+        else:
+            raise ValueError("Expected cumulative or per-expert token counts")
+        if hidden_states.ndim == 3:
+            rows = torch.arange(hidden_states.shape[1], device=hidden_states.device)
+            valid = rows[None, :] < counts[:, None]
+        else:
+            rows = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+            valid = rows < counts.sum()
+        activations = soft_clamped_swiglu(
+            hidden_states.masked_fill(~valid.unsqueeze(-1), 0), self.limit
+        )
+        return activations, None
+
+
 class NPUSwigluMxfp8Quant(BaseActivation):
     """DeepSeek-V4 grouped SwiGLU with MXFP8 requantization for GMM2."""
 

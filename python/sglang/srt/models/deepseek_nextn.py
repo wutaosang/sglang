@@ -95,18 +95,7 @@ class DeepseekModelNextN(nn.Module):
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        if quant_config is not None and quant_config.get_name() == "quark":
-            self.eh_proj = ReplicatedLinear(
-                2 * config.hidden_size,
-                config.hidden_size,
-                bias=False,
-                quant_config=quant_config,
-                prefix=add_prefix("eh_proj", prefix),
-            )
-        else:
-            self.eh_proj = nn.Linear(
-                2 * config.hidden_size, config.hidden_size, bias=False
-            )
+        self.eh_proj = self._make_eh_proj(config, quant_config, prefix)
 
         self.rot_weight = None
         if _is_npu:
@@ -121,27 +110,42 @@ class DeepseekModelNextN(nn.Module):
             else None
         )
 
-        layer_name = "decoder"
-        if _is_npu and (
-            get_spec().speculative_draft_model_path == get_model().model_path
-        ):
-            layer_name = "layers." + str(config.num_hidden_layers)
-
         self.quant_config = quant_config
         with layer_stack():
-            self.decoder = DeepseekV2DecoderLayer(
-                config,
-                0,
-                quant_config=quant_config,
-                moe_quant_config_override=moe_quant_config_override,
-                is_nextn=True,
-                prefix=add_prefix(layer_name, prefix),
-                alt_stream=self.alt_stream,
-                skip_rope=config.qk_rope_head_dim == 0,
+            self.decoder = self._make_decoder(
+                config, quant_config, moe_quant_config_override, prefix
             )
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def _make_eh_proj(self, config, quant_config, prefix):
+        if quant_config is not None and quant_config.get_name() == "quark":
+            return ReplicatedLinear(
+                2 * config.hidden_size,
+                config.hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=add_prefix("eh_proj", prefix),
+            )
+        return nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+
+    def _make_decoder(self, config, quant_config, moe_quant_config_override, prefix):
+        layer_name = "decoder"
+        if _is_npu and (
+            get_spec().speculative_draft_model_path == get_model().model_path
+        ):
+            layer_name = f"layers.{config.num_hidden_layers}"
+        return DeepseekV2DecoderLayer(
+            config,
+            0,
+            quant_config=quant_config,
+            moe_quant_config_override=moe_quant_config_override,
+            is_nextn=True,
+            prefix=add_prefix(layer_name, prefix),
+            alt_stream=self.alt_stream,
+            skip_rope=config.qk_rope_head_dim == 0,
+        )
 
     def embed_input_ids(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
@@ -287,6 +291,7 @@ class DeepseekModelNextN(nn.Module):
 class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "DeepseekV3ForCausalLMNextN"
+    nextn_model_cls = DeepseekModelNextN
 
     # Support amd/DeepSeek-R1-0528-MXFP4 renaming: model.layers.61*.
     # Ref: HF config.json for amd/DeepSeek-R1-0528-MXFP4
@@ -327,7 +332,7 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         nextn_quant_config = self._resolve_nextn_quant_config(config, quant_config)
 
-        self.model = DeepseekModelNextN(
+        self.model = self.nextn_model_cls(
             config, nextn_quant_config, prefix=add_prefix("model", prefix)
         )
         self.lm_head = ParallelLMHead(

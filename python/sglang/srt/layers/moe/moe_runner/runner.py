@@ -61,6 +61,9 @@ class MoeRunner:
         self.config = config
         self.lora_enabled = lora_enabled
 
+        if config.swiglu_soft_clamp and not runner_backend.is_ascend():
+            raise ValueError("Soft-clamped SwiGLU requires the Ascend MoE runner")
+
         if config.silu_mul_keep_fp32 and not runner_backend.is_deep_gemm():
             raise ValueError(
                 "silu_mul_keep_fp32 is currently supported only by deep_gemm, "

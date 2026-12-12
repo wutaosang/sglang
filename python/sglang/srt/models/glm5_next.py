@@ -915,6 +915,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=add_prefix("mlp", prefix),
                 parallel_group=mlp_parallel_group,
                 swiglu_limit=config.swiglu_limit,
+                swiglu_soft_clamp=getattr(config, "swiglu_soft_clamp", False),
                 reduce_results=False,
                 allow_fused_down=False,
             )

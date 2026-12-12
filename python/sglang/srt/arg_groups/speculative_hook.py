@@ -1471,6 +1471,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "GlmCsaForConditionalGeneration",
         "GigaChat35ForCausalLM",
         "GigaChat4ForCausalLM",
         "BailingMoeForCausalLM",

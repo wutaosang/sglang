@@ -491,6 +491,10 @@ class KVCacheConfigurator:
                 use_mla_backend=self.use_mla_backend,
             )
 
+    @property
+    def is_glm_csa(self) -> bool:
+        return getattr(self.model_config.hf_config, "model_type", None) == "glm_csa"
+
     def hybrid_swa_token_capacity(
         self,
         *,
@@ -506,12 +510,14 @@ class KVCacheConfigurator:
                 if max_total_tokens is not None
                 else capacity
             )
+        if self.is_glm_csa:
+            return allocator.size_full
         return full_capacity or swa_capacity
 
     def logical_token_capacity(self, *, max_total_num_tokens: int) -> int:
         """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
         # SWA allocators never widen under DCP.
-        if self.is_hybrid_swa:
+        if self.is_hybrid_swa and not self.is_glm_csa:
             return max_total_num_tokens
         # Target rows widen into attn_dcp_size ids; a draft that spans the
         # widened space carries that widening in its own size (loc_space_scale).
@@ -683,6 +689,8 @@ class KVCacheConfigurator:
     def loc_space_scale(self) -> int:
         if not self.is_draft_worker:
             return 1
+        if self.is_glm_csa:
+            return get_parallel().attn_dcp_size
         return draft_loc_space_scale(
             hf_config=self.model_config.hf_config,
             use_mla_backend=self.use_mla_backend,
@@ -759,6 +767,8 @@ class KVCacheConfigurator:
     ) -> _InitializedPools:
         """Initialize the memory pools."""
         token_to_kv_pool = None
+        if self.is_glm_csa and get_memory().enable_unified_memory:
+            raise ValueError("GLM-CSA uses the paged window allocator; disable unified memory.")
 
         # Unified-pool fast path: build req_to_token + token_to_kv pool + allocator
         # from one byte buffer, then return. Target worker only: a compact-window
@@ -901,7 +911,9 @@ class KVCacheConfigurator:
             # layer_id=draft_model_idx and needs its own sconv/mamba cache while
             # sharing the target's request-to-token mapping.
             draft_owns_state = (
-                self.draft_owns_its_depth and req_to_token_pool.holds_state_slots
+                self.draft_owns_its_depth
+                and req_to_token_pool.holds_state_slots
+                and self.mambaish_config is not None
             )
             if draft_owns_state:
                 # speculative_num_draft_tokens=None: draft heads never run
@@ -1838,6 +1850,41 @@ class KVCacheConfigurator:
         req_to_token_pool: ReqToTokenPool,
         state: Optional[StateStorage] = None,
     ) -> KVCache:
+        if self.is_glm_csa:
+            from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
+
+            config = self.model_config.hf_text_config
+            if not self.is_draft_worker and state is not None and state.ckpt_pool is not None:
+                raise ValueError("GLM-CSA does not support separate quantized KDA checkpoints")
+            if self.is_draft_worker:
+                layers = [0]
+            else:
+                layers = [
+                    layer_id for layer_id in config.full_attention_layer_ids
+                    if self.layer_info.start_layer <= layer_id < self.layer_info.end_layer
+                ]
+            dcp_size = 1 if self.is_draft_worker else get_parallel().attn_dcp_size
+            size = sizes.full_max_total_num_tokens or sizes.max_total_num_tokens
+            size_swa = sizes.swa_max_total_num_tokens or size
+            return GlmCsaTokenToKVPool(
+                size=size,
+                size_swa=size_swa * dcp_size,
+                dtype=self.kv_cache_dtype,
+                page_size=self.pool_page_size,
+                head_num=1,
+                head_dim=int(config.head_dim),
+                full_attention_layer_ids=layers,
+                device=self.device,
+                mamba_pool=None if self.is_draft_worker or state is None else state.pool,
+                glm_csa_index_head_dim=int(config.index_head_dim),
+                glm_csa_ratio=int(config.compress_ratio),
+                num_request_slots=req_to_token_pool.req_to_token.shape[0],
+                glm_csa_kv_mxfp8=self.kv_cache_dtype_str == "mxfp8",
+                is_draft_worker=self.is_draft_worker,
+                enable_memory_saver=get_exec().features.enable_memory_saver,
+                start_layer=self.layer_info.start_layer,
+            )
+
         # MTP drafts sharing the target's sharded allocator need the same shard
         # layout with separate KV storage. Handle them before the normal pool
         # dispatch; targets and drafts without that allocator fall through.
@@ -1866,15 +1913,7 @@ class KVCacheConfigurator:
         dsa_pool_class = self._resolve_kv_pool_class(
             kind="dsa", default=DSATokenToKVPool
         )
-        # GLM-CSA implements its own packed MXFP8 KV pool (glm_csa_memory_pool),
-        # so it does not need the in-tree block-scaled MHA/MLA pool seam.
-        _is_glm_csa_model = (
-            getattr(self.model_config.hf_config, "model_type", None) == "glm_csa"
-        )
-        if (
-            is_float4_e2m1fn_x2(self.kv_cache_dtype)
-            or (self.kv_cache_dtype_str == "mxfp8" and not _is_glm_csa_model)
-        ):
+        if is_float4_e2m1fn_x2(self.kv_cache_dtype) or self.kv_cache_dtype_str == "mxfp8":
             reject_out_of_tree_path(
                 current_platform, subsystem="the block-scaled (fp4 / mxfp8) KV pool"
             )
@@ -2987,27 +3026,7 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        is_glm_csa = (
-            getattr(self.model_config.hf_config, "model_type", None) == "glm_csa"
-        )
-        if qsa_profile is None and is_glm_csa:
-            from sglang.srt.mem_cache.glm_csa_memory_pool import (
-                GlmCsaTokenToKVPool,
-            )
-
-            text_config = self.model_config.hf_config.get_text_config()
-            pool_class = GlmCsaTokenToKVPool
-            extra_args["use_mla"] = self.use_mla_backend
-            extra_args.update(
-                glm_csa_index_head_dim=int(text_config.index_head_dim),
-                glm_csa_ratio=int(getattr(text_config, "compress_ratio", 2)),
-                num_request_slots=req_to_token_pool.req_to_token.shape[0],
-                # --kv-cache-dtype mxfp8: the compressed KV (and the persistent
-                # raw window) store packed uint8 rows; the indexer key cache is
-                # unaffected.
-                glm_csa_kv_mxfp8=self.kv_cache_dtype_str == "mxfp8",
-            )
-        elif qsa_profile is None:
+        if qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
         else:
@@ -3195,6 +3214,28 @@ class KVCacheConfigurator:
     ) -> BaseTokenToKVPoolAllocator:
         # Initialize token_to_kv_pool_allocator
         need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
+        if self.is_glm_csa:
+            if token_to_kv_pool_allocator is not None:
+                assert isinstance(token_to_kv_pool_allocator, SWATokenToKVPoolAllocator)
+                token_to_kv_pool.register_mapping(
+                    token_to_kv_pool_allocator.full_to_swa_index_mapping
+                )
+                return token_to_kv_pool_allocator
+
+            # CSA's DCP allocator retains the widened logical page. Its window
+            # and full pools share that page geometry.
+            dcp_size = get_parallel().attn_dcp_size
+            size = sizes.full_max_total_num_tokens or sizes.max_total_num_tokens
+            return SWATokenToKVPoolAllocator(
+                size * dcp_size,
+                token_to_kv_pool.size_swa,
+                page_size=token_to_kv_pool.swa_page_size,
+                dtype=self.kv_cache_dtype,
+                device=self.device,
+                kvcache=token_to_kv_pool,
+                need_sort=need_sort,
+            )
+
         if token_to_kv_pool_allocator is None:
             if _is_npu and (
                 get_exec().kernel.attention_backend == "ascend"
@@ -3917,6 +3958,40 @@ class KVCacheConfigurator:
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
         )
         fixed_state_bytes = replayssm_fixed_bytes
+        if self.is_glm_csa:
+            from sglang.srt.mem_cache.glm_csa_memory_pool import (
+                _glm_csa_graph_batch_ceiling,
+                _glm_csa_ring_size,
+            )
+
+            text_config = self.model_config.hf_text_config
+            csa_layers = text_config.full_attention_layer_ids
+            stage_csa_layers = max(
+                sum(start <= layer_id < end for layer_id in csa_layers)
+                for start, end in (
+                    get_pp_indices(
+                        self.model_config.num_hidden_layers, rank, self.pp_size
+                    )
+                    for rank in range(self.pp_size)
+                )
+            )
+            draft_tokens = get_spec().speculative_num_draft_tokens or 0
+            ring_rows = _glm_csa_ring_size(int(text_config.compress_ratio), 2, draft_tokens)
+            # Two overlap halves for both KV and gate, in FP32.
+            csa_slot_bytes = (
+                stage_csa_layers
+                * ring_rows
+                * 4
+                * (int(text_config.head_dim) + int(text_config.index_head_dim))
+                * torch.float32.itemsize
+            )
+            extra_per_slot += csa_slot_bytes
+            if has_spec_dec:
+                request_rows = max(
+                    (get_schedule().max_running_requests or 0) // self.attn_dp_size,
+                    _glm_csa_graph_batch_ceiling(),
+                )
+                fixed_state_bytes += request_rows * csa_slot_bytes
         if self.extra_mamba_cache_bytes_per_request_row:
             # live requests, the padding row and a PD decode's pre-allocated rows
             request_rows = (
