@@ -62,6 +62,10 @@ export AVOID_NAN=1
 export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang
 export SGLANG_GLM_CSA_INDEXER_P128=1
 
+export SGLANG_NPU_ENABLE_MEGA_GATE=1
+export SGLANG_DEEPGEMM_PATH=/mnt/share/z00890001/megagate/site
+export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/share/fy/pre_compress_unit_norm/libsgl_kernel_npu_rmsnorm_quant.so
+
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
 for i in "${!NODE_IPS[@]}"; do
@@ -82,7 +86,7 @@ for i in "${!NODE_IPS[@]}"; do
             --moe-ascend-ops-config '{"prefill": "deepgemm", "decode": "deepgemm"}' \
             --attention-backend ascend \
             --device npu \
-            --chunked-prefill-size $((256 * DP_SIZE)) \
+            --chunked-prefill-size $((1024 * DP_SIZE)) \
             --max-prefill-tokens 160000 \
             --trust-remote-code \
             --mem-fraction-static 0.82 \
@@ -97,7 +101,7 @@ for i in "${!NODE_IPS[@]}"; do
             --kv-cache-dtype mxfp8 \
             --mamba-full-memory-ratio 36 \
             --page-size 256 \
-            --mamba-ssm-dtype bfloat16
+            --mamba-ssm-dtype bfloat16 2>&1 | tee run_glmx_node${i}.log
 
     fi
 done
