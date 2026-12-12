@@ -364,7 +364,7 @@ def compressed_block_topk_mxfp8(
     # fp32 scores directly (deep_select >= 1.1.0 has a native Ascend fp32 top-k,
     # so this stays lossless and copy-free).
     if int(os.getenv("AVOID_NAN", "0")) == 1:
-        logits = torch.where(torch.is_nan(logits), 0, logits)
+        logits = torch.where(torch.isnan(logits), 0, logits)
     _, idx = _deep_select_topk()(
         logits,
         topk,
