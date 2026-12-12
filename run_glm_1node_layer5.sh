@@ -63,6 +63,9 @@ export SGLANG_GLM_CSA_INDEXER_P128=1
 
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
+export SGLANG_NPU_ENABLE_MEGA_GATE=1
+export SGLANG_DEEPGEMM_PATH=/mnt/share/z00890001/megagate/site
+
 for i in "${!NODE_IPS[@]}"; do
     if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]]; then
         echo "Starting DP8EP8 as node-rank ${i}"
