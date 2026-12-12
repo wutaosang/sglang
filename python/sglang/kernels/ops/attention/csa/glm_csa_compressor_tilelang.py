@@ -230,45 +230,6 @@ def _decode_build_kernel():
 
 
 # ---------------------------------------------------------------------------
-# MXFP8 activation quant (main compressor input)
-# ---------------------------------------------------------------------------
-def mxfp8_quant_rows(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``[T, H]`` to E4M3 + row-major UE8M0 ``[T, H/32]`` scales.
-
-    Uses the framework NPU group-quantizer when available and else falls back to
-    an exact torch implementation with the same ROUND_UP E8M0 rule
-    (``scale = 2^ceil(log2(max(amax, 1e-4) / 448))`` clamped to ``[0, 254]``;
-    an all-zero group gets the fixed ``105`` code == ``2^-22``).
-    """
-    if x.dim() != 2 or x.shape[-1] % MX_BLOCK:
-        raise ValueError("MXFP8 activation quant needs [T, H] with H % 32 == 0")
-    try:
-        from sglang.kernels.ops.quantization.per_token_group_quant import (
-            per_token_group_quant,
-        )
-
-        return per_token_group_quant(
-            x.contiguous(), group_size=MX_BLOCK, scale_ue8m0=True
-        )
-    except Exception:  # noqa: BLE001 - fall back to the torch implementation
-        return _mxfp8_quant_rows_torch(x)
-
-
-def _mxfp8_quant_rows_torch(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    t, h = x.shape
-    blocks = x.to(torch.float32).view(t, h // MX_BLOCK, MX_BLOCK)
-    amax = blocks.abs().amax(dim=-1)
-    scaled = (amax.clamp_min(1e-4) / 448.0).view(torch.int32)
-    # ceil(log2(z)) from float32 exponent bits: ((bits(z) - 1) >> 23) + 1.
-    exponent = (((scaled - 1) >> 23) + 1).clamp(0, 254)
-    inv = torch.ldexp(
-        torch.ones_like(exponent, dtype=torch.float32), 127 - exponent
-    )
-    q = (blocks * inv[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return q.reshape(t, h), exponent.to(torch.uint8).reshape(t, h // MX_BLOCK)
-
-
-# ---------------------------------------------------------------------------
 # weight preparation
 # ---------------------------------------------------------------------------
 def _mxfp8_weight(linear) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
@@ -485,63 +446,6 @@ def _raw_ring(layer, geo: "_Geometry", max_q: int, pool, quant_mode: int):
     return ring[: geo.batch]
 
 
-def _decode_raw_idx_scratch(
-    t_tokens: int,
-    start_pos: torch.Tensor,
-    seqused: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    batch: int,
-    width: int,
-    device,
-) -> torch.Tensor:
-    """Build the decode ``raw_idx`` (``[T, 3]`` int32) the kernel contract needs.
-
-    Mirrors the kernel's own emission ``aj % W_ring`` (``-1`` past the causal
-    cut) for the **current** query tokens of each request.  Decode runs one
-    (or ``max_q`` draft) token per request with ``start_pos`` the last context
-    position, so the window lane is ``r_start + jj`` with the same block/parity
-    rule the prefill kernel uses at ratio 2.
-
-    Everything here is a device op on capture-shaped tensors: this runs inside
-    the decode / verify graph, so no ``.item()`` / ``bool(tensor)`` /
-    ``nonzero`` (dynamic shape) is allowed -- ACL rejects the D2H synchronise
-    mid-capture (107027 "stream is captured").
-    """
-    idx = torch.full((t_tokens, 3), -1, dtype=torch.int32, device=device)
-    if t_tokens == 0 or batch == 0:
-        return idx
-    # Fixed ``[batch, rows]`` grid; ``rows`` is a capture-time constant.
-    rows = max(t_tokens // batch, 1)
-    b_idx = torch.arange(batch, device=device, dtype=torch.int64)
-    r_idx = torch.arange(rows, device=device, dtype=torch.int64)
-    # This request's row span ``[cu_seqlens[b], cu_seqlens[b+1])``; a row
-    # outside ``seqused`` (ghost / pad lane) is masked off below.
-    tok_start = cu_seqlens.to(torch.int64)[b_idx]
-    counts = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)[b_idx]
-    in_span = (r_idx[None, :] < counts[:, None]) & (
-        seqused.to(torch.int64)[:, None] > 0
-    )
-    abs_pos = start_pos.to(torch.int64)[:, None] + r_idx[None, :]     # [B, rows]
-    b_vis = (abs_pos + 1) // 2
-    r_start = torch.where(b_vis == 0, torch.zeros_like(b_vis), 2 * (b_vis - 1))
-    jj = torch.arange(3, device=device, dtype=torch.int64)
-    aj = r_start[:, :, None] + jj[None, None, :]                      # [B, rows, 3]
-    win = torch.where(aj <= abs_pos[:, :, None], aj % width, -1)
-    # Scatter through a flat row id; masked lanes keep the ``-1`` fill.
-    flat = (tok_start[:, None] + r_idx[None, :]).clamp(0, max(t_tokens - 1, 0))
-    src = torch.where(
-        in_span[:, :, None],
-        win,
-        torch.full_like(win, -1),
-    ).reshape(-1, 3)
-    dst = flat.reshape(-1, 1).expand(-1, 3)
-    # ``scatter_`` with the (already unique) flat row ids; no host-side shape
-    # or content read, so it is capture-safe.
-    idx.scatter_(0, dst, src.to(torch.int32))
-    return idx
-
-
-
 def _run_instance(
     *,
     path: str,
@@ -564,6 +468,7 @@ def _run_instance(
     max_q: int,
     device,
     want_raw: bool = False,
+    weight_mxfp8: Optional[bool] = None,
 ):
     """Run one instance through the delivered kernels.
 
@@ -576,6 +481,15 @@ def _run_instance(
     window needs (``[T, D]`` bf16 over the packed chunk).
 
     Returns the raw projection when ``want_raw`` is set, else ``None``.
+
+    ``weight_mxfp8`` says how the *weights* are encoded and is deliberately
+    independent of ``x_in.dtype``: the kernels derive the W8A8 path from
+    ``weight_dtype`` and then pick online activation quantisation whenever the
+    activation is bf16 (``online = mx and x.dtype == bfloat16`` inside the
+    kernel).  Decoupling the two is what allows a bf16 activation to be
+    quantised *inside* the kernel instead of by a separate ``mxfp8_quant_rows``
+    launch.  When omitted it falls back to the old dtype-derived guess (an fp8
+    activation implies MXFP8 weights).
     """
     stride = comp_cache.shape[-1]
     cache4, flush = _as_paged(comp_cache, stride)
@@ -585,6 +499,9 @@ def _run_instance(
     eps = float(comp.eps)
     ape = _ape(comp)
     norm_w = _norm_weight(comp)
+    if weight_mxfp8 is None:
+        weight_mxfp8 = x_in.dtype == torch.float8_e4m3fn
+    weight_dtype = 1 if weight_mxfp8 else 0
 
     if path == "decode":
         # The decode kernel (``linear_compress_rmsnorm_decode.py``) writes the
@@ -602,8 +519,11 @@ def _run_instance(
             capacity=state_view.shape[1],
             cache_rows=cache4.shape[0] * _PAGE,
             eps=eps,
-            max_q_len=max_q,
-            weight_dtype=1 if x_in.dtype == torch.float8_e4m3fn else 0,
+            # ``launch`` rejects a non-positive ``max_q_len``; ``max_q`` is the
+            # prefill/host-derived budget and is ``>= 1`` in practice, but the
+            # indexer instance now shares this path and must never pass 0.
+            max_q_len=max(int(max_q), 1),
+            weight_dtype=weight_dtype,
             quant_mode=quant_mode,
             want_raw=want_raw,
         )
@@ -613,11 +533,22 @@ def _run_instance(
             # D=512 (wide) always carries the persistent raw ring plus the
             # per-token ``raw_idx`` (``pos % W_ring`` per request); ``launch``
             # requires both.  The decode kernel writes the current raw window
-            # straight into ``raw_kv_ring`` (``raw_cache``) and the ``raw_idx``
-            # rows name each query's dependency, exactly as prefill does.
-            raw_idx = _decode_raw_idx_scratch(
-                x_in.shape[0], start_pos_t, seqused, cu_seqlens,
-                geo.batch, raw_cache.shape[1], device,
+            # straight into ``raw_kv_ring`` (``raw_cache``).
+            #
+            # ``raw_idx`` is a **write-only** output of the decode kernel
+            # (``linear_compress_rmsnorm_decode.py`` only ever stores into
+            # ``Idx`` at L484 / L505, it never reads it back), and the
+            # ``raw_idx`` the SFA consumes is built by the backend in
+            # ``GlmCsaMetadata.update``.  ``launch`` merely checks the shape /
+            # dtype, so an uninitialised buffer satisfies the contract -- the
+            # same treatment the prefill branch gives ``raw_idx_scratch``
+            # below.  The old ``_decode_raw_idx_scratch`` builder burned an
+            # ``arange`` / ``cast`` / ``select`` / ``scatter`` chain here every
+            # layer for a value nobody reads.
+            if raw_cache is None:
+                raise ValueError("the main decode instance requires the raw ring")
+            raw_idx = torch.empty(
+                (x_in.shape[0], 3), dtype=torch.int32, device=device
             )
             raw_args = dict(kv_fun_ring_cache=raw_cache, raw_idx=raw_idx)
             if want_raw:
@@ -673,7 +604,7 @@ def _run_instance(
         cache_rows=cache4.shape[0] * _PAGE,
         eps=eps,
         max_q_len=max_q,
-        weight_dtype=1 if x_in.dtype == torch.float8_e4m3fn else 0,
+        weight_dtype=weight_dtype,
         quant_mode=quant_mode,
         want_raw=1 if kv_raw is not None else 0,
     )
@@ -773,6 +704,19 @@ def run(
     verify / graph.  The caller concatenates it with the ring snapshot to build
     the prefill SFA raw window instead of projecting ``wkv`` again.
 
+    Kernel mapping: ``is_decode`` picks the kernel for **both** instances --
+    prefill / chunked prefill run the main D=512 and the indexer D=128
+    compressor on the prefill kernel, decode / target-verify run both on the
+    decode kernel (``_select_path`` still gates an oversized verify batch back to
+    prefill).  The decode kernel is width-generic (``wide = dim == 512`` only
+    switches on the wide-only optimisations).
+
+    The raw projection is a **prefill-only** product: decode does not need it
+    (the raw window is rebuilt from the fp32 ``csa_state`` ring), and the decode
+    kernel cannot emit it -- it writes that window straight into
+    ``raw_kv_ring``.  So ``want_raw`` is requested only on the prefill kernel;
+    a chunk that routes to decode never asks for it.
+
     Either way the delivered kernels write the per-request ``raw_kv_ring``
     (``pool.get_csa_raw_kv_ring``): prefill stores each request's newest
     ``ring_size`` slots by ``position % ring_size``, decode/verify stores the
@@ -798,11 +742,19 @@ def run(
     )
     path = _select_path(is_decode, max_q)
 
-    # ---- main instance (D=512): MXFP8 straight from the checkpoint --------
+    # ---- main instance (D=512): MXFP8 weights, online activation quant -----
     comp = layer.compressor
     mxfp8, wk, wg = _resolve_main_weights(layer)
     if mxfp8:
-        x_main, x_scale = mxfp8_quant_rows(x)
+        # Online quantisation: hand the kernel the **bf16** activation and let
+        # it quantise in-core (``online = mx and x.dtype == bfloat16``).  The
+        # separate ``mxfp8_quant_rows`` launch chain (fp32 amax -> exponent ->
+        # ldexp -> fp8, ~8 kernels per layer) disappears, and the scale recipe
+        # is by construction the kernel's own ROUND_UP one.  ``x_scale`` must
+        # stay ``None``: the kernels reject an externally supplied scale when
+        # they are quantising themselves.
+        x_main = x.to(torch.bfloat16)
+        x_scale = None
         wkv, wkv_scale = wk
         wgate, wgate_scale = wg
         if not _SCALE_PROBED:
@@ -840,12 +792,13 @@ def run(
         is_main=True, raw_cache=raw_cache,
         max_q=max_q, device=device,
         want_raw=want_main_raw,
+        weight_mxfp8=mxfp8,
     )
 
     # ---- indexer instance (D=128): BF16 weights, packed uint8 cache --------
     # The indexer compressor's ``w_kv``/``w_gate`` are **BF16** (only the main
-    # D=512 compressor ships MXFP8 weights), so ``weight_dtype`` stays 0 here --
-    # it is derived from ``x_in.dtype`` (bf16 below) and never from the pool.
+    # D=512 compressor ships MXFP8 weights), so ``weight_mxfp8=False`` here --
+    # explicitly, not inferred from the activation dtype.
     #
     # ``quant_mode`` is a *separate* knob that only selects the output row
     # encoding: the MXFP8 indexer key cache (``SGLANG_GLM_CSA_INDEXER_P128``, on
@@ -859,9 +812,12 @@ def run(
     comp_i = layer.indexer.compressor
     indexer_quant = 1 if getattr(pool, "csa_indexer_p128", False) else 0
     # The indexer compressor is stored as BF16 in the checkpoint; the kernels
-    # consume it directly, so nothing is converted here either.
+    # consume it directly, so nothing is converted here either.  It follows the
+    # same stage -> kernel mapping as the main instance: prefill runs both on
+    # the prefill kernel and decode runs both on the decode kernel (it accepts
+    # both widths; ``is_main=False`` simply carries no raw ring / ``raw_idx``).
     _run_instance(
-        path="prefill", comp=comp_i, dim=layer.indexer.head_dim,
+        path=path, comp=comp_i, dim=layer.indexer.head_dim,
         state_view=pool.get_csa_idx_state_view(layer.layer_id),
         comp_cache=pool.csa_idx_comp_kv[i],
         x_in=x.to(torch.bfloat16).contiguous(), x_scale=None,
@@ -872,5 +828,6 @@ def run(
         is_main=False, raw_cache=None,
         max_q=max_q, device=device,
         want_raw=False,
+        weight_mxfp8=False,
     )
     return main_raw
