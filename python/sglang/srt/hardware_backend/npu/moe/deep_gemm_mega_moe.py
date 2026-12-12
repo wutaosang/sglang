@@ -680,17 +680,27 @@ def forward_deep_gemm_mega_moe(
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
     if num_tokens > 0:
-        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
-        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        if (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        ):
-            topk_output = vision_topk(moe, router_logits, input_ids_global)
+        # Ascend: prefer the fused mega_gate (gate GEMM + scoring + top-k in one
+        # kernel) when should_use_mega_gate serves this batch (decode / target_verify).
+        # Prefill / extend and unsupported MoEs fall back to the regular gate + topk.
+        mega_gate_output = moe._mega_gate_topk_output(
+            hidden_states, forward_batch, input_ids_global
+        )
+        if mega_gate_output is not None:
+            topk_ids = mega_gate_output.topk_ids
+            topk_weights = mega_gate_output.topk_weights
         else:
-            topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
-        topk_ids = topk_output.topk_ids
-        topk_weights = topk_output.topk_weights
+            router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+            topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
+            if (
+                not moe.is_hash
+                and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+            ):
+                topk_output = vision_topk(moe, router_logits, input_ids_global)
+            else:
+                topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+            topk_ids = topk_output.topk_ids
+            topk_weights = topk_output.topk_weights
     else:
         topk_ids = topk_weights = None
 

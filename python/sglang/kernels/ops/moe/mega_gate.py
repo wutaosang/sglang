@@ -23,6 +23,7 @@ def bf16_mega_gate(
     ids_dtype: torch.dtype = torch.int64,
     round_logits_to_bf16: bool = False,
     scoring_func: str = "sqrtsoftplus",
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import deep_gemm
 
@@ -45,6 +46,8 @@ def bf16_mega_gate(
             ids_dtype="int32" if ids_dtype == torch.int32 else "int64",
             round_logits_to_bf16=round_logits_to_bf16,
         )
+    if num_token_non_padded is not None:
+        ascend_options["num_token_non_padded"] = num_token_non_padded
     deep_gemm.bf16_mega_gate(
         hidden_states,
         weight,

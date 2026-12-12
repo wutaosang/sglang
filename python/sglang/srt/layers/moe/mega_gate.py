@@ -311,6 +311,7 @@ def run_mega_gate(
         # Ascend's MatMulV3 gate materializes bf16 logits; MC2 dispatch takes int32 ids.
         ids_dtype=torch.int32 if _is_npu else torch.int64,
         round_logits_to_bf16=_is_npu,
+        num_token_non_padded=bound if _is_npu else None,
     )
     if not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]
@@ -349,7 +350,7 @@ def run_mega_gate(
         config,
         hidden_states.new_empty((0, moe.gate.weight.shape[0])),
         moe.layer_id,
-        num_token_non_padded=bound,
+        num_token_non_padded=None if _is_npu else bound,
         expert_location_dispatch_info=dispatch_info,
         padded_rows_masked=True,
     )
