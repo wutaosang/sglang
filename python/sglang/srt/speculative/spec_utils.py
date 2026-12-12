@@ -1279,3 +1279,51 @@ def get_plan_stream(
         return plan_stream, plan_stream_ctx
     else:
         return None, contextlib.nullcontext()
+
+
+def commit_full_attn_state_after_verify(
+    target_worker: TpModelWorker,
+    batch: ScheduleBatch,
+    accept_lens: torch.Tensor,
+    accept_index: torch.Tensor,
+    draft_token_num: int,
+    prepared_step_indices: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
+) -> None:
+    """Drop a full-attention backend's rejected draft rows after a verify.
+
+    Unlike :func:`commit_mamba_states_after_verify`, this serves a model whose
+    *full-attention* layers own per-request state the linear commit knows
+    nothing about (GLM-CSA's compressor ring).  Its verify forward writes the
+    whole draft window into that ring, and only the accepted prefix of those
+    positions goes on to exist, so the backend restores the rejected rows from
+    the snapshot it took before the verify.
+
+    No-op for a model whose backend has no such state.
+    """
+    model_runner = target_worker.model_runner
+    if batch.forward_mode.is_idle() or accept_index.numel() == 0:
+        return
+    commit = getattr(model_runner.attn_backend, "commit_state_after_mtp_verify", None)
+    if commit is None:
+        return
+
+    bs = accept_lens.shape[0]
+    if prepared_step_indices is None:
+        last_correct_step_indices, steps_to_track = _verify_commit_step_indices(
+            batch=batch,
+            accept_index=accept_index,
+            accept_lens=accept_lens,
+            draft_token_num=draft_token_num,
+        )
+    else:
+        last_correct_step_indices, steps_to_track = prepared_step_indices
+
+    # The commit indexes the snapshot, which was laid out in request-row order
+    # by the verify's own snapshot; the ring's *banks* are the requests' state
+    # slots, resolved inside the backend.
+    commit(
+        state_indices=batch.req_pool_indices[:bs].to(torch.int64),
+        last_correct_step_indices=last_correct_step_indices,
+        track_indices=batch.mamba_track_indices,
+        steps_to_track=steps_to_track,
+    )
