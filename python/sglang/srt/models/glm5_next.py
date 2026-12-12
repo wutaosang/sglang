@@ -1940,6 +1940,72 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
         return num_shared_experts
 
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            deep_gemm_unified_enabled,
+        )
+        from sglang.srt.layers.moe.mega_moe import (
+            build_mega_moe_shared_weights,
+            should_fuse_mega_moe_shared_experts,
+        )
+
+        # Build the in-kernel shared FFN copy before ``_prepare_loaded_model``
+        # allocates the MegaMoE symmetric buffers: their geometry (and the
+        # kernel's C++ checks) must already know ``num_shared_experts``.
+        log_info_on_rank0(logger, "GLM precompile_kernels_after_loading entered")
+        for module in self.modules():
+            if not isinstance(module, Glm5NextMoE):
+                continue
+            shared = getattr(module, "shared_experts", None)
+
+            def _proj_desc(proj):
+                weight = getattr(proj, "weight", None)
+                scale = getattr(proj, "weight_scale_inv", None)
+                return (
+                    f"w={None if weight is None else (weight.dtype, tuple(weight.shape))}"
+                    f",sf={None if scale is None else (scale.dtype, tuple(scale.shape))}"
+                )
+
+            log_info_on_rank0(
+                logger,
+                "MegaMoE shared fusion check: "
+                f"ascend={module.moe_a2a_backend.is_ascend_ops()} "
+                f"unified={deep_gemm_unified_enabled()} "
+                f"n_shared={module.n_shared_experts} "
+                f"fused={module.num_fused_shared_experts} "
+                f"shared={'None' if shared is None else 'present'}"
+                + (
+                    ""
+                    if shared is None
+                    else " gate_up["
+                    + _proj_desc(shared.gate_up_proj)
+                    + "] down["
+                    + _proj_desc(shared.down_proj)
+                    + "]"
+                ),
+            )
+
+            if not should_fuse_mega_moe_shared_experts(module):
+                continue
+            if module.moe_a2a_backend.is_ascend_ops():
+                from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+                    build_deep_gemm_mega_moe_shared_weights,
+                )
+
+                build = build_deep_gemm_mega_moe_shared_weights
+            else:
+                build = build_mega_moe_shared_weights
+            (
+                module.mega_shared_l1_weights,
+                module.mega_shared_l2_weights,
+            ) = build(module.shared_experts)
+            log_info_on_rank0(
+                logger,
+                "MegaMoE shared fusion: built in-kernel shared weights "
+                f"(l1={module.mega_shared_l1_weights[0].shape}, "
+                f"l2={module.mega_shared_l2_weights[0].shape})",
+            )
+
     def wants_prefill_autotune(self) -> bool:
         backend = get_moe_runner_backend()
         return (
