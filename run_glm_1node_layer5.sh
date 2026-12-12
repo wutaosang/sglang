@@ -17,6 +17,9 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/fy/weights_moe-mxfp4
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
+# Unified MegaMoE: both phases run the DeepGEMM kernel, which is required for
+# in-kernel shared-expert fusion. Override from the caller to pick other paths.
+MOE_ASCEND_OPS_CONFIG=${MOE_ASCEND_OPS_CONFIG:-'{"prefill": "deepgemm", "decode": "deepgemm"}'}
 #export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
 export SGLANG_SET_CPU_AFFINITY=1
@@ -77,7 +80,7 @@ for i in "${!NODE_IPS[@]}"; do
             --tp-size 8 \
             --attn-dp-size ${DP_SIZE} \
             --moe-a2a-backend ascend_ops \
-            --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
+            --moe-ascend-ops-config "${MOE_ASCEND_OPS_CONFIG}" \
             --attention-backend ascend \
             --device npu \
             --chunked-prefill-size $((1024 * DP_SIZE)) \
