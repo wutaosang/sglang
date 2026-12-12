@@ -76,6 +76,11 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             prefix=prefix,
         )
 
+    def precompile_kernels_after_loading(self) -> None:
+        # Reuse the target-side MegaMoE shared-expert fusion for the draft so
+        # its MTP layer also feeds shared experts into the in-kernel path.
+        Glm5NextForConditionalGeneration.precompile_kernels_after_loading(self)
+
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
             self.fuse_qkv_a_proj = getattr(self.config, "q_lora_rank", None) is not None
