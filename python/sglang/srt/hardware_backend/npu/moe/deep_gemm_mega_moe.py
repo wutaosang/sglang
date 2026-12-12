@@ -31,6 +31,18 @@ _SYMM_BUFFER_IDS: dict[tuple, int] = {}
 _SYMM_BUFFER_BASE: dict[int, int] = {}
 _NEXT_BUFFER_ID = 0
 
+import os
+if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
+    from sglang.srt.runtime_context import get_parallel
+    fake_topk = torch.arange(576)
+    fake_topk = torch.cat([fake_topk[::2], fake_topk[1::2]])
+    tp_rank = get_parallel().tp_rank
+    fake_topk = torch.cat([
+        fake_topk[tp_rank * 576 // 64::1],
+        fake_topk[:tp_rank * 576 // 64:1]
+    ])
+    fake_topk = fake_topk.repeat(512).view(-1, 8).to(torch.int32).npu()
+
 
 def deep_gemm_decode_enabled() -> bool:
     """Whether the active ``ascend_ops`` config selects the DeepGEMM path.
@@ -406,7 +418,8 @@ def _deep_gemm_mega_moe_op(
     eplb_row: torch.Tensor,
 ) -> None:
     import deep_gemm
-
+    if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
+        topk_ids = fake_topk[:x.shape[0]]
     buffer = _SYMM_BUFFERS[buf_id]
     num_tokens = x.shape[0]
     cap = buffer.topk_idx.shape[0]  # num_max_tokens_per_rank

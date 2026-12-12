@@ -21,7 +21,7 @@ NODE_IPS=(
     '141.61.141.62'
 )
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export PYTHONPATH=//mnt/share/t00882532/Code1210/sglang/python:$PYTHONPATH
+export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/t00882532/weight/glmx-w4a8
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
 #export HCCL_OP_EXPANSION_MODE="AIV"
@@ -58,6 +58,9 @@ export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8=1
 export ASCEND_FAKE_TOPK=1
 
+export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang
+export SGLANG_GLM_CSA_INDEXER_P128=1
+
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
 for i in "${!NODE_IPS[@]}"; do
@@ -75,23 +78,24 @@ for i in "${!NODE_IPS[@]}"; do
             --attn-dp-size ${DP_SIZE} \
             --enable-dense-mlp-attn-tp \
             --moe-a2a-backend ascend_ops \
-            --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
+            --moe-ascend-ops-config '{"prefill": "deepgemm", "decode": "deepgemm"}' \
             --attention-backend ascend \
             --device npu \
             --chunked-prefill-size $((256 * DP_SIZE)) \
             --max-prefill-tokens 160000 \
             --trust-remote-code \
-            --mem-fraction-static 0.79 \
+            --mem-fraction-static 0.82 \
             --disable-prefill-cuda-graph \
             --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
-            --cuda-graph-bs-decode 2 4 8 \
+            --cuda-graph-bs-decode 16 \
             --speculative-algorithm NEXTN \
             --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
             --weight-loader-prefetch-checkpoints \
             --weight-loader-prefetch-num-threads 8 \
             --skip-server-warmup \
             --kv-cache-dtype mxfp8 \
-            --mamba-full-memory-ratio 38 \
+            --mamba-full-memory-ratio 36 \
+            --page-size 256 \
             --mamba-ssm-dtype bfloat16
 
     fi
