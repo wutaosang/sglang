@@ -173,6 +173,10 @@ AscendOpsForwardState = (
 class AscendOpsDispatcher(BaseDispatcher):
     """Select and execute an Ascend dispatch/combine path."""
 
+    # Installed by ``deepgemm_pod.prepare_decode_pod`` when a POD topology is
+    # configured; None keeps the shared MTE buffer.
+    _deepgemm_pod_routes = None
+
     def __init__(
         self,
         moe_runner_config: MoeRunnerConfig,

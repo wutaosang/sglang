@@ -85,11 +85,21 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
 
 
 def destroy_mega_moe_buffers() -> None:
+    from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+        _BufferRegistration,
+    )
+
     buffers = get_resources().buffers.get(_BUFFER_NAME)
     if buffers:
         torch.npu.synchronize()
         for key in list(buffers):
-            buffers[key].destroy()
+            entry = buffers[key]
+            # DeepGEMM POD workspaces register their handle for reuse; they are
+            # released with the DeepGEMM buffers, not as CANN operator buffers.
+            if isinstance(entry, _BufferRegistration):
+                del buffers[key]
+                continue
+            entry.destroy()
             del buffers[key]
 
 

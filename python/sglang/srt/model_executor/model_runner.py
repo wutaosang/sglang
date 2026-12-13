@@ -896,6 +896,16 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        # A POD topology allocates its own SymmBuffer first; when it declines
+        # (single host, too few AICs) the generic allocator must run instead.
+        if _is_npu and not self.is_draft_worker:
+            pod_topology = envs.SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY.get()
+            if pod_topology is not None:
+                from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import (
+                    prepare_decode_pod,
+                )
+
+                prepare_decode_pod(self.model, self.device, pod_topology)
         allocate_deep_gemm_mega_moe_buffers(self.model)
 
     def init_memory_saver_adapter(self):
