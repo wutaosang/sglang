@@ -34,11 +34,13 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import nullcontext
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     DEFAULT_MX_BLOCK,
     indexer_p128_enabled,
@@ -46,6 +48,7 @@ from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     mx_quant_rows,
     mx_row_width,
 )
+from sglang.srt.mem_cache.ple_state_pool import CsaRingPool
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     MambaPool,
@@ -385,6 +388,13 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         self.csa_idx_state = []
         self.csa_comp_kv = []
         self.csa_idx_comp_kv = []
+        # Pre-verify ring snapshot (state + raw), filled by
+        # ``snapshot_verify_rings`` and consumed by ``restore_verify_rings``.
+        self._verify_snapshot = None
+        # The ring is a slot sibling of the state pool once it is built (see
+        # ``_build_ring_pool``); ``None`` until then, and on a model whose state
+        # pool has no room for one.
+        self.csa_ring_pool: Optional[CsaRingPool] = None
         # The CSA full-attention layers have no K/V projections in the
         # checkpoint (only compressor/indexer/wq/wo); they never read or write
         # a per-token full KV cache.  ``HybridLinearKVPool`` would otherwise
@@ -432,43 +442,31 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 else nullcontext()
             ),
         ):
-            # Per-request ring: ``[num_request_slots * ring_size, 2*coff*D]``.
-            # Each request owns ``ring_size`` contiguous rows; position ``p``
-            # maps to row ``req_pool_idx * ring_size + p % ring_size``.
-            #
-            # One trailing zero row is appended so the graph path can redirect
-            # invalid window lanes to it (the ``state`` write scratch / ``raw_idx``
-            # fallback) instead of masking the result with a per-layer
-            # ``torch.where`` + ``zeros_like``.  The ring rows are ``empty`` (the
-            # compressor fills them); only the trailing zero row is zeroed, and
-            # never written again.  Using ``zeros`` for the whole buffer would
-            # record a memset inside the decode graph that wipes the compressor's
-            # output on every replay.
-            state_rows = self.csa_num_request_slots * self.csa_ring_size
-            self.csa_state_zero_row = state_rows
+            # ---- continuation rings, addressed by state slot ----------------
+            # The ring is request state, so it lives on the state pool as a slot
+            # sibling: the pool carries a sibling through clear / copy / host
+            # round-trip / PD transfer, which is exactly what a prefix hit and a
+            # copy-on-write need.  ``build_ring_pool`` registers it and raises if
+            # there is no state pool to hang it on -- a private ring would serve
+            # requests while silently losing its window on every slot handoff,
+            # which is a wrong answer, not a degraded one.
+            self.csa_ring_pool = self.build_ring_pool(device=device)
+            # ``[slot * ring_size, width]`` per layer: the addressing the
+            # compressor kernels and every caller below already use.
             self.csa_state = [
-                torch.empty(
-                    (state_rows + 1, 2 * self.csa_coff * self.csa_head_dim),
-                    dtype=torch.float32,
-                    device=device,
+                self.csa_ring_pool.layer_cache(layer_id).reshape(
+                    -1, self.csa_ring_pool.head_width
                 )
-                for _ in range(num_layers)
+                for layer_id in self.csa_ring_pool.layer_map
             ]
             self.csa_idx_state = [
-                torch.empty(
-                    (state_rows + 1, 2 * self.csa_coff * self.csa_index_head_dim),
-                    dtype=torch.float32,
-                    device=device,
+                self.csa_ring_pool.layer_index_cache(layer_id).reshape(
+                    -1, self.csa_ring_pool.index_width
                 )
-                for _ in range(num_layers)
+                for layer_id in self.csa_ring_pool.layer_map
             ]
-            # Zero only the trailing redirect row (graph-recordable, idempotent
-            # under replay -- it stays zero because nothing else writes to it).
-            for buf in self.csa_state:
-                buf[state_rows].zero_()
-            for buf in self.csa_idx_state:
-                buf[state_rows].zero_()
-            # ---- raw_kv_ring: the raw-window cache (batch-indexed) ----------
+            self.csa_num_request_slots = self.csa_ring_pool.size + 1
+            # ---- raw_kv_ring: the per-forward view of the raw window ---------
             # ``[max_batch, ring_size, row_width]``: one row-set per *batch
             # position* (row == the request's index in the forward batch, NOT a
             # pool bank), holding the normalised raw KV ``wkv[D:2D]`` (bf16) or
@@ -477,6 +475,12 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # writes ``RING_CACHE[b, pos % W]`` and emits ``raw_idx = pos % W``)
             # and the SFA contract ``raw_window[batch, W, D]`` -- so the kernel
             # writes it with no copy and the SFA reads it with no copy.
+            #
+            # It is only a *view*: the durable copy lives on the state slot
+            # (``csa_ring_pool.raw_state``), so a prefix hit restores it like the
+            # rest of the ring.  ``gather_raw_kv_ring`` fills a batch from the
+            # slots before the compressor runs and ``scatter_raw_kv_ring`` writes
+            # it back afterwards.
             #
             # ``max_batch`` (= ``csa_num_request_slots``) already covers the
             # request pool and the padded graph batch, so a replay never runs
@@ -824,27 +828,91 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     # ------------------------------------------------------------------
     # compressor state (fp32, per-request ring buffer — cache_mode=2)
     # ------------------------------------------------------------------
+    def csa_layer_ids(self):
+        """The model's CSA layer ids, in the order this pool indexes them."""
+        mapping = getattr(self, "full_attention_layer_id_mapping", None)
+        if not mapping:
+            return ()
+        return tuple(sorted(mapping, key=mapping.get))
+
+    def build_ring_pool(self, *, device: str) -> "CsaRingPool":
+        """Build the ring as a sibling of the state pool, and register it.
+
+        Registering it on the state pool is what gives a CSA ring the slot
+        lifecycle: the pool clears, copies (the radix cache's copy-on-write),
+        round-trips to host and ships to a PD peer every registered sibling
+        alongside its own conv/SSM rows.  Adding it is the whole mechanism --
+        no caller has to copy a ring by hand on any of those paths.
+
+        Raises when there is nothing to attach it to.  A ring that is not on the
+        state pool still serves requests, but every slot handoff -- a hit, a
+        copy-on-write, a host round trip -- silently loses its window, so the
+        model would answer from another request's raw window with nothing
+        raising.  That is a wrong answer rather than a degraded one, so it is
+        refused at startup instead.
+        """
+        state_pool = getattr(self, "mamba_pool", None)
+        if state_pool is None:
+            raise RuntimeError(
+                "GLM-CSA needs a state sub-pool (mamba_pool) to carry its "
+                "continuation rings; this pool has none"
+            )
+        siblings = getattr(state_pool, "_slot_siblings", ())
+        for sibling in siblings:
+            if isinstance(sibling, CsaRingPool):
+                return sibling
+        layers = self.csa_layer_ids()
+        if not layers:
+            raise RuntimeError(
+                "GLM-CSA: this pool reports no CSA layers, so it has no ring to "
+                "build; the layer mapping is empty"
+            )
+        size = int(getattr(state_pool, "size", 0) or 0)
+        if size <= 0:
+            raise RuntimeError(
+                "GLM-CSA: the state sub-pool reports no slots (size=%d), so the "
+                "continuation rings have nowhere to live" % size
+            )
+        ring = CsaRingPool(
+            size=size,
+            layer_ids=layers,
+            ring_size=self.csa_ring_size,
+            head_dim=self.csa_head_dim,
+            index_head_dim=self.csa_index_head_dim,
+            coff=self.csa_coff,
+            device=device,
+            enable_memory_saver=bool(
+                getattr(state_pool, "enable_memory_saver", False)
+            ),
+        )
+        if not ring.enabled:
+            raise RuntimeError(
+                "GLM-CSA: the continuation ring pool built with no layers enabled"
+            )
+        state_pool.register_slot_state(ring)
+        logger.info(
+            "GLM-CSA: rings registered on the state pool as a slot sibling "
+            "(%d slots x %d rows x %d layers); a prefix hit now restores them",
+            size + 1,
+            self.csa_ring_size,
+            len(layers),
+        )
+        return ring
+
     def get_csa_state_view(self, layer_id: int) -> torch.Tensor:
         """``[num_banks, ring_size, 2*coff*D]`` fp32 view consumed by
         ``compressor_v2`` in RING_BUFFER (cache_mode=2) mode.
 
         Each bank is one request's ring; the cycle ``state_block_table`` the
-        operator receives is just ``req_pool_indices`` (one bank id per
-        request), and the in-bank offset comes from ``start_pos % ring_size``.
-
-        The trailing zero row (appended for the non-mxfp8 graph path's invalid
-        lane redirect) is sliced off so the bank/ring view is exact.
+        operator receives names the request's *state slot* (the ring is a slot
+        sibling of the state pool), and the in-bank offset comes from
+        ``start_pos % ring_size``.
         """
-        i = self.csa_index(layer_id)
-        return self.csa_state[i][: self.csa_state_zero_row].view(
-            self.csa_num_request_slots, self.csa_ring_size, -1
-        )
+        return self.csa_ring_pool.layer_cache(layer_id)
 
     def get_csa_idx_state_view(self, layer_id: int) -> torch.Tensor:
-        i = self.csa_index(layer_id)
-        return self.csa_idx_state[i][: self.csa_state_zero_row].view(
-            self.csa_num_request_slots, self.csa_ring_size, -1
-        )
+        """``[num_banks, ring_size, 2*coff*index_head_dim]``, the indexer's half."""
+        return self.csa_ring_pool.layer_index_cache(layer_id)
 
     # ------------------------------------------------------------------
     # raw_kv_ring: the raw-window cache (batch-indexed)
@@ -866,18 +934,52 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         """This layer's raw-window ring, ``[max_batch, ring_size, row]``."""
         return self.get_csa_raw_kv_ring(layer_id)
 
-    def csa_state_loc(
-        self, req_pool_idx: torch.Tensor, positions: torch.Tensor
-    ) -> torch.Tensor:
-        """Map ``(req_pool_idx, position)`` to a flat ``csa_state`` ring row.
+    def gather_raw_kv_ring(self, layer_id: int, slots: torch.Tensor) -> None:
+        """Load each batch row's window from its request's *state slot*.
 
-        ``state_loc = req_pool_idx * ring_size + position % ring_size``.  This
-        addresses the fp32 compressor ``csa_state`` (bank-indexed); the
-        ``raw_kv_ring`` is batch-indexed and does not use it.
+        The raw window is derived state (``raw_window`` over ``csa_state``) but it
+        lives on the slot, so a prefix hit restores it with everything else.  The
+        compressor and the SFA still consume it batch-indexed, so a forward must
+        begin by pulling the requests' rows into the batch view -- without this
+        the SFA would read whatever request held that batch row last.
+
+        ``slots`` is the batch's state slots, in batch order.
+        """
+        ring = self.csa_ring_pool
+        if ring is None or ring.raw_state is None or slots.numel() == 0:
+            return
+        n = int(slots.shape[0])
+        batch_view = self.csa_raw_kv_ring[self.csa_index(layer_id)]
+        batch_view[:n] = ring.layer_raw_cache(layer_id)[slots.to(torch.long)]
+
+    def scatter_raw_kv_ring(self, layer_id: int, slots: torch.Tensor) -> None:
+        """Write each batch row's window back to its request's state slot.
+
+        Pairs with :meth:`gather_raw_kv_ring`: the compressor writes the batch
+        view, so the slot only learns its new window once the forward is done.
+        """
+        ring = self.csa_ring_pool
+        if ring is None or ring.raw_state is None or slots.numel() == 0:
+            return
+        n = int(slots.shape[0])
+        batch_view = self.csa_raw_kv_ring[self.csa_index(layer_id)]
+        ring.layer_raw_cache(layer_id)[slots.to(torch.long)] = batch_view[:n]
+
+    def csa_state_loc(
+        self, state_slot: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Map ``(state_slot, position)`` to a flat ``csa_state`` ring row.
+
+        ``state_loc = state_slot * ring_size + position % ring_size``.  The ring
+        is a slot sibling of the state pool, so ``state_slot`` is the request's
+        state-pool slot (``_csa_state_slots``), not its request row; that is
+        what lets the prefix tree hold the ring and a copy-on-write move it.
+        The raw window rides on the same slot (``gather_raw_kv_ring``); the
+        batch-indexed ``raw_kv_ring`` is only a per-forward view of it.
         """
         safe_pos = positions.clamp(min=0)
         return (
-            req_pool_idx.long() * self.csa_ring_size + safe_pos.long() % self.csa_ring_size
+            state_slot.long() * self.csa_ring_size + safe_pos.long() % self.csa_ring_size
         )
 
     def write_raw_kv_ring(
@@ -901,6 +1003,87 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         else:
             raw = raw.reshape(-1, raw.shape[-1]).to(flat.dtype)
         flat[ring_loc.reshape(-1)] = raw
+
+    # ------------------------------------------------------------------
+    # target-verify ring snapshots
+    # ------------------------------------------------------------------
+
+    def snapshot_verify_rings(
+        self, state_loc: torch.Tensor, raw_loc: torch.Tensor
+    ) -> None:
+        """Save the ring rows a verify forward is about to overwrite.
+
+        ``state_loc`` addresses the per-request ``csa_state`` ring and
+        ``raw_loc`` the batch-indexed ``raw_kv_ring``; both are flat ``[N]``.
+        The rows are kept per layer (each layer owns its own rings) together
+        with the addresses, so a commit can restore exactly the rows the
+        accepted draft tokens leave behind.
+
+        The raw window is snapshotted twice: the batch view (what the next
+        decode reads) and the slot copy the compressor scatters back into after
+        the forward.  Restoring only the former would be undone by that scatter,
+        leaving a rejected draft token in the request's window.
+        """
+        state_loc = state_loc.to(torch.long)
+        raw_loc = raw_loc.to(torch.long).clone()
+        ring_pool = self.csa_ring_pool
+        raw_slot_vals = None
+        if ring_pool is not None and ring_pool.raw_state is not None:
+            raw_slot_vals = [
+                ring_pool.raw_state[ring_pool.layer_map[layer_id]]
+                .reshape(-1, ring_pool.raw_width)[state_loc]
+                .clone()
+                for layer_id in self.csa_layer_ids()
+            ]
+        self._verify_snapshot = (
+            state_loc.clone(),
+            raw_loc,
+            [state[state_loc].clone() for state in self.csa_state],
+            [
+                state[state_loc].clone()
+                for state in self.csa_idx_state
+            ],
+            [
+                ring.reshape(-1, ring.shape[-1])[raw_loc].clone()
+                for ring in self.csa_raw_kv_ring
+            ],
+            raw_slot_vals,
+        )
+
+    def restore_verify_rings(self, keep: torch.Tensor) -> None:
+        """Put the saved rows back, except the ones ``keep`` marks as accepted.
+
+        ``keep`` is a ``[N]`` bool mask over the snapshot's addresses: ``True``
+        means a draft token was accepted, so the ring keeps the row the verify
+        wrote there; ``False`` restores the pre-verify contents so a rejected
+        token leaves no trace in the window the next decode reads.
+        """
+        snapshot = getattr(self, "_verify_snapshot", None)
+        if snapshot is None:
+            return
+        state_loc, raw_loc, state_vals, idx_vals, raw_vals, raw_slot_vals = snapshot
+        restore = ~keep.to(torch.bool)
+        if not bool(restore.any()):
+            return
+        sel = restore.nonzero(as_tuple=True)[0]
+        for state, vals in zip(self.csa_state, state_vals):
+            state[state_loc[sel]] = vals[sel]
+        for state, vals in zip(self.csa_idx_state, idx_vals):
+            state[state_loc[sel]] = vals[sel]
+        for ring, vals in zip(self.csa_raw_kv_ring, raw_vals):
+            ring.reshape(-1, ring.shape[-1])[raw_loc[sel]] = vals[sel]
+        # The slot copy too: ``scatter_raw_kv_ring`` runs after this and would
+        # otherwise write the rejected window back into the request's slot.
+        ring_pool = self.csa_ring_pool
+        if raw_slot_vals is not None and ring_pool is not None:
+            for layer_id, vals in zip(self.csa_layer_ids(), raw_slot_vals):
+                raw = ring_pool.raw_state[ring_pool.layer_map[layer_id]].reshape(
+                    -1, ring_pool.raw_width
+                )
+                raw[state_loc[sel]] = vals[sel]
+
+    def clear_verify_snapshot(self) -> None:
+        self._verify_snapshot = None
 
     # ------------------------------------------------------------------
     # compressor state (fp32, per-request ring buffer — cache_mode=2)
@@ -1028,13 +1211,14 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         return self.csa_comp_kv[i].view(-1, 1, 1, self.csa_comp_row_width)
 
     def _csa_ring_bytes(self) -> int:
-        """Total bytes of the per-request ring buffers (all layers)."""
+        """Total bytes of the continuation rings (all layers)."""
         num_layers = len(self.full_attention_layer_id_mapping)
         per_row_main = 2 * self.csa_coff * self.csa_head_dim * 4  # fp32
         per_row_idx = 2 * self.csa_coff * self.csa_index_head_dim * 4
+        # The ring is a sibling of the state pool: ``size + 1`` slots (slot 0 is
+        # the pool's reserved row) x ``ring_size`` rows, with no trailing pad.
         rows = self.csa_num_request_slots * self.csa_ring_size
-        # +1 trailing zero row per layer (invalid-lane redirect target).
-        total = (rows + 1) * (per_row_main + per_row_idx) * num_layers
+        total = rows * (per_row_main + per_row_idx) * num_layers
         # raw_kv_ring: ``[max_batch, ring_size, row]`` per layer, ``D`` bf16
         # (unpacked) or ``D + D/mx_block`` uint8 (MXFP8 packed).
         raw_row_bytes = (
