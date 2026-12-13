@@ -1811,6 +1811,12 @@ class Envs:
     # Ascend: route the decode and target-verify batches through DeepGEMM-Ascend's fused gate
     # (the GLM model types) instead of the regular router. Off while the kernel is developed.
     SGLANG_NPU_ENABLE_MEGA_GATE = EnvBool(False)
+    # Ascend: opt-in POD/URMA Combine for Decode. The JSON carries the EP rank
+    # topology and the per-EP row-count policy; see
+    # 3rdparty/ascend/deepgemm/README.md. Unset keeps the MTE Combine.
+    SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY = EnvJSON(None)
+    # Ascend: zero delegates the MegaMoE launch size to the DeepGEMM provider.
+    SGLANG_NPU_DEEPGEMM_MEGA_MOE_NUM_AI_CORES = EnvInt(0)
     # A DeepGEMM build that is not the installed one, for development: the directory holding
     # its deep_gemm package (what `pip install --target` fills). SGLang puts it first on
     # sys.path, see select_deep_gemm_build().

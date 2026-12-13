@@ -10,10 +10,14 @@ decode / verify in low-latency mode over the same SymmBuffer and weights.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from functools import lru_cache
+from inspect import signature
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_buffer
 from sglang.srt.utils.device import is_npu
 
 import torch_npu
@@ -23,13 +27,30 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Shared with mega_moe.py: one registry of process-group-owned EP buffers.
+_BUFFER_NAME = "ascend_ops_mega_moe"
+
 # SymmBuffer handles cannot cross a torch.compile graph, so the custom op takes
 # an integer id and resolves the process-group-owned buffer here.
 _SYMM_BUFFERS: dict[int, object] = {}
 _SYMM_BUFFER_IDS: dict[tuple, int] = {}
 # One buffer per EP group; later geometries (a DSPARK draft) are views on it.
 _SYMM_BUFFER_BASE: dict[int, int] = {}
+# POD workspaces are allocated by handle, so the graph-safe id is looked up here.
+_SYMM_BUFFERS_BY_HANDLE: dict[int, int] = {}
 _NEXT_BUFFER_ID = 0
+# Set when a POD topology already allocated the group's SymmBuffer, so the
+# generic allocator must not create a second one on the same group.
+_POD_OWNS_BUFFERS = False
+
+
+def mark_pod_owns_buffers() -> None:
+    global _POD_OWNS_BUFFERS
+    _POD_OWNS_BUFFERS = True
+
+
+def pod_owns_buffers() -> bool:
+    return _POD_OWNS_BUFFERS
 
 import os
 if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
@@ -42,6 +63,210 @@ if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
         fake_topk[:tp_rank * 576 // 64:1]
     ])
     fake_topk = fake_topk.repeat(512).view(-1, 8).to(torch.int32).npu()
+
+
+class _BufferRegistration(NamedTuple):
+    handle: Any
+    geometry: dict
+    capacity: int
+    provider: str = "cann"
+    urma_hosts: tuple[int, ...] | None = None
+    union_ports: tuple[int, ...] | None = None
+
+
+def deepgemm_capabilities(provider) -> dict[str, bool]:
+    """Probe the optional provider surface the MegaMoE paths depend on.
+
+    Run on the same module object the runtime uses, so a mismatch between the
+    build on ``PYTHONPATH`` and the one ``SGLANG_DEEPGEMM_PATH`` selects shows
+    up here rather than as a later AttributeError.
+    """
+    launch = getattr(provider, "fp8_fp4_mega_moe", None)
+    symm_buffer = getattr(provider, "SymmBuffer", None)
+    native = getattr(getattr(provider, "_C", None), "fp8_fp4_mega_moe", None)
+    return {
+        "urma_prepare": callable(getattr(symm_buffer, "prepare_combine_urma", None)),
+        "urma_combine": "combine_urma" in signature(launch).parameters
+        if callable(launch)
+        else False,
+        "union_sync": "union_sync"
+        in signature(symm_buffer.__init__).parameters
+        if callable(symm_buffer)
+        else False,
+        "cpp_urma_combine": "combine_urma" in (getattr(native, "__doc__", None) or ""),
+        "mega_gate": callable(getattr(provider, "bf16_mega_gate", None)),
+    }
+
+
+@lru_cache(maxsize=1)
+def get_deepgemm_ascend():
+    """Resolve the optional provider once and check the MegaMoE API."""
+    import deep_gemm
+    from deep_gemm.mega import inference
+
+    symm_buffer = getattr(deep_gemm, "SymmBuffer", None)
+    if (
+        not callable(symm_buffer)
+        or symm_buffer is not getattr(inference, "SymmBuffer", None)
+        or not callable(getattr(deep_gemm, "transform_weights_for_mega_moe", None))
+        or not callable(getattr(deep_gemm, "fp8_fp4_mega_moe", None))
+    ):
+        raise RuntimeError("The installed DeepGEMM lacks the Ascend MegaMoE API")
+
+    caps = deepgemm_capabilities(deep_gemm)
+    try:
+        aic = deep_gemm.get_num_sms()
+    except Exception:  # device not initialised yet; reported again on use
+        aic = "unavailable"
+    logger.info(
+        "DeepGEMM provider: %s (urma_prepare=%s urma_combine=%s union_sync=%s "
+        "cpp_urma_combine=%s mega_gate=%s aic=%s)",
+        getattr(deep_gemm, "__file__", "?"),
+        *caps.values(),
+        aic,
+    )
+    return deep_gemm
+
+
+@lru_cache(maxsize=1)
+def get_deepgemm_mte_num_ai_cores() -> int | None:
+    """Resolve the launch override once per worker during setup/capture."""
+    requested = envs.SGLANG_NPU_DEEPGEMM_MEGA_MOE_NUM_AI_CORES.get()
+    if requested == 0:
+        return None
+
+    provider = get_deepgemm_ascend()
+    available = min(32, provider.get_num_sms())
+    if not 0 < requested <= available or requested % 2:
+        raise ValueError(
+            "SGLANG_NPU_DEEPGEMM_MEGA_MOE_NUM_AI_CORES must be zero or a "
+            f"positive even integer up to {available}, got {requested}"
+        )
+    native_launch = provider._C.fp8_fp4_mega_moe
+    if (
+        "num_ai_cores" not in signature(provider.fp8_fp4_mega_moe).parameters
+        or "num_ai_cores" not in (native_launch.__doc__ or "")
+    ):
+        raise RuntimeError(
+            "DeepGEMM MegaMoE core override requires a provider built with num_ai_cores"
+        )
+    return requested
+
+
+def _register_buffer(buffer, capacity, geometry, group) -> int:
+    global _NEXT_BUFFER_ID
+    buf_id = _NEXT_BUFFER_ID
+    _NEXT_BUFFER_ID += 1
+    _SYMM_BUFFERS[buf_id] = buffer
+    _SYMM_BUFFER_IDS[
+        _symm_buffer_key(
+            group,
+            capacity,
+            geometry["num_experts"],
+            geometry["num_topk"],
+            geometry["hidden"],
+            geometry["intermediate_hidden"],
+            geometry["num_shared_experts"],
+        )
+    ] = buf_id
+    _SYMM_BUFFERS_BY_HANDLE[id(buffer)] = buf_id
+    if _SYMM_BUFFER_BASE.get(id(group)) is None:
+        _SYMM_BUFFER_BASE[id(group)] = buf_id
+    return buf_id
+
+
+def buf_id_for_handle(handle) -> int | None:
+    """The graph-safe id of a workspace allocated outside this module's cache."""
+    return _SYMM_BUFFERS_BY_HANDLE.get(id(handle))
+
+
+def prepare_deepgemm_pod_workspace(
+    group, device, config, capacity, backends, rank_hosts, union_port_ids
+):
+    from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import DecodePodRoute
+
+    provider = get_deepgemm_ascend()
+    caps = deepgemm_capabilities(provider)
+    if not caps["urma_prepare"]:
+        raise RuntimeError(
+            "DeepGEMM POD Decode requires a build with URMA Combine; the loaded "
+            f"provider is {getattr(provider, '__file__', '?')} "
+            f"(urma_prepare={caps['urma_prepare']}, "
+            f"urma_combine={caps['urma_combine']}, "
+            f"union_sync={caps['union_sync']}, "
+            f"cpp_urma_combine={caps['cpp_urma_combine']}). Check that "
+            "SGLANG_DEEPGEMM_PATH points at the build that was probed."
+        )
+
+    rank = group.rank()
+    hosts = tuple(rank_hosts)
+    buffers = get_buffer(_BUFFER_NAME, dict)
+    geometry = dict(
+        num_experts=config.num_experts,
+        num_topk=config.top_k,
+        hidden=config.hidden_size,
+        intermediate_hidden=config.intermediate_size_per_partition,
+        num_shared_experts=1,
+    )
+    communicator_initialized = False
+    routes = {}
+    normal = None
+    for backend in ("v0", "v5"):
+        rows = [size for size, selected in backends.items() if selected == backend]
+        is_v5 = backend == "v5"
+        if is_v5 and not rows:
+            continue
+        base_capacity = max(rows) if is_v5 else capacity
+        ports = tuple(union_port_ids) if is_v5 else None
+        key = (group, "deepgemm_target_pod", backend)
+        registered = buffers.get(key)
+        if registered is None:
+            if not communicator_initialized:
+                hccl = group._get_backend(torch.device(device))
+                if not hccl.get_hccl_comm_name(rank, init_comm=True):
+                    raise RuntimeError(
+                        "Failed to initialize the DeepGEMM POD EP communicator"
+                    )
+                communicator_initialized = True
+            options = dict(union_sync="v5", union_port_ids=ports) if is_v5 else {}
+            base = provider.SymmBuffer(
+                group,
+                num_max_tokens_per_rank=base_capacity,
+                mma_type="fp8xfp4",
+                activation="swiglu",
+                **geometry,
+                **options,
+            )
+            registered = _BufferRegistration(
+                base, geometry, base_capacity, "deepgemm", union_ports=ports
+            )
+        elif (
+            registered.geometry != geometry
+            or registered.capacity != base_capacity
+            or registered.union_ports != ports
+        ):
+            raise ValueError(
+                "Conflicting DeepGEMM POD Decode workspace geometry or Union ports"
+            )
+        if rows and registered.urma_hosts is None:
+            registered.handle.prepare_combine_urma(rank_hosts)
+            registered = registered._replace(urma_hosts=hosts)
+        elif rows and registered.urma_hosts != hosts:
+            raise ValueError("Conflicting DeepGEMM POD Decode URMA host mapping")
+
+        buffers[key] = registered
+        buf_id = _SYMM_BUFFERS_BY_HANDLE.get(id(registered.handle))
+        if buf_id is None:
+            buf_id = _register_buffer(
+                registered.handle, base_capacity, geometry, group
+            )
+        if not is_v5:
+            normal = registered.handle
+        for size in rows:
+            routes[size] = DecodePodRoute(
+                registered.handle, buf_id, backend, rank == 0
+            )
+    return normal, routes
 
 
 def deep_gemm_decode_enabled() -> bool:
@@ -415,6 +640,8 @@ def _deep_gemm_mega_moe_op(
     shared_l2_w: torch.Tensor,
     shared_l2_sf: torch.Tensor,
     use_shared: bool,
+    combine_urma: bool,
+    num_ai_cores: int,
     eplb_row: torch.Tensor,
 ) -> None:
     import deep_gemm
@@ -461,6 +688,10 @@ def _deep_gemm_mega_moe_op(
         kwargs["shared_l2_weights"] = (shared_l2_w, shared_l2_sf)
     if eplb_row.numel() > 0:
         kwargs["cumulative_local_expert_recv_stats"] = eplb_row
+    if combine_urma:
+        kwargs["combine_urma"] = True
+    elif num_ai_cores:
+        kwargs["num_ai_cores"] = num_ai_cores
 
     deep_gemm.fp8_fp4_mega_moe(
         y,
@@ -494,6 +725,8 @@ def _deep_gemm_mega_moe_op_fake(
     shared_l2_w,
     shared_l2_sf,
     use_shared,
+    combine_urma,
+    num_ai_cores,
     eplb_row,
 ):
     return None
@@ -518,6 +751,7 @@ def _launch(
     eplb_row,
     top_k: int,
     hidden_size: int,
+    combine_urma: bool = False,
 ) -> torch.Tensor:
     num_tokens = x.shape[0]
 
@@ -542,6 +776,11 @@ def _launch(
     )
 
     use_shared = shared_l1_weights is not None
+    # A POD route owns the Combine; otherwise an explicit MTE core override
+    # narrows the launch. Both must be identical on every rank.
+    num_ai_cores = (
+        0 if combine_urma else (get_deepgemm_mte_num_ai_cores() or 0)
+    )
     if use_shared:
         shared_l1_w, shared_l1_sf = shared_l1_weights
         shared_l2_w, shared_l2_sf = shared_l2_weights
@@ -573,6 +812,8 @@ def _launch(
         shared_l2_w,
         shared_l2_sf,
         use_shared,
+        combine_urma,
+        num_ai_cores,
         eplb_row,
     )
     return y[:num_tokens]
@@ -679,6 +920,15 @@ def forward_deep_gemm_mega_moe(
     fused_shared = moe.mega_shared_l1_weights is not None
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
+    # The POD Combine serves only rank-uniform low-latency buckets; every other
+    # shape keeps the shared MTE buffer.
+    pod_route = _select_pod_route(moe, num_tokens, forward_batch)
+    if pod_route is not None:
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import _log_pod_launch
+
+        if pod_route.log_launch:
+            _log_pod_launch(pod_route.backend, num_tokens)
+
     if num_tokens > 0:
         # Ascend: prefer the fused mega_gate (gate GEMM + scoring + top-k in one
         # kernel) when should_use_mega_gate serves this batch (decode / target_verify).
@@ -726,7 +976,7 @@ def forward_deep_gemm_mega_moe(
             num_shared_experts,
         )
         layer._dg_mega_buf_id = buf_id
-    buf_id = layer._dg_mega_buf_id
+    buf_id = pod_route.buf_id if pod_route is not None else layer._dg_mega_buf_id
 
     y = _launch(
         hidden_states,
@@ -736,17 +986,34 @@ def forward_deep_gemm_mega_moe(
         experts.dg_mega_l2_weights,
         buf_id,
         _activation_clamp_of(config),
-        None,  # low_latency: must be the same across all ranks; let kernel default
+        True if pod_route is not None else None,
         routed_scaling_factor,
         moe.mega_shared_l1_weights,
         moe.mega_shared_l2_weights,
         _npu_eplb_load_row(moe),
         config.top_k,
         moe.config.hidden_size,
+        combine_urma=pod_route is not None,
     )
     if shared_output is not None:
         y.add_(shared_output)
     return y
+
+
+def _select_pod_route(moe, rows: int, forward_batch):
+    if forward_batch is None:
+        return None
+    dispatcher = getattr(moe.experts, "dispatcher", None)
+    routes = getattr(dispatcher, "_deepgemm_pod_routes", None)
+    if not routes:
+        return None
+    from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import (
+        select_decode_pod_route,
+    )
+
+    return select_decode_pod_route(
+        routes, rows, forward_batch.forward_mode, dispatcher.ep_size
+    )
 
 
 def allocate_deep_gemm_mega_moe_buffers(model: torch.nn.Module) -> None:
@@ -758,6 +1025,12 @@ def allocate_deep_gemm_mega_moe_buffers(model: torch.nn.Module) -> None:
     from sglang.srt.runtime_context import get_parallel
 
     if not is_npu_arch35():
+        return
+
+    # A POD topology owns the buffer: a second SymmBuffer on the same group
+    # breaks the provider's peermem base lookup. A topology that fell back to
+    # MTE (single host, too few AICs) still needs this allocator.
+    if pod_owns_buffers():
         return
 
     capacity = _buffer_capacity()
@@ -809,3 +1082,13 @@ def destroy_deep_gemm_mega_moe_buffers() -> None:
     _SYMM_BUFFERS.clear()
     _SYMM_BUFFER_IDS.clear()
     _SYMM_BUFFER_BASE.clear()
+    _SYMM_BUFFERS_BY_HANDLE.clear()
+    # POD workspaces live in the shared buffer registry; drop their entries so
+    # a rebuilt engine does not double-destroy or reuse a stale handle.
+    pod = get_buffer(_BUFFER_NAME, dict)
+    for key in [
+        key
+        for key in pod
+        if isinstance(key, tuple) and key[1] == "deepgemm_target_pod"
+    ]:
+        del pod[key]
