@@ -112,6 +112,11 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
+from sglang.srt.models.glm_mhc_ops import (
+    fused_boundary_enabled,
+    mhc_post_pre_full,
+    mhc_post_pre_full_available,
+)
 from sglang.srt.models.glm_ihc_ops import ihc_post_pre, ihc_unavailable_reason
 from sglang.srt.models.glm_ocr import (
     GlmOcrRMSNorm,
@@ -946,6 +951,35 @@ class Glm5NextDecoderLayer(nn.Module):
             )
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
+        is_sparse = self._is_layer_sparse(config, layer_id, is_nextn)
+        # The FFN -> attention boundary (iHC post + full mHC pre + norm) is
+        # fused when the producer is sparse and defers its write-back to the
+        # next layer's attention read.
+        self._mhc_fused_boundary = (
+            bool(getattr(config, "mhc", False))
+            and fused_boundary_enabled()
+            and not is_batch_invariant_mode_enabled()
+        )
+        self._mhc_full_fused = (
+            self._mhc_fused_boundary
+            and is_sparse
+            and not terminal
+            and mhc_post_pre_full_available()[0]
+        )
+        self._mhc_attn_read_fused = (
+            self._mhc_fused_boundary
+            and mhc_post_pre_full_available()[0]
+        )
+        if is_sparse and layer_id == config.first_k_dense_replace:
+            ok_full, why_full = mhc_post_pre_full_available()
+            print_info_once(
+                "GLM mHC FFN->attn boundary: "
+                f"defer={self._mhc_full_fused} "
+                f"read_fused={self._mhc_attn_read_fused} "
+                f"terminal={terminal}"
+            )
+            if self._mhc_fused_boundary and not ok_full:
+                print_info_once(f"GLM mHC FFN->attn fusion unavailable: {why_full}")
         mhc = None
         if self.config.mhc:
             mhc = MHCState(
@@ -961,6 +995,10 @@ class Glm5NextDecoderLayer(nn.Module):
                 mix_mhc_post_ihc_pre=(
                     self._mix_mhc_post_ihc_pre if self.ffn_identity_res else None
                 ),
+                hc_attn_post_pre=(
+                    self.hc_attn_post_pre if self._mhc_attn_read_fused else None
+                ),
+                defer_ffn_post=self._mhc_full_fused,
                 is_last_layer=terminal,
             ).residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
@@ -1138,6 +1176,53 @@ class Glm5NextDecoderLayer(nn.Module):
             out_norm_weight,
             out_norm_eps,
             identity_res=self.ffn_identity_res,
+        )
+
+    def hc_attn_post_pre(self, hidden_states, residual, h_post, out_norm=None):
+        """Fused iHC Post + full mHC Pre + RMSNorm for a deferred FFN output.
+
+        Runs in the next layer's attention read when the previous (sparse)
+        layer deferred its FFN write-back. Returns ``(layer_input, new_residual,
+        h_res, h_post)`` or ``None`` to take the PyTorch path.
+        """
+        if not self._mhc_attn_read_fused or h_post is None:
+            return None
+        num_tokens, hidden_size = hidden_states.shape
+        if num_tokens == 0 or hidden_states.dtype != torch.bfloat16:
+            return None
+        if out_norm is None:
+            return None
+        hc_mult = self.config.hc_mult
+        norm_weight = out_norm.weight.data
+        norm_eps = out_norm.variance_epsilon
+        limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        try:
+            out = mhc_post_pre_full(
+                x=hidden_states,
+                residual=residual.reshape(num_tokens, hc_mult, hidden_size),
+                post_mix=h_post.reshape(num_tokens, hc_mult),
+                fn=self.hc_attn_fn,
+                hc_scale=self.hc_attn_scale,
+                hc_base=self.hc_attn_base,
+                rms_eps=self.config.rms_norm_eps,
+                hc_pre_eps=self.config.hc_eps,
+                hc_post_mult_value=_MHC_POST_MULT_VALUE,
+                post_soft_clamp_limit=limit,
+                sinkhorn_eps=self.config.hc_eps,
+                sinkhorn_iters=self.config.hc_sinkhorn_iters,
+                rmsnorm_weight=norm_weight,
+                rmsnorm_eps=norm_eps,
+            )
+        except (RuntimeError, ValueError):
+            return None
+        new_residual, _pre, post, comb, _layer_input, y_normed = out
+        if y_normed is None:
+            return None
+        return (
+            y_normed,
+            new_residual.reshape(num_tokens, -1),
+            comb.reshape(num_tokens, hc_mult * hc_mult),
+            post.reshape(num_tokens, hc_mult),
         )
 
     def hc_ffn_post_pre(
