@@ -4,7 +4,8 @@ The FFN (MoE) output is written back into the hyper-connection streams with the
 iHC post gate, the next attention input is read with the full mHC pre
 (including the Sinkhorn combination matrix), and the attention input norm is
 applied.  ``torch.ops.cce.mhc_post_pre_full`` fuses exactly that sequence; it
-is a standalone shared library (``cce/mhc_post_pre_full``), not part of
+is a standalone shared library
+(``/mnt/share/t00934340/code/mhc_fusion_cce/mhc_post_pre_full``), not part of
 torch_npu, so this module loads it on first use and reports why the boundary
 cannot be fused.
 
@@ -47,17 +48,11 @@ def boundary_max_tokens() -> int:
         return 16384
 
 
-def _repo_root() -> str:
-    # .../sglang/python/sglang/srt/models -> .../sglang
-    here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.abspath(os.path.join(here, "..", "..", "..", ".."))
-
-
-# Absolute fallbacks when the repo-relative build output is absent.
-# Same pattern as fused_mhc_ihc_ops / pre_compress_unit_norm:
-# env SGLANG_GLM_MHC_FULL_SO first, then the repo build path, then these.
+# Default kernel path (outside the repo).  Same pattern as
+# fused_mhc_ihc_ops / pre_compress_unit_norm: SGLANG_GLM_MHC_FULL_SO
+# overrides, otherwise this absolute path is used.
 _DEFAULT_SO_CANDIDATES = (
-    "/mnt/share/t00934340/code/glm5.5/glm_dev/sglang/cce/mhc_post_pre_full/build/libmhc_post_pre_full_cce.so",
+    "/mnt/share/t00934340/code/mhc_fusion_cce/mhc_post_pre_full/build/libmhc_post_pre_full_cce.so",
 )
 
 
@@ -71,12 +66,7 @@ def _load_full_op():
     if candidate:
         paths = [candidate]
     else:
-        root = _repo_root()
-        paths = [
-            os.path.join(root, "cce", "mhc_post_pre_full", "build",
-                         "libmhc_post_pre_full_cce.so"),
-            *_DEFAULT_SO_CANDIDATES,
-        ]
+        paths = list(_DEFAULT_SO_CANDIDATES)
 
     for path in paths:
         if not path or not os.path.isfile(path):
@@ -91,7 +81,7 @@ def _load_full_op():
 
     return None, (
         "libmhc_post_pre_full_cce.so not found; build it with "
-        "cce/mhc_post_pre_full/build_standalone.sh or point "
+        "/mnt/share/t00934340/code/mhc_fusion_cce/mhc_post_pre_full/build_standalone.sh or point "
         "SGLANG_GLM_MHC_FULL_SO at it"
     )
 
