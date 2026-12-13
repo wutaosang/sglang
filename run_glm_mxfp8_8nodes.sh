@@ -24,16 +24,18 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=16
 export DEEPEP_HCCL_BUFFSIZE=600
 export SGLANG_SET_CPU_AFFINITY=1
 
-export SGLANG_GLM_CSA_SFA_IMPL=native
-#export SGLANG_GLM_CSA_SFA_NATIVE_DIR=/mnt/share/l00890003/codes/y_pcp/sglang/sfa_h128_prefill
-export SGLANG_GLM_CSA_SFA_NATIVE_DIR=/mnt/share/l00890003/codes/y/sglang/glm_ops
-export SGLANG_GLM_CSA_SFA_PREFILL=1
-export SKIP_DECODE_ATTN=1
+# export SGLANG_GLM_CSA_SFA_IMPL=native
+# export SGLANG_GLM_CSA_SFA_NATIVE_DIR=/mnt/share/l00890003/codes/y/sglang/glm_ops
+# export SGLANG_GLM_CSA_SFA_PREFILL=1
+# export SKIP_DECODE_ATTN=1
 export SGLANG_ZBAL_DFC_MOE_LAYERS=10
 export SGLANG_PP_LAYER_PARTITION=10,10,10,10,9,10,9,10
 
 export PYTHONPATH=/mnt/share/l00890003/codes/y_pcp/sglang/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/h00990513/models/g123_w4a8_experts_ceilx
+
+export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce.so
+export SGLANG_GLM_IHC_SO=/mnt/share/fy/ihc/csrc/cce/ihc_post_pre/build/libihc_post_pre_cce.so
 
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile

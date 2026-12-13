@@ -43,6 +43,9 @@ PER_RANK_BS=4
 VERIFY_TOKENS=6
 ATTN_TP_SIZE=8
 
+export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce.so
+export SGLANG_GLM_IHC_SO=/mnt/share/fy/ihc/csrc/cce/ihc_post_pre/build/libihc_post_pre_cce.so
+
 export HCCL_SOCKET_IFNAME=enp35s0f2
 export GLOO_SOCKET_IFNAME=data0.3001
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((2 * PER_RANK_BS * VERIFY_TOKENS))

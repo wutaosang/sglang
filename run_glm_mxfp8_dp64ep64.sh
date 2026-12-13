@@ -49,6 +49,9 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((PER_RANK_BS * VERIFY_TO
 export DEEPEP_HCCL_BUFFSIZE=1200
 #export SGLANG_ZBAL_DFC_MOE_LAYERS=75
 
+export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce.so
+export SGLANG_GLM_IHC_SO=/mnt/share/fy/ihc/csrc/cce/ihc_post_pre/build/libihc_post_pre_cce.so
+
 # Packed-MX operators (framework-owned wrappers load these by file path).
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_DIR=/mnt/share/t00882532/Code1209/sfaop
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8_DIR=/mnt/share/t00882532/Code1209/sfaop
