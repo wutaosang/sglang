@@ -2366,6 +2366,7 @@ _ATTN_TP: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
+_LM_HEAD_TP: Optional[GroupCoordinator] = None
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2403,6 +2404,20 @@ def get_moe_ep_group() -> GroupCoordinator:
 
 def get_moe_tp_group() -> GroupCoordinator:
     return get_parallel().moe_tp_group
+
+
+def get_lm_head_tp_group() -> GroupCoordinator:
+    """The LM head's own TP group, or the model TP group when it is disabled.
+
+    Reads the published context so both the group handle and the width come
+    from one place; the module global is only what initialization stamps.
+    """
+    parallel = get_parallel()
+    try:
+        group = parallel.lmhead_tp_group
+    except Exception:
+        return get_tp_group()
+    return get_tp_group() if group is None else group
 
 
 # kept for backward compatibility
@@ -3111,6 +3126,33 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    # Build the LM head's own TP group. Contiguous chunks of WORLD, so its
+    # rank layout is independent of the attention DP/CP split.
+    global _LM_HEAD_TP
+    assert _LM_HEAD_TP is None, "lm head TP group is already initialized"
+    lm_head_tp_size = envs.SGLANG_LM_HEAD_TP.get()
+    if lm_head_tp_size <= 1:
+        _LM_HEAD_TP = _TP
+    else:
+        if world_size % lm_head_tp_size != 0:
+            raise RuntimeError(
+                f"SGLANG_LM_HEAD_TP ({lm_head_tp_size}) must divide the "
+                f"world size ({world_size})"
+            )
+        _LM_HEAD_TP = init_model_parallel_group(
+            [
+                list(range(start, start + lm_head_tp_size))
+                for start in range(0, world_size, lm_head_tp_size)
+            ],
+            get_world_group().local_rank,
+            backend,
+            use_custom_allreduce=False,
+            group_name="lm_head_tp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
     # Build the pipeline model-parallel groups.
     num_pipeline_model_parallel_groups: int = world_size // pipeline_model_parallel_size
     global _PP
@@ -3161,6 +3203,7 @@ def initialize_model_parallel(
         "attn_cp_group": _ATTN_CP,
         "shared_experts_tp_group": _SHARED_EXPERTS_TP,
         "dcp_group": _DCP,
+        "lmhead_tp_group": _LM_HEAD_TP,
     }
     get_parallel().override_permanently(
         **{name: group for name, group in built.items() if group is not None}
@@ -3428,6 +3471,18 @@ def get_moe_tensor_parallel_rank():
     return get_moe_tp_group().rank_in_group
 
 
+# LM head TP. Falls back to the model TP group when SGLANG_LM_HEAD_TP <= 1,
+# so callers always get a usable group.
+def get_lm_head_tensor_parallel_world_size():
+    """Return world size for the lm head tensor parallel group."""
+    return get_lm_head_tp_group().world_size
+
+
+def get_lm_head_tensor_parallel_rank():
+    """Return my rank for the lm head tensor parallel group."""
+    return get_lm_head_tp_group().rank_in_group
+
+
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
@@ -3443,7 +3498,7 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_TP
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
@@ -3454,9 +3509,11 @@ def destroy_model_parallel():
         _MOE_DP,
         _ATTN_CP,
         _ATTN_TP,
+        _LM_HEAD_TP,
     )
     _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
+    _LM_HEAD_TP = None
 
 
 def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:

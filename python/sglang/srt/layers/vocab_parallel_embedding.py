@@ -237,6 +237,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        use_lm_head_tp_group: bool = False,
     ):
         super().__init__()
         self.quant_config = quant_config
@@ -244,6 +245,7 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
+        self.use_lm_head_tp_group = use_lm_head_tp_group
         self.tp_group = (
             _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
             if enable_tp
@@ -253,6 +255,12 @@ class VocabParallelEmbedding(torch.nn.Module):
             if use_attn_tp_group:
                 tp_rank = get_parallel().attn_tp_rank
                 self.tp_size = get_parallel().attn_tp_size
+            elif use_lm_head_tp_group and get_parallel().lmhead_tp_size != get_parallel().tp_size:
+                # The LM head may be sharded over its own TP group, which is a
+                # contiguous chunk of WORLD rather than the model TP group.
+                tp_rank = get_parallel().lmhead_tp_rank
+                self.tp_size = get_parallel().lmhead_tp_size
+                self.tp_group = get_parallel().lmhead_tp_group
             else:
                 tp_rank = get_parallel().tp_rank
                 self.tp_size = get_parallel().tp_size
@@ -580,6 +588,9 @@ class ParallelLMHead(VocabParallelEmbedding):
             enable_tp=enable_tp,
             use_attn_tp_group=use_attn_tp_group,
             use_presharded_weights=use_presharded_weights,
+            # The LM head shards over its own TP group when SGLANG_LM_HEAD_TP
+            # asks for one; VocabParallelEmbedding keeps the model TP group.
+            use_lm_head_tp_group=True,
         )
         self.quant_config = quant_config
 
