@@ -33,7 +33,7 @@ MIX_A_HC_MULT = 4
 # Library search order when SGLANG_GLM_MHC_IHC_SO is not set. The build script
 # (mhc_inc_3/csrc/cce/mhc_ihc/build_standalone.sh) emits into .../build/.
 _DEFAULT_SO_CANDIDATES = (
-    "/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce.so",
+    "/workspace/mhc_post_ihc_pre/libmhc_ihc_cce.so",
 )
 
 

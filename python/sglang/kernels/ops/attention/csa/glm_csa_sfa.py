@@ -43,10 +43,10 @@ from .glm_csa_sfa_mxfp8 import (
     run_prefill as _mxfp8_prefill_run,
 )
 
-_DEFAULT_ROOT = "/mnt/share/z00890001/codeagent/opentile"
+_DEFAULT_ROOT = "/workspace/opentile"
 # Directory holding the torch-native reference ops (``torch_native_sfa.py`` and
 # ``torch_native_sfa_mxfp8.py``) used by the ``native`` implementation.
-_DEFAULT_NATIVE_ROOT = "/mnt/share/chenxu/codes/hangzhou/glm_ops"
+_DEFAULT_NATIVE_ROOT = "/workspace/glm_ops"
 
 # ``opentile`` (default) uses the OpenTileAgent SFA operators; ``native`` uses
 # the torch reference ops (bf16 or MXFP8, picked by the KV dtype); ``eager``

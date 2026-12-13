@@ -32,7 +32,7 @@ UNIT_NORM_DIM = 512
 
 # Library search order when SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO is not set.
 _DEFAULT_SO_CANDIDATES = (
-    "/mnt/share/fy/pre_compress_unit_norm/libpre_compress_unit_norm_cce.so",
+    "/workspace/pre_compress_unit_norm/libpre_compress_unit_norm_cce.so",
 )
 
 

@@ -62,7 +62,7 @@ def _load_ihc_op():
         here = os.path.dirname(os.path.abspath(__file__))
         paths = [
             os.path.join(here, "libihc_post_pre_cce.so"),
-            "/mnt/share/fy/ihc/csrc/cce/ihc_post_pre/build/libihc_post_pre_cce.so",
+            "/workspace/ihc_post_pre/build/libihc_post_pre_cce.so",
         ]
 
     for path in paths:

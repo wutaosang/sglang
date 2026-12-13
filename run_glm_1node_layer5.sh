@@ -9,12 +9,8 @@ pkill -9 python
 pkill -9 sglang
 sleep 3
 
-
-NODE_IPS=(
-    '141.61.45.122'
-)
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang/python:$PYTHONPATH
+export PYTHONPATH=$(pwd)/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/fy/weights_moe-mxfp4
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
 # Unified MegaMoE: both phases run the DeepGEMM kernel, which is required for
@@ -29,10 +25,8 @@ export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=262144
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
 
-LOCAL_HOST1=$(hostname -I | awk '{print $1}')
-LOCAL_HOST2=$(hostname -I | awk '{print $2}')
-echo "${LOCAL_HOST1}"
-echo "${LOCAL_HOST2}"
+export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce.so
+export SGLANG_GLM_IHC_SO=/mnt/share/fy/ihc/csrc/cce/ihc_post_pre/build/libihc_post_pre_cce.so
 
 DP_SIZE=8
 PER_RANK_BS=4
@@ -68,53 +62,37 @@ source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/se
 
 export SGLANG_NPU_ENABLE_MEGA_GATE=1
 export SGLANG_DEEPGEMM_PATH=/mnt/share/z00890001/megagate/site
+export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/share/fy/pre_compress_unit_norm/libsgl_kernel_npu_rmsnorm_quant.so
 
-for i in "${!NODE_IPS[@]}"; do
-    if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]]; then
-        echo "Starting DP8EP8 as node-rank ${i}"
-        python3 -m sglang.launch_server \
-            --model-path ${MODEL_PATH} \
-            --quantization modelslim \
-            --host 0.0.0.0 \
-            --port 8000 \
-            --nnodes 1 \
-            --dist-init-addr ${NODE_IPS[0]}:5000 \
-            --node-rank ${i} \
-            --tp-size 8 \
-            --attn-dp-size ${DP_SIZE} \
-            --moe-a2a-backend ascend_ops \
-            --moe-ascend-ops-config "${MOE_ASCEND_OPS_CONFIG}" \
-            --attention-backend ascend \
-            --device npu \
-            --chunked-prefill-size $((1024 * DP_SIZE)) \
-            --max-prefill-tokens 160000 \
-            --trust-remote-code \
-            --mem-fraction-static 0.7 \
-            --disable-prefill-cuda-graph \
-            --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
-            --cuda-graph-bs-decode 2 4 \
-            --speculative-algorithm NEXTN \
-            --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
-            --weight-loader-prefetch-checkpoints \
-            --weight-loader-prefetch-num-threads 8 \
-            --skip-server-warmup \
-            --kv-cache-dtype mxfp8 \
-            --mamba-full-memory-ratio 20 \
-            --page-size 256 \
-            --mamba-ssm-dtype bfloat16 \
+python3 -m sglang.launch_server \
+    --model-path ${MODEL_PATH} \
+    --quantization modelslim \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --tp-size 8 \
+    --attn-dp-size ${DP_SIZE} \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config "${MOE_ASCEND_OPS_CONFIG}" \
+    --attention-backend ascend \
+    --device npu \
+    --chunked-prefill-size $((1024 * DP_SIZE)) \
+    --max-prefill-tokens 160000 \
+    --trust-remote-code \
+    --mem-fraction-static 0.7 \
+    --disable-prefill-cuda-graph \
+    --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
+    --cuda-graph-bs-decode 2 4 \
+    --speculative-algorithm NEXTN \
+    --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
+    --weight-loader-prefetch-checkpoints \
+    --weight-loader-prefetch-num-threads 8 \
+    --skip-server-warmup \
+    --kv-cache-dtype mxfp8 \
+    --mamba-full-memory-ratio 20 \
+    --page-size 256 \
+    --mamba-ssm-dtype bfloat16
 
-    fi
-done
 exit
-
-            # --disable-decode-cuda-graph \
-            # --cuda-graph-backend-decode=disabled \
-            # --cuda-graph-bs-decode 2 4 \
-# --cuda-graph-max-bs-decode $((PER_RANK_BS * ATTN_TP_SIZE)) \
-#/mnt/share/t00882532/weight/glmx-w4a8
-# --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
-#            --enable-linear-replayssm-spec \
-#            --linear-replayssm-cache-len 16
 
 
 # 压测命令
