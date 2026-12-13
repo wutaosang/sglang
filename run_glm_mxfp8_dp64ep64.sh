@@ -68,7 +68,7 @@ export SGLANG_GLM_CSA_INDEXER_P128=1
 export SGLANG_NPU_ENABLE_MEGA_GATE=1
 export SGLANG_DEEPGEMM_PATH=/mnt/share/z00890001/megagate/site
 export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/share/fy/pre_compress_unit_norm/libsgl_kernel_npu_rmsnorm_quant.so
-
+export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
 export SGLANG_GLM_CSA_V41F_EXT_DIR=/mnt/share/lws/glm5_x/v41f_only
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 export SGLANG_LM_HEAD_TP=8
