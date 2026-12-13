@@ -364,10 +364,6 @@ def commit_kda_replayssm_after_verify(
     accepted prefix into the fp32 checkpoint, so `temporal` stays current. Conv
     still needs its usual accept-rollback.
     """
-    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-        fused_conv_window_scatter_with_mask,
-    )
-
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
     commit_kda_replayssm_spec_all_layers(
@@ -385,24 +381,12 @@ def commit_kda_replayssm_after_verify(
         null_block_id=null_block_id,
         ring_indices=ring_indices,
     )
-    # Conv rollback + track-slot conv snapshot, per conv group (fold already did
-    # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
-    # scatter is mask-gated (step -1 => skip).
-    for conv_states, interm_conv in zip(
-        spec_state.conv, spec_state.intermediate_conv_window
-    ):
-        fused_conv_window_scatter_with_mask(
-            conv_states,
-            interm_conv,
-            state_batch_indices,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
-        if mamba_track_indices is not None and mamba_steps_to_track is not None:
-            fused_conv_window_scatter_with_mask(
-                conv_states,
-                interm_conv,
-                mamba_track_indices,
-                mamba_steps_to_track,
-                src_indices_raw,
-            )
+    # Conv needs no commit work here.
+    #
+    # The NPU conv pool is allocated with the draft-expanded window
+    # ([pool, K-1 + draft-1, channels]), so the verify kernel writes every draft
+    # step's conv state straight into conv_states and selects the accepted
+    # history through conv_num_accepted_tokens. That is the "expand + rollback"
+    # scheme: there is no per-draft snapshot to scatter, and
+    # intermediate_conv_window is never populated on this path. Scattering it
+    # here would overwrite the kernel's committed state with zeros.

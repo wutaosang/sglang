@@ -1,3 +1,4 @@
+import logging
 import math
 import os
 from typing import Optional
@@ -17,6 +18,8 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
 
 _LOG2_E = math.log2(math.e)
 
@@ -768,6 +771,41 @@ class AscendKDAHybridLinearAttnBackend:
 
         # Dynamically create a subclass of _Base with our override.
         class _AscendKDAHybrid(_Base):
+            @property
+            def megakda_pending_accept(self):
+                """Per-request accept count of the previous verify round.
+
+                The fused lazy ReplaySSM replays exactly these steps inside the
+                next launch, so this is the only state that has to cross the
+                commit boundary. None until the first commit after prefill.
+                """
+                return getattr(self, "_megakda_pending_accept", None)
+
+            def _megakda_set_pending_accept(self, accept_lens, n):
+                pending = getattr(self, "_megakda_pending_accept", None)
+                if pending is None or pending.numel() < n:
+                    pending = torch.zeros(
+                        max(n, 1), dtype=torch.int32, device=accept_lens.device
+                    )
+                    self._megakda_pending_accept = pending
+                pending[:n].copy_(accept_lens.to(torch.int32))
+
+            def _megakda_commit_replayssm(
+                self,
+                *,
+                mamba_caches,
+                state_indices_tensor,
+                last_correct_step_indices,
+                request_number,
+            ):
+                """Record the replay length for the next launch.
+
+                Steady state stops here: the next verify launch folds these
+                steps for free, so this is the whole cost of a commit round.
+                """
+                accept_lens = (last_correct_step_indices + 1).to(torch.int32)
+                self._megakda_set_pending_accept(accept_lens, request_number)
+
             def update_mamba_state_after_mtp_verify(
                 self,
                 last_correct_step_indices,
@@ -801,6 +839,19 @@ class AscendKDAHybridLinearAttnBackend:
                 conv_states = mamba_caches.conv[0]
                 ssm_states = mamba_caches.temporal
                 intermediate_state_cache = mamba_caches.intermediate_ssm
+                if intermediate_state_cache is None and getattr(
+                    mamba_caches, "replayssm_rawv", None
+                ) is not None:
+                    # Fused lazy ReplaySSM: the verify launch already wrote the
+                    # committed state and the ring, so there is no snapshot to
+                    # gather and no fold to run. Record the length only.
+                    self._megakda_commit_replayssm(
+                        mamba_caches=mamba_caches,
+                        state_indices_tensor=state_indices_tensor,
+                        last_correct_step_indices=last_correct_step_indices,
+                        request_number=request_number,
+                    )
+                    return
                 dst_indices_tensor = state_indices_tensor.to(torch.int32)
                 src_indices_tensor = torch.arange(
                     dst_indices_tensor.shape[0],
