@@ -2538,6 +2538,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:
             return
+        kda_attn = []
         for layer in self.model.layers:
             if not isinstance(layer, PPMissingLayer) and isinstance(
                 layer.self_attn, Glm5NextLinearAttention
@@ -2548,6 +2549,14 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 # first eligible verify step (see megakda_verify_eligible).
                 layer.self_attn.attn._megakda_weights = None
                 layer.self_attn.attn._megakda_prepared = False
+                kda_attn.append(layer.self_attn)
+        # The kernel-side weight fixups belong here too: this is the last point
+        # where the weights are final and no decode graph holds them yet, and
+        # doing them now keeps the bundle builder allocation free.
+        if kda_attn:
+            from sglang.srt.hardware_backend.npu.attention import megakda_verify
+
+            megakda_verify.prepare_megakda_layer_weights(kda_attn)
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:
