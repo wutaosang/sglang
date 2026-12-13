@@ -1,5 +1,18 @@
 """SGLang public API."""
 
+# tokenizers >= 1.0.0 removed `tokenizers.trainers` and several
+# `tokenizers.processors` classes that transformers imports at module load
+# time. Inject stubs before anything (transitively) imports transformers,
+# otherwise `AutoTokenizer` fails with ModuleNotFoundError on the very first
+# import.
+#
+# Strictly a no-op for tokenizers < 1.0.0: the compat module checks the major
+# version *and* probes the 1.0-only API at runtime, so an older (0.x) install,
+# or a build whose version string lies, is left completely untouched.
+from sglang._tokenizers_compat import install_tokenizers_compat as _install_tokenizers_compat
+
+_install_tokenizers_compat()
+
 import platform as _platform
 import sys as _sys
 
