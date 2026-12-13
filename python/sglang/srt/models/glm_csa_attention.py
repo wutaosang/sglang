@@ -1223,6 +1223,16 @@ class GlmCsaAttention(nn.Module):
         _attn_pre = out
 
         # Output projection (shared by the graph and eager paths).
+        # Fused wa->wo path (SGLANG_GLM_CSA_FUSED_WA_WO, default ON): one
+        # v41f_wv_o_proj kernel replaces the einsum + dynamic MX quant + wo_b
+        # MXFP8 GEMM chain below.  Returns None when unsupported (old deep_gemm
+        # build, sharded groups, non-mxfp8 wo_b), keeping the eager chain.
+        from sglang.srt.models.glm_csa_fused_wv_o_proj import use_fused_output_proj
+
+        fused = use_fused_output_proj(self, out)
+        if fused is not None:
+            return fused
+
         out = out.reshape(-1, self.n_local_heads * self.head_dim)
         out = out.view(-1, self.n_local_groups, self.per_group_dim)
         out = self._wo_a_einsum(out)
