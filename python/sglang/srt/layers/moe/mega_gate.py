@@ -259,19 +259,17 @@ def run_mega_gate(
         and moe.gate.e_score_correction_bias_vl is not None
         and input_ids is not None
     )
-    # Ascend: the regular NPU router leaves graph-padding rows with valid ids and zeroes only
-    # their weights (_finalize_topk_npu); MC2 dispatch is unverified for -1 ids, so the gate
-    # is not masked and _post_process_topk_ids below keeps that padding contract.
-    valid = image = None
-    if not _is_npu:
-        valid, image = _gate_row_masks(
-            moe,
-            num_tokens,
-            bound,
-            input_ids if use_image else None,
-            hidden_states.device,
-            forward_batch,
-        )
+    # Mask graph-padding rows so the gate writes -1 / 0 for them.  The MegaMoE
+    # metadata builder scans [0, num_tokens * topk) and skips -1, so padded rows
+    # cost no dispatch/GEMM work and the buffer tail never needs clearing.
+    valid, image = _gate_row_masks(
+        moe,
+        num_tokens,
+        bound,
+        input_ids if use_image else None,
+        hidden_states.device,
+        forward_batch,
+    )
     hash_ids = None
     if moe.is_hash:
         token_ids = input_ids[:num_tokens]
@@ -309,7 +307,12 @@ def run_mega_gate(
             else None
         ),
         # Ascend's MatMulV3 gate materializes bf16 logits; MC2 dispatch takes int32 ids.
-        ids_dtype=torch.int32 if _is_npu else torch.int64,
+        # Writing straight into the MegaMoE SymmBuffer needs its int64 topk_idx layout.
+        ids_dtype=(
+            torch.int64
+            if in_buffer
+            else (torch.int32 if _is_npu else torch.int64)
+        ),
         round_logits_to_bf16=_is_npu,
         num_token_non_padded=bound if _is_npu else None,
     )
