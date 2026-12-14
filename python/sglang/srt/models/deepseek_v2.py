@@ -2014,7 +2014,11 @@ class DeepseekV2MoE(nn.Module):
         return mega_gate_supported(self)
 
     def _mega_gate_topk_output(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch, input_ids_global
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_ids_global,
+        buf=None,
     ) -> Optional[StandardTopKOutput]:
         """Ascend: route through DeepGEMM-Ascend's fused gate (gate GEMM, scoring and
         top-k in one kernel). None keeps the regular gate + router of the caller."""
@@ -2025,7 +2029,7 @@ class DeepseekV2MoE(nn.Module):
         if not should_use_mega_gate(self, hidden_states, forward_batch):
             return None
         routing = run_mega_gate(
-            self, hidden_states, input_ids_global, forward_batch=forward_batch
+            self, hidden_states, input_ids_global, buf, forward_batch=forward_batch
         )
         if routing is None:
             return None

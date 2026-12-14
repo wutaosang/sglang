@@ -62,7 +62,7 @@ if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
         fake_topk[tp_rank * 576 // 64::1],
         fake_topk[:tp_rank * 576 // 64:1]
     ])
-    fake_topk = fake_topk.repeat(512).view(-1, 8).to(torch.int32).npu()
+    fake_topk = fake_topk.repeat(512).view(-1, 8).to(torch.int64).npu()
 
 
 class _BufferRegistration(NamedTuple):
@@ -643,13 +643,14 @@ def _deep_gemm_mega_moe_op(
     combine_urma: bool,
     num_ai_cores: int,
     eplb_row: torch.Tensor,
+    topk_in_buffer: bool,
 ) -> None:
     import deep_gemm
-    if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
+    use_fake_topk = bool(int(os.getenv("ASCEND_FAKE_TOPK", "0")))
+    if use_fake_topk and not topk_in_buffer:
         topk_ids = fake_topk[:x.shape[0]]
     buffer = _SYMM_BUFFERS[buf_id]
     num_tokens = x.shape[0]
-    cap = buffer.topk_idx.shape[0]  # num_max_tokens_per_rank
 
     if num_tokens > 0:
         import torch_npu
@@ -663,24 +664,31 @@ def _deep_gemm_mega_moe_op(
         buffer.x_sf[:num_tokens].copy_(
             x_sf8.view(torch.int16).reshape(num_tokens, -1)
         )
-        buffer.topk_idx[:num_tokens].copy_(topk_ids)
-        # NPU top-k output does not fold the routed scaling factor; the normal
-        # path applies it after the expert GEMM.
-        buffer.topk_weights[:num_tokens].copy_(
-            topk_weights * routed_scaling_factor
-        )
+        if topk_in_buffer:
+            # The fused gate already wrote ids and routed-scaled weights straight
+            # into the SymmBuffer; only the fake-topk probe still needs a rewrite.
+            if use_fake_topk:
+                buffer.topk_idx[:num_tokens].copy_(
+                    fake_topk[:num_tokens].to(buffer.topk_idx.dtype)
+                )
+        else:
+            buffer.topk_idx[:num_tokens].copy_(topk_ids)
+            # NPU top-k output does not fold the routed scaling factor; the normal
+            # path applies it after the expert GEMM.
+            buffer.topk_weights[:num_tokens].copy_(
+                topk_weights * routed_scaling_factor
+            )
     else:
-        # Empty rank: write nothing — the fill_(-1) below handles the full cap.
-        pass
+        # Empty rank: the launch still exposes one dummy row (y has one row), so
+        # invalidate that row.  Rows past num_tokens are never scanned.
+        buffer.x[:1].zero_()
+        buffer.x_sf[:1].zero_()
+        buffer.topk_idx[:1].fill_(-1)
+        buffer.topk_weights[:1].zero_()
 
-    # CRITICAL: Clear the unused tail of topk_idx so the kernel does not
-    # process stale routes from a previous call.  The kernel scans the
-    # entire buffer up to num_max_tokens_per_rank and treats any entry
-    # != -1 as a valid route.  Without this, phantom routes from the
-    # previous prefill (which had more tokens) corrupt the collective.
-    if num_tokens < cap:
-        buffer.topk_idx[num_tokens:].fill_(-1)
-        buffer.topk_weights[num_tokens:].zero_()
+    # The metadata builder scans [0, num_tokens * topk) and skips -1, so routes
+    # left in the buffer beyond num_tokens by a larger previous call are never
+    # read; no full-capacity tail clear is needed here.
 
     kwargs = {}
     if use_shared:
@@ -728,6 +736,7 @@ def _deep_gemm_mega_moe_op_fake(
     combine_urma,
     num_ai_cores,
     eplb_row,
+    topk_in_buffer,
 ):
     return None
 
@@ -752,12 +761,14 @@ def _launch(
     top_k: int,
     hidden_size: int,
     combine_urma: bool = False,
+    topk_in_buffer: bool = False,
 ) -> torch.Tensor:
     num_tokens = x.shape[0]
 
     if num_tokens > 0:
-        topk_ids = topk_ids.to(torch.int64).contiguous()
-        topk_weights = topk_weights.to(torch.float32).contiguous()
+        if not topk_in_buffer:
+            topk_ids = topk_ids.to(torch.int64).contiguous()
+            topk_weights = topk_weights.to(torch.float32).contiguous()
     else:
         # Empty rank: create a single dummy route so the kernel's collective
         # protocol still sees this rank participating.  The dummy route
@@ -815,6 +826,7 @@ def _launch(
         combine_urma,
         num_ai_cores,
         eplb_row,
+        topk_in_buffer,
     )
     return y[:num_tokens]
 
@@ -929,37 +941,6 @@ def forward_deep_gemm_mega_moe(
         if pod_route.log_launch:
             _log_pod_launch(pod_route.backend, num_tokens)
 
-    if num_tokens > 0:
-        # Ascend: prefer the fused mega_gate (gate GEMM + scoring + top-k in one
-        # kernel) when should_use_mega_gate serves this batch (decode / target_verify).
-        # Prefill / extend and unsupported MoEs fall back to the regular gate + topk.
-        mega_gate_output = moe._mega_gate_topk_output(
-            hidden_states, forward_batch, input_ids_global
-        )
-        if mega_gate_output is not None:
-            topk_ids = mega_gate_output.topk_ids
-            topk_weights = mega_gate_output.topk_weights
-        else:
-            router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
-            topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-            if (
-                not moe.is_hash
-                and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-            ):
-                topk_output = vision_topk(moe, router_logits, input_ids_global)
-            else:
-                topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
-            topk_ids = topk_output.topk_ids
-            topk_weights = topk_output.topk_weights
-    else:
-        topk_ids = topk_weights = None
-
-    routed_scaling_factor = (
-        1.0
-        if moe.routed_scaling_factor_fused_in_topk
-        else float(moe.routed_scaling_factor)
-    )
-
     experts = moe.experts
     config = experts.moe_runner_config
     num_shared_experts = 0 if not fused_shared else moe.n_shared_experts
@@ -977,6 +958,45 @@ def forward_deep_gemm_mega_moe(
         )
         layer._dg_mega_buf_id = buf_id
     buf_id = pod_route.buf_id if pod_route is not None else layer._dg_mega_buf_id
+    buffer = _SYMM_BUFFERS[buf_id]
+
+    topk_in_buffer = False
+    if num_tokens > 0:
+        # Ascend: prefer the fused mega_gate (gate GEMM + scoring + top-k in one
+        # kernel) when should_use_mega_gate serves this batch (decode / target_verify).
+        # Prefill / extend and unsupported MoEs fall back to the regular gate + topk.
+        mega_gate_output = moe._mega_gate_topk_output(
+            hidden_states, forward_batch, input_ids_global, buffer
+        )
+        if mega_gate_output is not None:
+            topk_ids = mega_gate_output.topk_ids
+            topk_weights = mega_gate_output.topk_weights
+            if topk_ids is None:
+                # The gate wrote ids (int64) and routed-scaled weights into the
+                # SymmBuffer, so staging must not copy/scale them again.
+                topk_in_buffer = True
+                topk_ids = hidden_states.new_empty((0,))
+                topk_weights = hidden_states.new_empty((0,))
+        else:
+            router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+            topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
+            if (
+                not moe.is_hash
+                and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+            ):
+                topk_output = vision_topk(moe, router_logits, input_ids_global)
+            else:
+                topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+            topk_ids = topk_output.topk_ids
+            topk_weights = topk_output.topk_weights
+    else:
+        topk_ids = topk_weights = None
+
+    routed_scaling_factor = (
+        1.0
+        if topk_in_buffer or moe.routed_scaling_factor_fused_in_topk
+        else float(moe.routed_scaling_factor)
+    )
 
     y = _launch(
         hidden_states,
@@ -994,6 +1014,7 @@ def forward_deep_gemm_mega_moe(
         config.top_k,
         moe.config.hidden_size,
         combine_urma=pod_route is not None,
+        topk_in_buffer=topk_in_buffer,
     )
     if shared_output is not None:
         y.add_(shared_output)
