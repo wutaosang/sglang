@@ -893,9 +893,14 @@ def _static_owner_region(token_to_kv_pool) -> Region:
     # per-entry layer ids for the peers to pair by.
     layer_ids = (
         token_to_kv_pool.get_kv_layer_ids()
-        if token_to_kv_pool.layer_router.wrapped_view() is not None
-        or isinstance(token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool))
-        or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
+        if ptrs
+        and (
+            token_to_kv_pool.layer_router.wrapped_view() is not None
+            or isinstance(
+                token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool)
+            )
+            or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
+        )
         else ()
     )
     return Region(

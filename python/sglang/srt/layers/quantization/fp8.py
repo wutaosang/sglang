@@ -412,7 +412,7 @@ class Fp8Config(QuantizationConfig):
             ):
                 return UnquantizedFusedMoEMethod(layer.use_flashinfer_trtllm_moe)
 
-            if is_npu() and self.use_mxfp8:
+            if is_npu() and self.use_mxfp8 and not self.is_fp4_experts:
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
                 )
@@ -451,14 +451,10 @@ class Fp8Config(QuantizationConfig):
                 )
                 return fp8_method
 
-            if (
-                self.is_fp4_experts
-                and is_npu_arch35()
-                # NPUW4A4Fp4MoEMethod is DSV4-specific (deepep dispatch,
-                # swiglu_limit); other FP4-expert checkpoints fall through
-                # to Fp8MoEMethod.
-                and self.is_dsv4_fp4_experts
-            ):
+            if self.is_fp4_experts and is_npu_arch35():
+                # FP4 routed experts (e.g. GLM-5 MXFP4, DeepSeek-V4) must be
+                # loaded in their packed W4A8 MXFP4 layout.  The online MXFP8
+                # path would materialise BF16 experts first.
                 from sglang.srt.hardware_backend.npu.quantization.fp4_moe_methods import (
                     NPUW4A8MXFP4FusedMoEMethod,
                 )

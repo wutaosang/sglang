@@ -218,8 +218,8 @@ def set_gpu_proc_affinity(gpu_id: int):
         # HT off
         bind_cpu_ids = [id for id in range(start_cpu_id, end_cpu_id)]
 
-    cpu_ids_group0 = [id for id in range(288, 383)]
-    cpu_ids_group1 = [id for id in range(96, 191)]
+    cpu_ids_group0 = [id for id in range(144, 191)]
+    cpu_ids_group1 = [id for id in range(48, 95)]
     if gpu_id in [0, 1, 6, 7]:
         p.cpu_affinity(cpu_ids_group0)
     else:
@@ -271,3 +271,4 @@ def disable_transparent_hugepages() -> bool:
         )
         return False
     return True
+

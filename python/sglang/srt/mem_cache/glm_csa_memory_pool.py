@@ -840,6 +840,60 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             return ()
         return tuple(sorted(mapping, key=mapping.get))
 
+    # ------------------------------------------------------------------
+    # PD disaggregation: what a decode peer needs besides the ring
+    # ------------------------------------------------------------------
+    def get_contiguous_buf_infos(self):
+        """The PD owner entries: ``csa_comp_kv`` then ``csa_idx_comp_kv`` per CSA layer.
+
+        The full-attention layers carry no per-token KV, so the NoOp full pool
+        publishes nothing -- but a decode cannot attend from the ring alone:
+        every block older than the raw window is read from the compressed
+        caches, and the indexer picks those blocks from its key cache. Both
+        are block-indexed (one row per ``ratio`` tokens at
+        ``block_end_slot // ratio``), so one token page is ``page_size //
+        ratio`` consecutive rows starting at ``page * page_size // ratio``.
+        That is exactly the page addressing the KV transfer already uses
+        (``dst_ptr + page * item_len`` with the radix page ids), so the two
+        caches register as KV entries with that many rows as the item.
+
+        The per-request continuation ring is not here: ``csa_ring_pool`` is a
+        slot sibling of the mamba pool and rides the state entries.
+
+        Only complete blocks are ever read back: a page's last block may be
+        open at handoff, and the decode's compressor closes and rewrites it
+        from the ring it receives with the state.
+        """
+        if self.csa_dcp_size > 1:
+            raise NotImplementedError(
+                "GLM-CSA PD transfer does not support decode context "
+                "parallelism: the compressed caches are page-interleaved "
+                "shards under DCP, which the page-addressed KV entries cannot "
+                "name."
+            )
+        if self.page_size % self.csa_ratio:
+            raise ValueError(
+                "GLM-CSA PD transfer needs --page-size divisible by the "
+                f"compress ratio ({self.csa_ratio}); got "
+                f"page_size={self.page_size}."
+            )
+        blocks_per_page = self.page_size // self.csa_ratio
+        ptrs, lens, item_lens = [], [], []
+        for cache in (self.csa_comp_kv, self.csa_idx_comp_kv):
+            for buf in cache:
+                ptrs.append(buf.data_ptr())
+                lens.append(buf.nbytes)
+                item_lens.append(buf[0].nbytes * blocks_per_page)
+        return ptrs, lens, item_lens
+
+    def get_kv_layer_ids(self):
+        """Model layer id per owner entry, aligned with
+        ``get_contiguous_buf_infos``: every CSA layer's compressed-KV entry,
+        then every layer's indexer-key entry (ids repeat across the two
+        groups, and the peers pair occurrences in order)."""
+        layer_ids = list(self.csa_layer_ids())
+        return layer_ids + layer_ids
+
     def build_ring_pool(self, *, device: str) -> "CsaRingPool":
         """Build the ring as a sibling of the state pool, and register it.
 

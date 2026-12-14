@@ -5571,6 +5571,14 @@ class NoOpMLATokenToKVPool(MLATokenToKVPool):
     every getter are inherited unchanged; only the physical buffers shrink to
     a one-row placeholder so buffer-dereferencing interfaces keep working.
 
+    The placeholders are NOT transferable KV: ``get_contiguous_buf_infos``
+    publishes no entries and ``get_kv_layer_ids`` no ids, so PD peers pair
+    these layers by nothing and never register or write the placeholder rows.
+    A GLM-CSA layer's attention state travels another way: its per-request
+    ring through the state entries (a slot sibling of the mamba pool), and
+    its block-indexed compressed caches through the owner entries that
+    ``GlmCsaTokenToKVPool.get_contiguous_buf_infos`` publishes in their place.
+
     Callers MUST ensure no real ``set_kv_buffer`` / ``get_*_buffer`` calls
     happen against this pool.
     """
@@ -5582,9 +5590,10 @@ class NoOpMLATokenToKVPool(MLATokenToKVPool):
                 if self.custom_mem_pool
                 else nullcontext()
             ):
-                # One placeholder row per layer: keeps ``data_ptrs``,
-                # ``get_contiguous_buf_infos`` and the y/*_buffer getters valid
-                # without reserving ``size + page_size`` real rows.
+                # One placeholder row per layer: keeps ``data_ptrs`` and the
+                # y/*_buffer getters valid without reserving ``size +
+                # page_size`` real rows. Nothing may transfer these rows; see
+                # ``get_contiguous_buf_infos``.
                 self.kv_buffer = [
                     torch.zeros(
                         (1, 1, self.kv_cache_dim),
@@ -5593,6 +5602,19 @@ class NoOpMLATokenToKVPool(MLATokenToKVPool):
                     )
                     for _ in range(self.layer_num)
                 ]
+
+    def get_contiguous_buf_infos(self):
+        # The inherited descriptor would publish every placeholder row as a
+        # real KV entry: ``item_len = row_bytes * page_size`` (one page) while
+        # the registered buffer is a single row. A PD peer then looks the
+        # page up in a region one row long and the engine drops the write
+        # ("Unable to find registered buffer for request"). The layers behind
+        # this pool hold no per-token KV, so there is no KV entry to publish.
+        return [], [], []
+
+    def get_kv_layer_ids(self):
+        # Aligned with ``get_contiguous_buf_infos``: no entries, so no ids.
+        return []
 
     def _finalize_allocation_log(self, num_tokens: int):
         # Match NoOpMHATokenToKVPool: report the skipped allocation clearly.
