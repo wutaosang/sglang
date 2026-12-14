@@ -34,7 +34,7 @@ _MAX_PHYSICAL_EXPERTS = 1024
 
 # Decode row buckets the provider's V0 Combine serves without a measured
 # per-geometry policy. V5 needs a measured bucket map, so it is opt-in.
-_V0_BUCKETS = (32, 48, 64, 96, 128, 256, 512, 1024)
+_V0_BUCKETS = (8, 16, 32, 48, 64, 96, 128, 256, 512, 1024)
 
 
 def select_decode_pod_route(
