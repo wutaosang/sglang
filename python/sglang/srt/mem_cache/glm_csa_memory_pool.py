@@ -593,6 +593,66 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     # Backwards-compatible alias used by the indexer key helpers.
     _csa_index = csa_index
 
+    # ------------------------------------------------------------------
+    # PD disaggregation: compressed KV and indexer key caches
+    # ------------------------------------------------------------------
+    def get_contiguous_buf_infos(self):
+        """No per-token KV to hand a PD peer: the CSA layers keep their
+        continuation rings in ``csa_ring_pool`` (transferred alongside the KDA
+        state via ``StateType.MAMBA``) and their block-compressed caches below,
+        never in the full-attention placeholder. That placeholder's one-row
+        buffers are no transfer source either (an item of
+        ``kv_buffer[i][0].nbytes * page_size`` would overrun them), so a peer
+        registers this pool's state entries alone."""
+        return [], [], []
+
+    def get_kv_layer_ids(self):
+        """Aligned with ``get_contiguous_buf_infos``: no entries, no ids."""
+        return []
+
+    def get_csa_state_layer_ids(self):
+        """Global layer id per CSA compressed cache buffer, aligned with
+        ``get_csa_compressed_buf_infos`` and ``get_csa_idx_compressed_buf_infos``."""
+        return list(self.csa_layer_ids())
+
+    def _csa_page_buf_infos(self, buffers):
+        """One item per token page: the ``page_size // ratio`` compressed rows
+        the page's blocks live in. Block ``b`` (tokens ``[b*ratio,
+        (b+1)*ratio)``) is row ``b``, so a page that starts at a block
+        boundary maps to a run of rows. The row width follows the cache's
+        stored format (bf16, or packed uint8 for MXFP8 KV / p128 indexer),
+        read off the buffer: a peer that stores another width is rejected at
+        registration."""
+        if not buffers:
+            # A PP stage without a CSA layer holds no compressed cache; an
+            # empty entry keeps the peers' state lists aligned.
+            return [], [], []
+        if getattr(self, "csa_dcp_size", 1) > 1:
+            raise NotImplementedError(
+                "PD disaggregation does not support GLM-CSA with decode "
+                f"context parallelism (dcp_size={self.csa_dcp_size})."
+            )
+        if self.csa_page_size % self.csa_ratio:
+            raise ValueError(
+                "PD disaggregation needs a page size that is a multiple of "
+                f"GLM-CSA's compress ratio, got page_size={self.csa_page_size} "
+                f"with ratio={self.csa_ratio}"
+            )
+        item_len = buffers[0][0].nbytes * (self.csa_page_size // self.csa_ratio)
+        return (
+            [buf.data_ptr() for buf in buffers],
+            [buf.nbytes for buf in buffers],
+            [item_len for buf in buffers],
+        )
+
+    def get_csa_compressed_buf_infos(self):
+        """The block-compressed KV, one buffer per CSA layer."""
+        return self._csa_page_buf_infos(self.csa_comp_kv)
+
+    def get_csa_idx_compressed_buf_infos(self):
+        """The block-compressed indexer key cache, one buffer per CSA layer."""
+        return self._csa_page_buf_infos(self.csa_idx_comp_kv)
+
     def csa_block_is_local(self, block: torch.Tensor) -> torch.Tensor:
         """Whether each global compressed block id belongs to this DCP rank.
 

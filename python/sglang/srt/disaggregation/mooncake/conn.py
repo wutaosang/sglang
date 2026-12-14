@@ -112,9 +112,23 @@ _REPLICATED_STATE_TYPES = frozenset(
     {
         StateType.QSA_PENDING,
         StateType.QSA_COMPRESSED,
+        StateType.CSA_COMPRESSED,
+        StateType.CSA_IDX_COMPRESSED,
         StateType.DRAFT_RING,
         StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
+    }
+)
+
+# Replicated state whose per-layer entry lists pair by global layer id: the
+# sender checks each mapped entry's item length against the peer's once more
+# before the first send, as the registration-time check may have been skipped.
+_LAYER_PAIRED_REPLICATED_STATE_TYPES = frozenset(
+    {
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.CSA_COMPRESSED,
+        StateType.CSA_IDX_COMPRESSED,
     }
 )
 
@@ -2688,6 +2702,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DSA,
             StateType.QSA_PENDING,
             StateType.QSA_COMPRESSED,
+            StateType.CSA_COMPRESSED,
+            StateType.CSA_IDX_COMPRESSED,
             StateType.SWA_RING,
             StateType.DRAFT_RING,
             StateType.CORRECTOR_RING,
@@ -2703,6 +2719,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return st in (
             StateType.QSA_PENDING,
             StateType.QSA_COMPRESSED,
+            StateType.CSA_COMPRESSED,
+            StateType.CSA_IDX_COMPRESSED,
             StateType.SWA_RING,
             StateType.DRAFT_RING,
             StateType.CORRECTOR_RING,
@@ -2857,10 +2875,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # A side without the draft (a PP stage, or a peer whose
                     # draft KV ring resolved off) registered empty slots.
                     continue
-                is_qwen4_qsa_state = st in (
-                    StateType.QSA_PENDING,
-                    StateType.QSA_COMPRESSED,
-                )
+                is_layer_paired_state = st in _LAYER_PAIRED_REPLICATED_STATE_TYPES
                 # Identical on every prefill rank that writes one decode rank: one
                 # region per entry, no head slicing, one elected sender.
                 is_replicated_state = st in _REPLICATED_STATE_TYPES
@@ -2879,15 +2894,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     raise RuntimeError(
                         f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
                     )
-                if is_qwen4_qsa_state and target_rank_registration_info is not None:
-                    # Reject QSA state layout mismatches up front.
+                if is_layer_paired_state and target_rank_registration_info is not None:
+                    # Reject QSA / GLM-CSA state layout mismatches up front.
                     if len(dst_item_lens) != len(dst_keys):
                         raise RuntimeError(
                             f"Replicated {st.upper()} destination pointer/item-length "
                             "metadata is inconsistent: "
                             f"dst ptrs={len(dst_keys)} lens={len(dst_item_lens)}"
                         )
-                    qsa_entry_pairs = build_transfer_entry_pairs(
+                    entry_pairs = build_transfer_entry_pairs(
                         src_state_layer_ids,
                         dst_state_layer_ids,
                         len(src_keys),
@@ -2896,7 +2911,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     layout_mismatches = [
                         (i, j, src_item_lens[i], dst_item_lens[j])
-                        for i, j in qsa_entry_pairs
+                        for i, j in entry_pairs
                         if src_item_lens[i] != dst_item_lens[j]
                     ]
                     if layout_mismatches:

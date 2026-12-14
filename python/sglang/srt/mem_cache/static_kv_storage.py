@@ -931,6 +931,7 @@ def _static_state_entries(
         NPUMLATokenToKVPool,
     )
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
@@ -1195,6 +1196,30 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
+            if isinstance(token_to_kv_pool, GlmCsaTokenToKVPool):
+                # GLM-CSA keeps no per-token KV (its full-attention pool is a
+                # placeholder). Its continuation rings (state / idx_state /
+                # raw_state) ride in StateType.MAMBA via CsaRingPool on the
+                # state pool; here we register the two block-compressed caches
+                # by token page, listing each CSA layer by global id.
+                if draft_token_to_kv_pool is not None:
+                    raise NotImplementedError(
+                        "PD disaggregation does not support GLM-CSA with a "
+                        "draft model yet: the draft layer's caches have no "
+                        "transfer entries."
+                    )
+                csa_layer_ids = token_to_kv_pool.get_csa_state_layer_ids()
+                for state_type, buf_infos in (
+                    (
+                        StateType.CSA_COMPRESSED,
+                        token_to_kv_pool.get_csa_compressed_buf_infos,
+                    ),
+                    (
+                        StateType.CSA_IDX_COMPRESSED,
+                        token_to_kv_pool.get_csa_idx_compressed_buf_infos,
+                    ),
+                ):
+                    add(state_type, *buf_infos(), layer_ids=csa_layer_ids)
         elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
             tail_ptrs, tail_lens, tail_item_lens = [], [], []
             if isinstance(token_to_kv_pool, DSATokenToKVPool):

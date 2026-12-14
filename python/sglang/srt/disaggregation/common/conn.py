@@ -472,12 +472,16 @@ class CommonKVManager(BaseKVManager):
             # No sharded rank holds a full page, so every CP rank sends.
             or self.kv_shard_size > 1
         )
-        # QSA state is whole or head-sharded on each rank. DSA indexer pages
-        # instead need every owner, even when CP and TP share a group.
+        # QSA and GLM-CSA state is whole or head-sharded on each rank. DSA
+        # indexer pages instead need every owner, even when CP and TP share a
+        # group.
         self.kv_shard_state_peer_only = (
             self.kv_shard_size > 1
             and cp_tp_group_sharing
-            and StateType.QSA_COMPRESSED in args.state_types
+            and (
+                StateType.QSA_COMPRESSED in args.state_types
+                or StateType.CSA_COMPRESSED in args.state_types
+            )
         )
 
         # bind zmq socket

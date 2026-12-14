@@ -2235,6 +2235,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # req_pool_idx values need not be equal.
             return get_qsa_pending_state_indices(decode_req.req)
 
+        def _csa_compressed_pages_payload():
+            # Mirror of prefill _csa_compressed_pages_payload: keep the
+            # cached prefix's compressed pages untouched and receive only the
+            # suffix pages.
+            return suffix_page_indices(
+                self.req_to_token_pool.req_to_token,
+                decode_req.req.kv.req_pool_idx,
+                total_prefix_len,
+                seq_len,
+                self.token_to_kv_pool.page_size,
+            )
+
         def _swa_ring_payload():
             # Mirror of prefill _swa_ring_payload using this side's req_pool_idx.
             # Same window positions and order -> positional match with prefill.
@@ -2278,6 +2290,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.MAMBA: _mamba_payload,
             StateType.QSA_PENDING: _qsa_pending_payload,
             StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+            StateType.CSA_COMPRESSED: _csa_compressed_pages_payload,
+            StateType.CSA_IDX_COMPRESSED: _csa_compressed_pages_payload,
             StateType.SWA: _swa_payload,
             StateType.DSA: _dsa_pages_payload,
             StateType.DSA_TAIL: _dsa_tail_payload,

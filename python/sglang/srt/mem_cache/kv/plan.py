@@ -146,6 +146,8 @@ _WIRE_ORDER = (
     "dsa_tail",
     "qsa_pending",
     "qsa_compressed",
+    "csa_compressed",
+    "csa_idx_compressed",
 )
 
 # How a prefix tree keeps a sub-pool for a cached prefix: every token, the

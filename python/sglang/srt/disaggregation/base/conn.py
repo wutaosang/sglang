@@ -18,6 +18,11 @@ class StateType(str, enum.Enum):
     MAMBA = "mamba"
     QSA_PENDING = "qsa_pending"
     QSA_COMPRESSED = "qsa_compressed"
+    # GLM-CSA: the block-compressed KV and indexer key caches, one item per
+    # token page. The per-slot continuation rings (csa_state, csa_idx_state,
+    # raw_state) ride in StateType.MAMBA via CsaRingPool on the state pool.
+    CSA_COMPRESSED = "csa_compressed"
+    CSA_IDX_COMPRESSED = "csa_idx_compressed"
     # A window sub-pool's trailing pages; a unified pool registers one entry
     # per window, told apart by its sub-pool.
     SWA = "swa"

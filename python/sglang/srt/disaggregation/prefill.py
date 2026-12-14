@@ -2183,6 +2183,16 @@ class SchedulerDisaggregationPrefillMixin:
                 # request, addressed by the request-pool slot rather than KV pages.
                 return get_qsa_pending_state_indices(req)
 
+            def _csa_compressed_pages_payload():
+                # Decode already holds the compressed rows of the prefix it
+                # cached (decode_prefix_len, page-aligned); send only the
+                # suffix so shared radix pages are never overwritten in place.
+                return state_page_indices(
+                    self.req_to_token_pool.req_to_token[
+                        req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+                    ]
+                )
+
             def _swa_ring_payload():
                 # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
                 # for the last `window` positions, in ascending position order so
@@ -2224,6 +2234,10 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.MAMBA: _mamba_payload,
                 StateType.QSA_PENDING: _qsa_pending_payload,
                 StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+                # A GLM-CSA page holds page_size // ratio compressed rows,
+                # addressed like KV pages past decode's cached prefix.
+                StateType.CSA_COMPRESSED: _csa_compressed_pages_payload,
+                StateType.CSA_IDX_COMPRESSED: _csa_compressed_pages_payload,
                 StateType.SWA: _swa_payload,
                 StateType.DSA: _dsa_pages_payload,
                 StateType.DSA_TAIL: _dsa_tail_payload,

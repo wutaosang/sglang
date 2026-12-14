@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 from sglang.srt.arg_groups.arg_utils import record_fields
 from sglang.srt.arg_groups.model_override_base import (
@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+# The paths the resolution pipeline returns on before any model-specific step.
+_PLACEHOLDER_MODEL_PATHS = ("none", "dummy")
 
 
 def handle_pd_disaggregation(server_args: ServerArgs) -> None:
@@ -179,6 +182,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     "indices for its KV pool."
                 )
 
+        _validate_glm_csa_pd(server_args)
+
         # Reject features whose role-specific state is not rebuilt on a flip.
         if cfg.enable_pd_role_switch:
             view = resolved_view(server_args)
@@ -212,6 +217,66 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     + ", ".join(unsupported)
                     + ". Remove these options or drop --enable-pd-role-switch."
                 )
+
+
+def _glm_csa_compress_ratio(server_args: ServerArgs) -> Optional[int]:
+    """A GLM-CSA model's compress ratio, else None. Read the way the pool
+    selection decides (``model_type == "glm_csa"``), so the two never disagree
+    on whether a model carries CSA caches."""
+    if (
+        getattr(server_args, "_model_config", None) is None
+        and resolving_view(server_args).model_path.lower() in _PLACEHOLDER_MODEL_PATHS
+    ):
+        # The resolution pipeline returns before the first model-specific step
+        # for these paths (arg_groups/pipeline.py). Called directly, resolve
+        # nothing here either: the path names no checkpoint, and asking the hub
+        # about it is a network access that waits for minutes when offline.
+        return None
+    try:
+        hf_config = model_config_of(server_args).hf_config
+    except Exception:
+        # A fixture's model has no HF config to read.
+        return None
+    if getattr(hf_config, "model_type", None) != "glm_csa":
+        return None
+    return int(getattr(hf_config.get_text_config(), "compress_ratio", 2))
+
+
+def _validate_glm_csa_pd(server_args: ServerArgs) -> None:
+    """GLM-CSA's PD transfer carries the KDA state and CSA continuation rings
+    (via StateType.MAMBA) plus the two block-compressed caches page by page.
+    Refuse up front what it does not cover: without this the server would start
+    and hand decode an incomplete state. ``page_size`` is still unresolved here
+    when the platform default is to apply; the pool then checks its final value."""
+    ratio = _glm_csa_compress_ratio(server_args)
+    if ratio is None:
+        return
+    cfg = resolving_view(server_args)
+    unsupported = []
+    if cfg.dcp_size > 1:
+        unsupported.append(f"decode context parallelism (--dcp-size {cfg.dcp_size})")
+    if cfg.speculative_algorithm is not None:
+        unsupported.append(
+            "speculative decoding "
+            f"(--speculative-algorithm {cfg.speculative_algorithm})"
+        )
+    if cfg.disaggregation_enable_kv_checksum:
+        unsupported.append(
+            "--disaggregation-enable-kv-checksum (the checksum has no state "
+            "indices for the CSA caches)"
+        )
+    if unsupported:
+        raise ValueError(
+            "PD disaggregation does not support GLM-CSA with "
+            + ", ".join(unsupported)
+            + "."
+        )
+    if cfg.page_size is not None and cfg.page_size % ratio:
+        raise ValueError(
+            f"PD disaggregation for GLM-CSA needs a --page-size that is a "
+            f"multiple of its compress ratio ({ratio}), got --page-size "
+            f"{cfg.page_size}."
+        )
 
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:
