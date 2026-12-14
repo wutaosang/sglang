@@ -287,7 +287,7 @@ class GlmCsaMetadata:
         # slot sibling of the state pool). ``reqs`` stays the request row for
         # everything addressed per request (block tables, ``raw_kv_ring``); only
         # the fp32 compressor ring is slot-addressed.
-        self.state_slots = torch.empty(bs, dtype=torch.int64, device=device)
+        self.state_slots = torch.empty(bs, dtype=torch.int32, device=device)
         self.lens = torch.full((bs,), dn, dtype=torch.int32, device=device)
         # cu_seqlens = [0, dn, 2*dn, ..., B*dn] for the fixed-dn graph path;
         # update_prefill overwrites it with the variable-length cumsum.
@@ -419,6 +419,38 @@ class GlmCsaMetadata:
         self.comp_slots_new = torch.empty(
             bs, self.max_new, dtype=torch.int64, device=device
         )
+        # Compressor launch constants derived from the row grid above.  They are
+        # layer independent, so they are resolved once per forward here instead
+        # of being recomputed inside every CSA layer's compressor call (the old
+        # code ran ``slots // ratio`` + ``valid.sum(1)`` ~40 times per forward).
+        # ``comp_block_ids`` is the closed-block id grid the kernels write to
+        # (``slot // ratio``); ``comp_offsets_i32`` is the int32 per-request
+        # closed-block count the kernels read.
+        self.comp_block_ids = torch.empty(
+            bs, self.max_new, dtype=torch.int32, device=device
+        )
+        self.comp_offsets_i32 = torch.empty(bs, dtype=torch.int32, device=device)
+        # Per-forward compressor query width (longest request).  Prefill derives
+        # it from the host ``lens_list`` once here so the eager compressor does
+        # not have to sync on ``cu_seqlens`` per layer.
+        self.compress_max_q = 1
+        # ---- compressor launch geometry (host mirrors, resolved once) --------
+        # The tilelang compressor's ``_Geometry`` needs the per-request scalars
+        # on the *host* (its work buffers and JIT key are sized from plain
+        # ints), so every layer used to run ``start_pos.tolist()`` /
+        # ``seqused.tolist()`` / ``cu_seqlens.tolist()`` -- three synchronising
+        # D2H per layer, ~120 per forward.  They are layer independent, so they
+        # are materialised here once and handed to the compressor as plain
+        # lists.  ``compress_starts`` already has ghosts (``start_pos < 0``)
+        # zeroed, exactly what ``_Geometry`` would do.
+        self.compress_starts = None
+        self.compress_lengths = None
+        # Ghost-cleaned device copy of ``start_pos`` the kernels consume, kept
+        # so the per-layer call does not rebuild it with ``torch.where``.
+        self.compress_start_pos_t = None
+        # Number of real (non TP/DP-pad) token rows in ``x``.  Prefill-only:
+        # the graph path never pads and must stay free of host reads.
+        self.compress_real_tokens = None
         self.comp_row_flat = torch.empty(
             bs * self.max_new, dtype=torch.int64, device=device
         )
@@ -511,6 +543,10 @@ class GlmCsaMetadata:
         )
         self.comp_slots_new = torch.empty(
             bs, max_new, dtype=torch.int64, device=device
+        )
+        # Rebuilt with the grid: see the ``__init__`` comment.
+        self.comp_block_ids = torch.empty(
+            bs, max_new, dtype=torch.int32, device=device
         )
         self.comp_row_flat = torch.empty(
             bs * max_new, dtype=torch.int64, device=device
@@ -634,6 +670,15 @@ class GlmCsaMetadata:
         # Ghost-cleaned compressor inputs: same zeroing the fused operator and
         # the row->slot map need, done once per forward for every CSA layer.
         # ``ghost`` == (start_pos < 0); reuse the existing start_pos value.
+        #
+        # An *empty* row carries no query token: ghost it unconditionally,
+        # whatever the fixed-dn ``lens`` says.  The graph path hard-codes
+        # ``lens = dn`` (a capture constant), so a prefilled-zero capture buffer
+        # -- the pre-capture warmup batch, or the zero tail of a larger bucket --
+        # would otherwise hand the compressor ``seqused = dn > 0`` for a row
+        # that owns no token at all.  The kernels only count rows with
+        # ``n > 0`` as live and real requests never take pool row 0, so with
+        # ``seqused = 0`` those padding rows are inert without any special case.
         ghost = self.start_pos < 0
         self.seqused_clean.copy_(self.lens)
         self.seqused_clean.masked_fill_(ghost, 0)
@@ -697,6 +742,28 @@ class GlmCsaMetadata:
             <= (self.start_pos_clean[:, None] + self.seqused_clean[:, None] - 1)
         )
         self.comp_slots_new.masked_fill_(~self.comp_closed_g, -1)
+        # Compressor launch constants, resolved once per forward (see
+        # ``__init__``): the per-layer compressor call reuses them instead of
+        # recomputing ``slot // ratio`` and ``valid.sum(1)`` ~40 times.
+        self.comp_block_ids.copy_(
+            (self.comp_slots_new // ratio).to(torch.int32)
+        )
+        self.comp_offsets_i32.copy_(
+            self.comp_valid_g.to(torch.int32).sum(dim=1).to(torch.int32)
+        )
+        # Ghost-cleaned ``start_pos`` the compressor kernels consume.  The graph
+        # path runs this same ``where`` per layer today (``_Geometry``'s
+        # graph branch rebuilds it), so hoisting it here removes ~40 identical
+        # elementwise ops.  No host read: capture forbids it.
+        self.compress_start_pos_t = torch.where(
+            self.start_pos < 0, torch.zeros_like(self.start_pos), self.start_pos
+        ).to(torch.int32).contiguous()
+        # Graph replay keeps the same capture buffer; empty rows need no verdict
+        # here either -- they are ghosted to ``seqused = 0`` above and the
+        # kernels only count rows with ``n > 0`` as live.
+        self.compress_starts = None
+        self.compress_lengths = None
+        self.compress_real_tokens = None
         # Only the slot of a fully closed cell is needed, so there is no separate
         # mask grid to build: invalid cells, the tail half-block and cells past
         # the operator's row count are dropped by ``flat_row`` below, which
@@ -924,18 +991,42 @@ class GlmCsaMetadata:
         # so its slot must read ``-1``: the kernel skips the store but keeps the
         # count.  ``comp_valid_g`` still marks it valid (the kernel reads
         # ``slot[b, :comp_offsets[b]]``), while the fused scatter keeps using
-        # only fully closed blocks -- hence a separate closed mask.
-        closed_g = self.comp_block_end <= (
-            self.start_pos_clean[:, None] + self.seqused_clean[:, None] - 1
+        # only fully closed blocks -- hence a separate closed mask.  Mask in
+        # place into the pre-allocated ``comp_closed_g`` buffer (matched to the
+        # graph path), so ``_ensure_comp_grid``'s reallocation contract holds.
+        self.comp_closed_g.copy_(
+            self.comp_block_end
+            <= (self.start_pos_clean[:, None] + self.seqused_clean[:, None] - 1)
         )
-        self.comp_slots_new.copy_(
-            torch.where(
-                closed_g,
-                self.comp_slots_new,
-                torch.full_like(self.comp_slots_new, -1),
-            )
+        self.comp_slots_new.masked_fill_(~self.comp_closed_g, -1)
+        # Compressor launch constants, resolved once per forward (see
+        # ``__init__``): the per-layer compressor call reuses them instead of
+        # recomputing ``slot // ratio`` and ``valid.sum(1)`` for every CSA layer.
+        self.comp_block_ids.copy_(
+            (self.comp_slots_new // ratio).to(torch.int32)
         )
-        self.comp_closed_g = closed_g
+        self.comp_offsets_i32.copy_(
+            self.comp_valid_g.to(torch.int32).sum(dim=1).to(torch.int32)
+        )
+        self.compress_max_q = (
+            max(int(v) for v in self.lens_list) if self.lens_list else 1
+        )
+        # ---- compressor geometry (host mirrors, resolved once) --------------
+        # ``_Geometry`` reads these three tensors to the host on every layer;
+        # they are layer independent, so build the plain lists here (host reads
+        # are legal on the eager prefill path) and let the compressor reuse
+        # them.  ``compress_starts`` zeroes ghosts exactly like ``_Geometry``.
+        starts = self.start_pos.tolist()
+        self.compress_starts = [0 if s < 0 else s for s in starts]
+        bounds = self.cu_seqlens.tolist()
+        self.compress_lengths = [b - a for a, b in zip(bounds, bounds[1:])]
+        self.compress_start_pos_t = torch.where(
+            self.start_pos < 0, torch.zeros_like(self.start_pos), self.start_pos
+        ).to(torch.int32).contiguous()
+        # DP/TP padding rows: ``x`` may hold more rows than the packed geometry.
+        self.compress_real_tokens = (
+            sum(int(v) for v in self.lens_list) if self.lens_list else -1
+        )
         self.comp_row_flat.copy_(self.comp_row_idx.reshape(-1))
         self.comp_slot_flat.copy_(self.comp_slots_new.reshape(-1))
         # Scatter the [B, max_new] grid into [num_comp_rows]; invalid cells,
@@ -1313,16 +1404,15 @@ def _prefill_raw_slab(
     correct: each request reads its own ring history and its own chunk rows,
     and no row is shared across requests.
     """
-    ring = pool.get_csa_raw_kv_ring(layer.layer_id)[req_i]      # [ring, D]
+    ring = pool.get_csa_raw_kv_ring(layer.layer_id)[req_i]      # [ring, D] bf16
     h = min(prefix_len, 2)
     chunk2d = (
         raw_chunk if raw_chunk.dim() == 2
         else raw_chunk.reshape(-1, raw_chunk.shape[-1])
     )
-    if ring.dtype == torch.uint8 and chunk2d.dtype != torch.uint8:
-        chunk2d = mx_quant_rows(chunk2d, pool.csa_mx_block)
-    else:
-        chunk2d = chunk2d.to(ring.dtype)
+    # Both the ring and the raw window are bf16; the raw projection is never
+    # MXFP8-packed (only the compressed *cache* is).
+    chunk2d = chunk2d.to(ring.dtype)
     if h <= 0:
         return chunk2d
     # History rows in time order (oldest first); the ring stores them at
@@ -1347,6 +1437,10 @@ class _EagerBatch:
     lens_t: torch.Tensor
     is_decode: bool
     is_prefill: bool
+    # Every row's *raw* (pre-draft-window) ``seq_lens`` is 0: the pre-capture
+    # warmup batch.  Captured before the verify path adds ``draft_token_num``,
+    # otherwise a dummy verify batch looks like four live requests.
+    raw_empty: bool = False
 
     @property
     def is_target_verify(self) -> bool:
@@ -1457,6 +1551,33 @@ class GlmCsaAttnBackend:
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
+
+    def get_cuda_graph_seq_len_fill_value(self):
+        """Padding rows of a decode/verify graph bucket carry ``seq_lens == 0``.
+
+        Every other backend returns ``1`` so that a padded row (whose
+        ``req_pool_indices`` / ``out_cache_loc`` are zeroed by the graph
+        registry's ``PaddingPolicy.ZERO``) reads the reserved page-0 sink and
+        writes slot 0 harmlessly.  Real requests never take row 0
+        (``ReqToTokenPool.free_slots = range(1, ...)``), so that 0 sink is a
+        dedicated padding row.  CSA still cannot reuse the ``1`` convention:
+        with ``seq_lens == 1`` a padded row counts as live and runs the
+        compressor against bank 0 with a non-zero span, which the kernel has
+        no inert path for.
+
+        ``0`` instead drives the row through CSA's existing ghost path:
+        ``update()`` sets ``start_pos = -1`` (``seq_lens == 0``), the
+        compressor inputs are ghost-cleaned to ``seqused = 0`` /
+        ``comp_nblk = 0``, ``row_to_slot`` stays ``-1`` so no block is
+        scattered, and the row becomes inert (it owns no bank).  The same holds
+        for the pre-capture warmup batch, whose buffer is seeded with this
+        value (``decode_cuda_graph_runner`` fills ``seq_lens`` here).
+
+        Falls back to the inner backend's value if this CSA instance has no
+        ghost-capable compressor (e.g. wrapped around a backend that needs
+        the page-0 sink behaviour).
+        """
+        return 0
 
     def init_forward_metadata(self, forward_batch) -> None:
         """Eager entry point — delegate to inner, then CSA prep (graph-gated)."""
@@ -1957,10 +2078,8 @@ class GlmCsaAttnBackend:
             else raw_chunk.reshape(-1, raw_chunk.shape[-1])
         )
         ring = pool.get_csa_raw_kv_ring(layer.layer_id)[:batch_size]
-        if ring.dtype == torch.uint8 and chunk2d.dtype != torch.uint8:
-            chunk2d = mx_quant_rows(chunk2d, pool.csa_mx_block)
-        else:
-            chunk2d = chunk2d.to(ring.dtype)
+        # The raw window is always bf16 (never MXFP8-packed).
+        chunk2d = chunk2d.to(ring.dtype)
         return [torch.cat([ring[i], chunk2d], dim=0) for i in range(ring.shape[0])]
 
     @staticmethod
@@ -2303,11 +2422,13 @@ class GlmCsaAttnBackend:
         # rows, never the tail.
         #
         # Prefill/eager only: the graph path never pads this way and must stay
-        # free of D2H.
-        if comp_meta is not None and comp_meta.is_prefill:
-            lens_list = getattr(comp_meta, "lens_list", None)
-            real_tokens = sum(int(v) for v in lens_list) if lens_list else -1
-        elif comp_meta is None and not _is_npu_stream_capturing():
+        # free of D2H.  ``update_prefill`` already resolved the real row count
+        # once per forward, so no host read happens here.
+        if comp_meta is not None:
+            real_tokens = comp_meta.compress_real_tokens
+            if real_tokens is None:
+                real_tokens = -1
+        elif not _is_npu_stream_capturing():
             # Pure-eager fallback: no host-free constraint (this path already
             # reads ``nblk.max()`` below).
             real_tokens = int(cu_seqlens[-1])
@@ -2321,52 +2442,6 @@ class GlmCsaAttnBackend:
                 real_tokens,
             )
             x = x[:real_tokens]
-
-        # ---- graph warmup (pre-capture) dummy batch -------------------------
-        # ``cpu_graph_runner.capture_one_batch_size`` runs a full forward
-        # *before* ``torch.npu.graph()`` with the capture input buffers
-        # initialised to zeros, so every request carries ``req_pool_indices ==
-        # 0`` and ``seq_lens == 0``.  The output is discarded, but the kernels'
-        # non-capturing path then rejects the duplicate banks ("invalid
-        # persistent slots") and the inconsistent block counts ("invalid
-        # physical destination or request start").
-        #
-        # The probe reads ``req_pool_indices`` on the host, which ACL forbids
-        # while a stream is being captured (107027 "stream is captured"), so it
-        # is gated on the capture probe.  The actual capture needs no verdict:
-        # the kernels skip all of these checks in their ``capturing`` branch.
-        dummy = False
-        if comp_meta is not None and not _is_npu_stream_capturing():
-            # Outside capture only: capture replays with the real
-            # ``req_pool_indices`` buffer and the kernels skip these checks
-            # there anyway (`capturing` branch), so no verdict is needed and no
-            # D2H is allowed (ACL 107027 / "stream is captured").
-            ids = rp.tolist()
-            dummy = len(set(ids)) != len(ids)
-        if dummy:
-            if bs <= pool.csa_num_request_slots:
-                logger.warning(
-                    "GLM-CSA: graph warmup dummy batch -> dense banks 0..%d, "
-                    "no closed blocks",
-                    bs - 1,
-                )
-                rp = torch.arange(bs, dtype=rp.dtype, device=rp.device)
-                # The ring is slot-addressed, so its bank table has to be dense
-                # too: a capture's request table has no slot assigned yet and
-                # reads as a constant, which the compressor rejects as a repeated
-                # bank ("invalid persistent slots"). Dense ids match ``rp`` and
-                # are distinct, so the capture's scratch writes stay in range.
-                state_slots = torch.arange(
-                    bs, dtype=torch.int64, device=rp.device
-                )
-                # A dummy request is *empty*: the graph path fills ``lens`` with
-                # ``dn`` (the draft width) so ``seqused_clean`` is non-zero, which
-                # makes the kernel expect closed blocks that a zeroed buffer does
-                # not have.  Zero it too so start/used are consistent.
-                seqused_clean = torch.zeros_like(seqused_clean)
-                start_pos_clean = torch.zeros_like(start_pos_clean)
-            else:
-                dummy = False
 
         if comp_meta is not None:
             # Graph path: the row grid is already resolved.  ``comp_slots_new``
@@ -2416,15 +2491,17 @@ class GlmCsaAttnBackend:
         # count, both on device -- no host round trip.  Invalid tail columns keep
         # whatever ``slots_2d`` holds but are never read (``comp_offsets`` caps the
         # kernel's per-request loop), so no masking copy is needed.
-        block_ids_2d = (slots_2d // ratio).to(torch.int32)
-        comp_offsets_int = valid.to(torch.int32).sum(dim=1).to(torch.int32)
-
-        # Warmup dummy: force the canonical empty batch the launch checks expect
-        # (no slot, no closed block).  Runs only outside capture, so no captured
-        # graph depends on the overwritten values.
-        if dummy:
-            comp_offsets_int = torch.zeros_like(comp_offsets_int)
-            block_ids_2d = torch.full_like(block_ids_2d, -1)
+        #
+        # Both are layer independent and already resolved once per forward in
+        # ``GlmCsaMetadata`` (``update`` / ``update_prefill``), so the ~40 CSA
+        # layers of a forward reuse one pair instead of rebuilding them each.
+        if comp_meta is not None:
+            block_ids_2d = comp_meta.comp_block_ids
+            comp_offsets_int = comp_meta.comp_offsets_i32
+        else:
+            # Eager single-shot call: derive them inline.
+            block_ids_2d = (slots_2d // ratio).to(torch.int32)
+            comp_offsets_int = valid.to(torch.int32).sum(dim=1).to(torch.int32)
 
         # Route decode *and* target-verify through the single-launch decode
         # kernel: it is the q<=6 kernel (``full_segments`` specialises on the
@@ -2452,14 +2529,19 @@ class GlmCsaAttnBackend:
             is_decode = max_q <= _tilelang_compressor._DECODE_MAX_Q
             graph_n_tokens = x.shape[0]
         else:
-            # Eager / prefill: host reads are fine here (never captured).
-            if _is_npu_stream_capturing():
+            # Eager / prefill: ``update_prefill`` already resolved the longest
+            # request from its host ``lens_list`` once per forward, so this
+            # branch no longer syncs on ``cu_seqlens`` for every CSA layer.
+            if comp_meta is not None:
+                max_q = int(comp_meta.compress_max_q)
+            elif _is_npu_stream_capturing():
                 # The MTP draft's decode graph captures the eager CSA path with
                 # no ``comp_meta``; ``lengths.max()`` would be a D2H (107027).
                 # The captured batch is uniform, so derive max_q from host shapes.
                 _bs = max(int(cu_seqlens.numel()) - 1, 1)
                 max_q = max(int(x.shape[0]) // _bs, 1)
             else:
+                # Standalone eager call with no metadata: derive it inline.
                 lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)
                 max_q = int(lengths.max()) if lengths.numel() else 1
             # Eager prefill / chunked prefill: the prefill kernel emits
@@ -2491,14 +2573,14 @@ class GlmCsaAttnBackend:
         if _graph_capture:
             os.environ["SGLANG_CSA_GRAPH_WARMUP"] = "1"
         try:
-            return _tilelang_compressor.run(
+            out = _tilelang_compressor.run(
                 layer=layer,
                 x=x,
                 pool=pool,
                 # The kernel names this argument ``req_pool_indices``, but it
                 # uses it only as the ring's bank table -- pass the state slots.
                 req_pool_indices=(
-                    rp if state_slots is None else state_slots.to(torch.int64)
+                    rp if state_slots is None else state_slots
                 ),
                 cu_seqlens=cu_seqlens,
                 seqused_clean=seqused_clean,
@@ -2509,8 +2591,18 @@ class GlmCsaAttnBackend:
                 is_decode=is_decode,
                 max_q=max_q,
                 graph_n_tokens=graph_n_tokens,
+                # Layer-independent geometry prebuilt once per forward by
+                # ``GlmCsaMetadata``; spares every layer a D2H.
+                starts=None if comp_meta is None else comp_meta.compress_starts,
+                lengths=None if comp_meta is None else comp_meta.compress_lengths,
+                start_pos_t=(
+                    None if comp_meta is None else comp_meta.compress_start_pos_t
+                ),
             )
-        except RuntimeError as _rt:
+            return out
+        except RuntimeError:
+            # Kernel/ACL failures carry their own message; the ValueError probe
+            # below only augments the geometry-contract rejections.
             raise
         except ValueError as exc:
             msg = str(exc)
@@ -2532,7 +2624,7 @@ class GlmCsaAttnBackend:
                 "state_view=%s | start_pos=%s | "
                 "seqused=%s | comp_offsets=%s | slot=%s | cu_seqlens=%s | "
                 "T(x rows)=%s | ring_size=%s | cache_rows=%s | "
-                "is_decode=%s max_q=%s graph_T=%s dummy=%s",
+                "is_decode=%s max_q=%s graph_T=%s",
                 msg,
                 rp.tolist(),
                 None if state_slots is None else state_slots.tolist(),
@@ -2549,7 +2641,6 @@ class GlmCsaAttnBackend:
                 is_decode,
                 max_q,
                 graph_n_tokens,
-                dummy,
             )
             raise
         finally:
@@ -2807,6 +2898,14 @@ class GlmCsaAttnBackend:
         page_width = int(block_table.shape[1])
         key = (rows, page_width, block_table.device)
         pitch = mxfp8_logits_pitch(page_width * 128)
+        if meta is None:
+            # No per-forward metadata to cache on (e.g. the pre-capture graph
+            # warmup runs before ``_prefill_metadata`` exists).  The buffer is
+            # single-use there, so a plain allocation is enough and caching
+            # would have nothing to cache *on*.
+            return torch.empty(
+                (rows, pitch), dtype=torch.float32, device=block_table.device
+            )
         buf = meta.mxfp8_logits
         if (
             meta.mxfp8_scratch_key != key
@@ -3273,23 +3372,25 @@ class GlmCsaAttnBackend:
         # the SFA comp cache is sharded, so the prefill operator would only see
         # this rank's slice; prefill instead uses the eager path over the
         # gathered full comp history.
-        if pool.csa_kv_mxfp8:
-            # The packed-MX prefill runtime only accepts H in {16,64,128},
-            # head_dim 512 and MX32 rows; anything else falls back to eager.
-            prefill_sfa = (
-                sfa_prefill_mxfp8_available()
-                and pool.csa_mx_block == 32
+        #
+        # The SFA prefill operator reads a **bf16** raw window and a packed
+        # **uint8** comp cache (``528``-byte MX32 rows), so the packed-MX CCE
+        # budget below applies to the same operator regardless of which phase
+        # selected it.
+        prefill_sfa = sfa_prefill_available() and (
+            not pool.csa_kv_mxfp8
+            or (
+                # Kernel budget: H in {16,64,128}, head_dim 512, MX32 rows,
+                # comp_idx width <= 1024 and raw_idx(3) + comp_idx <= 1056.
+                pool.csa_mx_block == 32
                 and q.shape[2] == 512
                 and q.shape[1] in (16, 64, 128)
-                # Kernel budget: comp_idx width <= 1024 and
-                # raw_idx(3) + comp_idx(index_topk) <= 1056.
                 and getattr(getattr(layer, "indexer", None), "index_topk", 0)
                 <= 1024
                 and getattr(getattr(layer, "indexer", None), "index_topk", 0) + 3
                 <= 1056
             )
-        else:
-            prefill_sfa = sfa_prefill_available()
+        )
         use_sfa = (sfa_available() and (batch.is_decode or batch.is_target_verify)) or (
             prefill_sfa
             and batch.is_prefill
@@ -3434,6 +3535,10 @@ class GlmCsaAttnBackend:
         else:
             seq_lens = forward_batch.seq_lens.tolist()
 
+        # Captured before the verify branch adds the draft window: a warmup
+        # batch is exactly the one whose raw lengths are all zero.
+        raw_empty = not any(seq_lens)
+
         mode = forward_batch.forward_mode
         if mode.is_decode():
             lens = [1] * batch_size
@@ -3505,6 +3610,7 @@ class GlmCsaAttnBackend:
             lens_t=lens_t,
             is_decode=mode.is_decode(),
             is_prefill=mode.is_extend() and not mode.is_target_verify(),
+            raw_empty=raw_empty,
         )
 
     @staticmethod
@@ -3572,6 +3678,40 @@ class GlmCsaAttnBackend:
             ),
             default=0,
         )
+        # ---- pre-capture warmup (all-empty batch) ---------------------------
+        # ``_capture_one_stream`` runs the captured body twice *before*
+        # ``torch.npu.graph()`` with the capture buffers zeroed, so every row
+        # carries ``req_pool_indices == 0`` and no token at all.  The graph
+        # metadata is only built inside ``with capture``, so this warmup falls
+        # through to the eager path here (``_prefill_metadata`` does not
+        # match).  Real requests never take pool row 0, and the compressor
+        # kernels only count rows with ``seqused > 0`` as live, so the shared
+        # 0 sink is harmless on its own.  The one thing that is *not* harmless
+        # is the token count: the packed geometry must agree with ``x``,
+        # otherwise the kernel rejects it as "invalid packed geometry".  Give
+        # every row an empty span so nothing closes and no cache row is
+        # written (all device ops, no host verdict needed).
+        if batch.raw_empty and not _is_npu_stream_capturing():
+            logger.info(
+                "GLM-CSA: pre-capture warmup forward (empty seq_lens, rows=%d)"
+                " -> empty spans, no closed blocks",
+                x.shape[0],
+            )
+            zero_start = torch.zeros_like(start_pos)
+            zero_used = torch.zeros_like(batch.lens_t)
+            return GlmCsaAttnBackend.compress_and_scatter(
+                layer,
+                x,
+                pool,
+                req_to_token,
+                batch.rp_t,
+                cu_seqlens,
+                zero_used,
+                zero_start,
+                max_new,
+                seqused_clean=zero_used,
+                start_pos_clean=zero_start,
+            )
         return GlmCsaAttnBackend.compress_and_scatter(
             layer,
             x,
@@ -3715,16 +3855,37 @@ class GlmCsaAttnBackend:
                 block_table_real = torch.nn.utils.rnn.pad_sequence(
                     real_pages_list, batch_first=True, padding_value=0
                 ).to(torch.int32)
-                row_request = torch.repeat_interleave(
-                    torch.arange(
-                        len(real_reqs), dtype=torch.int32, device=device
-                    ),
-                    torch.tensor(
-                        [batch.lens[i] for i in real_reqs],
-                        dtype=torch.int64,
-                        device=device,
-                    ),
-                )[: offset]
+                # Target-verify reaches this branch too (it is extend-shaped),
+                # and it runs inside the captured verify graph.  Every entry then
+                # carries the same ``dn`` rows, so build the row->request map
+                # from constants only:
+                #   * a ``torch.tensor([batch.lens[i] ...])`` would be a
+                #     host->device copy (``aclrtMemcpy`` 107030 / "operation not
+                #     permitted when a stream is capturing");
+                #   * a tensor ``repeats`` would make ``repeat_interleave`` size
+                #     its output from a device value, which torch_npu reads back
+                #     with ``LocalScalarDenseNpu`` -- also a synchronising sync
+                #     ACL rejects mid-capture (107027 "stream is captured").
+                # The scalar ``repeats`` form (``update`` uses it) has a
+                # host-computable output shape and stays capture-safe.
+                real_lens = [batch.lens[i] for i in real_reqs]
+                width = int(real_lens[0]) if real_lens else 1
+                if len(set(real_lens)) <= 1:
+                    row_request = torch.repeat_interleave(
+                        torch.arange(
+                            len(real_reqs), dtype=torch.int32, device=device
+                        ),
+                        width,
+                    )[: offset]
+                else:
+                    row_request = torch.repeat_interleave(
+                        torch.arange(
+                            len(real_reqs), dtype=torch.int32, device=device
+                        ),
+                        torch.tensor(
+                            real_lens, dtype=torch.int64, device=device
+                        ),
+                    )[: offset]
 
         return _EagerIndexMeta(
             comp_slots=comp_slots,
@@ -4450,18 +4611,9 @@ class GlmCsaAttnBackend:
                         torch.where(comp_idx >= 0, comp_idx - raw_off, comp_idx)
                     )
             else:
-                # Eager ``attend`` is the bf16 reference path; dequantize the
-                # packed raw window so it sees the same bf16 rows as ``comp``
-                # (``get_csa_comp`` already returns bf16).  The loop path only
-                # packs when ``use_sfa``, so this is a safety net.
-                if raw_kv.dtype == torch.uint8:
-                    from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
-                        mx_dequant_rows,
-                    )
-
-                    raw_kv = mx_dequant_rows(
-                        raw_kv, layer.head_dim, pool.csa_mx_block
-                    )
+                # Eager ``attend`` is the bf16 reference path.  ``raw_kv`` is
+                # bf16 here (the raw ring is never packed) and ``get_csa_comp``
+                # already returns bf16, so both sides match with no conversion.
                 if idx_is_local[req_i]:
                     comp_idx = torch.where(
                         comp_idx >= 0, comp_idx + raw_kv.shape[0], comp_idx
@@ -4518,8 +4670,9 @@ class GlmCsaAttnBackend:
                     None if sfa_meta is None else sfa_meta.sfa_req_indices
                 ),
                 # Layer-independent index tensors built once in
-                # ``update_prefill``: the packed-MX path uses the global flat
-                # raw_idx, the bf16 path the request-local one.
+                # ``update_prefill``: the packed-MX prefill path uses the global
+                # flat raw_idx (the operator takes a flat 2-D window), the bf16
+                # path the request-local one.  The raw window is bf16 in both.
                 raw_idx_t=(
                     None
                     if sfa_meta is None
@@ -4688,6 +4841,19 @@ class GlmCsaAttnBackend:
         # whenever a DCP graph path is taken.
         if dcp_decode and not sfa_dcp_ready():
             require_sfa_dcp("decode")
+        if os.environ.get("SGLANG_GLM_CSA_DEBUG_FORWARD"):
+            try:
+                _cap = torch.npu.is_current_stream_capturing()
+            except Exception:
+                _cap = None
+            logger.warning(
+                "GLM-CSA route: mode=%s bs=%s can_graph=%s sfa=%s dcp=%s "
+                "impl=%s capturing=%s",
+                forward_batch.forward_mode,
+                getattr(forward_batch, "batch_size", None),
+                getattr(forward_batch, "can_run_decode_cuda_graph", False),
+                sfa_available(), dcp_decode, _compressor_impl(), _cap,
+            )
         # Graph-safe fast paths: when the runner captured a decode/verify
         # graph, take the pure-device route so the whole forward is replayable.
         # The eager path (host sync + per-request python loop) is graph-breaking

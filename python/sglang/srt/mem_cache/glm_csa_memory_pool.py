@@ -469,9 +469,12 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # ---- raw_kv_ring: the per-forward view of the raw window ---------
             # ``[max_batch, ring_size, row_width]``: one row-set per *batch
             # position* (row == the request's index in the forward batch, NOT a
-            # pool bank), holding the normalised raw KV ``wkv[D:2D]`` (bf16) or
-            # its packed ``uint8`` form under MXFP8.  This matches the tilelang
-            # compressor's ``kv_fun_ring_cache`` contract ``[B, W, D]`` (it
+            # pool bank), holding the normalised raw KV ``wkv[D:2D]`` in
+            # **bf16**.  It is bf16 regardless of ``csa_kv_mxfp8``: the tilelang
+            # compressor's ``kv_fun_ring_cache`` (``RING_CACHE: [B, W, D]
+            # bfloat16``) and the SFA ``raw_window`` only accept bf16 rows, so
+            # the ring is never packed even when the compressed KV cache is
+            # MXFP8.  This matches the kernel contract ``[B, W, D]`` (it
             # writes ``RING_CACHE[b, pos % W]`` and emits ``raw_idx = pos % W``)
             # and the SFA contract ``raw_window[batch, W, D]`` -- so the kernel
             # writes it with no copy and the SFA reads it with no copy.
@@ -990,9 +993,10 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         Row 0 indexes the *batch position* (the request's slot in the current
         forward batch), matching both the tilelang compressor's
         ``kv_fun_ring_cache`` (``[B, W, D]``) and the SFA's ``raw_window``
-        (``[batch, W, D]``).  ``row`` is ``D`` bf16, or ``D + D/mx_block``
-        uint8 under MXFP8.  The kernel writes it with no copy and the SFA reads
-        it with no copy; callers slice the first ``batch`` rows.
+        (``[batch, W, D]``).  ``row`` is always ``D`` bf16: the raw window is
+        never MXFP8-packed, even when ``csa_kv_mxfp8`` packs the compressed
+        cache.  The kernel writes it with no copy and the SFA reads it with no
+        copy; callers slice the first ``batch`` rows.
         """
         i = self.csa_index(layer_id)
         return self.csa_raw_kv_ring[i]
@@ -1059,17 +1063,19 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
 
         ``ring_loc`` is a flat ``[N]`` address into the
         ``[max_batch * ring_size, row]`` flattened ring (``batch * ring_size +
-        pos % ring_size``); ``raw`` is ``[N, D]`` bf16/fp32 and is packed to
-        ``uint8`` here under MXFP8.  Used by the eager compressor path; the
-        tilelang kernel writes the ring itself.
+        pos % ring_size``); ``raw`` is ``[N, D]`` bf16/fp32.
+
+        The ring is **always bf16 ``[D]`` rows**, independent of
+        ``csa_kv_mxfp8``: the tilelang compressor's ``kv_fun_ring_cache`` and the
+        SFA's ``raw_window`` both take bf16 rows, so no packing happens here even
+        when the compressed KV cache itself is MXFP8-packed.  Used by the eager
+        compressor path; the tilelang kernel writes the ring itself.
         """
         i = self.csa_index(layer_id)
         flat = self.csa_raw_kv_ring[i].reshape(-1, self.csa_raw_kv_ring[i].shape[-1])
-        raw = raw.reshape(-1, raw.shape[-1])
-        if flat.dtype == torch.uint8 and raw.dtype != torch.uint8:
-            raw = mx_quant_rows(raw, self.csa_mx_block)
-        else:
-            raw = raw.to(flat.dtype)
+        # The ring is always bf16 ``[D]`` rows (never MXFP8-packed), so no
+        # quantise step applies here even when the compressed cache is packed.
+        raw = raw.reshape(-1, raw.shape[-1]).to(flat.dtype)
         flat[ring_loc.reshape(-1)] = raw
 
     # ------------------------------------------------------------------
