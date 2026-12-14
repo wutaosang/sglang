@@ -931,6 +931,11 @@ class Glm5NextDecoderLayer(nn.Module):
 
         self.attn_identity_res = not bool(getattr(config, "mhc", True))
         self.ffn_identity_res = bool(getattr(config, "mhc_identity_res", False))
+        # Pre-split hc_ffn_fn blocks for the NPU mix_a boundary, filled once after
+        # weights load (see Glm5NextForConditionalGeneration._prepare_ffn_fn_bf16_split).
+        # None until then, and when the layer is not a mixed mHC/iHC FFN.
+        self._hc_ffn_bf16_hi = None
+        self._hc_ffn_bf16_lo = None
         if self.config.mhc:
             hc_mult = config.hc_mult
             mix_hc = (2 + hc_mult) * hc_mult
@@ -1318,6 +1323,13 @@ class Glm5NextDecoderLayer(nn.Module):
         ):
             return None
         limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        # Pass the per-layer pre-split fn blocks when they exist and are on the
+        # activation's device; otherwise the kernel splits fn itself. Shape is
+        # fixed by presplit_fn_bf16 to what the kernel checks, so no numel test.
+        presplit_ok = (
+            self._hc_ffn_bf16_hi is not None
+            and self._hc_ffn_bf16_hi.device == hidden_states.device
+        )
         y, residual_mid, post_next = mix_a_boundary(
             x=hidden_states,
             residual=residual.reshape(num_tokens, hc_mult, hidden_size),
@@ -1332,6 +1344,8 @@ class Glm5NextDecoderLayer(nn.Module):
             hc_eps=self.config.hc_eps,
             hc_post_mult_value=_MHC_POST_MULT_VALUE,
             soft_clamp_limit=limit,
+            presplit_fn0=self._hc_ffn_bf16_hi if presplit_ok else None,
+            presplit_fn1=self._hc_ffn_bf16_lo if presplit_ok else None,
         )
         # residual_mid is [T, hc, H]; downstream expects flattened [T, hc*H].
         # post_next is [T, hc, 1]; MHCState stores h_post and hc_post views it as
@@ -2511,6 +2525,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
+            self._prepare_ffn_fn_bf16_split()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2534,6 +2549,46 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if not is_nextn:
             self._prepare_fused_decode_layers()
+            self._prepare_ffn_fn_bf16_split()
+
+    def _prepare_ffn_fn_bf16_split(self) -> None:
+        """Pre-split each mixed mHC/iHC layer's ``hc_ffn_fn`` for the mix_a boundary.
+
+        The NPU ``fused_mhc_post_ihc_pre_norm`` kernel splits the iHC
+        pre-projection to bf16 hi/lo on every launch when the caller does not
+        supply a pre-split pair. Splitting once here and passing it per call
+        skips that per-call split. Only the first ``2*hc_mult`` rows are read,
+        and weights are static across decode steps, so a single split per layer
+        is valid until the weights change (this runs again after every reload).
+        """
+        # Step 1: bail out cheaply when there is no decoder stack or the kernel
+        # cannot take a pre-split pair (older library, non-NPU build).
+        if self.model is None:
+            return
+        from sglang.srt.layers.fused_mhc_ihc_ops import (
+            presplit_available,
+            presplit_fn_bf16,
+        )
+
+        if not presplit_available():
+            return
+
+        # Step 2: split each layer that actually routes through the mix_a boundary.
+        for layer in self.model.layers:
+            # Only mixed mHC-attn / iHC-ffn layers carry mix_mhc_post_ihc_pre; every
+            # other layer (and a pipeline-missing placeholder) keeps None.
+            layer._hc_ffn_bf16_hi = None
+            layer._hc_ffn_bf16_lo = None
+            if isinstance(layer, PPMissingLayer):
+                continue
+            if not getattr(layer, "ffn_identity_res", False):
+                continue
+            weight = layer.hc_ffn_fn.detach()
+            # Step 3: refuse to cache a split of non-finite weights; the kernel's
+            # in-launch split will then run as before.
+            if not torch.isfinite(weight).all():
+                continue
+            layer._hc_ffn_bf16_hi, layer._hc_ffn_bf16_lo = presplit_fn_bf16(weight)
 
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:
