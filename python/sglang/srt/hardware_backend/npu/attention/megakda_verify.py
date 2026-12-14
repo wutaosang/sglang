@@ -173,25 +173,32 @@ def _replayssm_ring(cache):
 
 
 def _load_mega_backend():
-    """Pick the kernel binding: CCE first, then the CANNBot-DSL module.
+    """Pick the kernel binding selected by ``SGLANG_NPU_MEGAKDA_BACKEND``.
 
-    Both accept the same arguments, so the caller does not care which one
-    serves it. The CCE build drops the DSL kernel's static ``_UNUSED_WEIGHTS``
-    ABI slots (105-422 MB of permanent HBM depending on TP) and takes ND
-    weights, which is why it is preferred. ``SGLANG_NPU_MEGAKDA_CCE=0`` forces
-    the DSL path.
+    ``cce`` uses ``libmega_kda_cce.so`` (``torch.ops.cce``); ``obj`` uses the
+    megakda_fp8_v8 ``megakda.o`` through ``ascend_o_runtime``. The ``obj`` backend is
+    strict: when it is selected and unavailable, MegaKDA verify stays off (the
+    eager KDA chain runs) and it *never* falls back to the CCE library.
     """
     from sglang.srt.hardware_backend.npu.attention import mega_kda_cce
 
+    backend = mega_kda_cce.megakda_backend()
     if mega_kda_cce.megakda_cce_enabled():
         op, reason = mega_kda_cce._load_op()
         if op is not None:
             return mega_kda_cce
+        if backend == "obj":
+            logger.error(
+                "MegaKDA megakda_fp8_v8 object backend is selected but unavailable (%s). "
+                "MegaKDA verify stays off; the old CCE library is NOT used.",
+                reason,
+            )
+            return None
         logger.info("MegaKDA CCE kernel unavailable (%s).", reason)
     # The DSL kernel reads FRACTAL_NZ projection weights and this module now
     # builds ND ones, so serving it would mean resurrecting a permanent HBM
     # copy of every projection. Leave the verify path off instead.
-    if _load_mega_module() is not None:
+    if backend == "cce" and _load_mega_module() is not None:
         logger.warning(
             "MegaKDA verify is disabled: only the CANNBot-DSL kernel is "
             "available here, but it needs FRACTAL_NZ weights and this build "
