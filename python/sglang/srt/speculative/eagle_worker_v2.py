@@ -845,6 +845,38 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
+    def _draft_is_csa_model(self) -> bool:
+        """Whether the MTP draft model uses GLM-CSA attention.
+
+        The draft attention backends are per-step ``AscendAttnBackend``
+        instances, not ``GlmCsaAttnBackend`` wrappers, so the framework's
+        metadata lifecycle never builds CSA's graph metadata for them.  Detect
+        CSA from the draft config (``compress_ratio`` is CSA-only) so the
+        draft step loop can build the per-step metadata itself.
+        """
+        flag = getattr(self, "_draft_csa_flag", None)
+        if flag is not None:
+            return flag
+
+        def _get(obj, name):
+            if obj is None:
+                return None
+            if isinstance(obj, dict):
+                return obj.get(name)
+            return getattr(obj, name, None)
+
+        try:
+            hf = self.draft_runner.model_config.hf_config
+            text = _get(hf, "text_config") or hf
+            flag = (
+                _get(text, "compress_ratio") is not None
+                or _get(hf, "compress_ratio") is not None
+            )
+        except Exception:
+            flag = False
+        self._draft_csa_flag = flag
+        return flag
+
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -962,6 +994,32 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     ),
                     canary_index_ctx,
                 ):
+                    # Build the layer-independent CSA metadata for this draft
+                    # step here, before the model layers run.  The draft
+                    # backend is not the ``GlmCsaAttnBackend`` wrapper, so the
+                    # framework never calls ``prepare_graph_metadata``; doing it
+                    # per step in the graph captures the update once and the
+                    # CSA layers then read it instead of rebuilding per layer.
+                    if (
+                        getattr(forward_batch, "can_run_decode_cuda_graph", False)
+                        and self._draft_is_csa_model()
+                    ):
+                        from sglang.srt.layers.attention.glm_csa_backend import (
+                            GlmCsaAttnBackend,
+                        )
+
+                        if i == 0:
+                            # The request / page-table half is identical for
+                            # every speculative step: build it once.
+                            GlmCsaAttnBackend.prepare_graph_metadata(
+                                forward_batch, forward_batch.positions
+                            )
+                        else:
+                            # Only ``positions`` advanced since the first
+                            # step; refresh the raw-window / key-length slice.
+                            GlmCsaAttnBackend.refresh_graph_metadata_dynamic(
+                                forward_batch, forward_batch.positions
+                            )
                     logits_output = self.draft_runner.forward(
                         forward_batch
                     ).logits_output

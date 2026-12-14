@@ -21,14 +21,12 @@ NODE_IPS=(
     '141.61.141.62'
 )
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export PYTHONPATH=/mnt/share/fy/codes/glmx/sglang/python:$PYTHONPATH
+export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang-dev/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/t00882532/weight/glmx-w4a8
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
 #export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
 export SGLANG_SET_CPU_AFFINITY=1
-# megakda会多内存，待量化分析
-#export SGLANG_NPU_MEGAKDA_VERIFY=1
 export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=262144
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
@@ -49,7 +47,7 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((PER_RANK_BS * VERIFY_TO
 export DEEPEP_HCCL_BUFFSIZE=1200
 #export SGLANG_ZBAL_DFC_MOE_LAYERS=75
 
-export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce.so
+export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce_1214_quant.so
 export SGLANG_GLM_IHC_SO=/mnt/share/fy/ihc/csrc/cce/ihc_post_pre/build/libihc_post_pre_cce.so
 
 # Packed-MX operators (framework-owned wrappers load these by file path).
@@ -66,12 +64,26 @@ export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang
 export SGLANG_GLM_CSA_INDEXER_P128=1
 
 export SGLANG_NPU_ENABLE_MEGA_GATE=1
-export SGLANG_DEEPGEMM_PATH=/mnt/share/z00890001/megagate/site
+
 export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/share/fy/pre_compress_unit_norm/libsgl_kernel_npu_rmsnorm_quant.so
-export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
-export SGLANG_GLM_CSA_V41F_EXT_DIR=/mnt/share/lws/glm5_x/v41f_only
+
+#export SGLANG_GLM_CSA_V41F_EXT_DIR=/mnt/share/lws/glm5_x/v41f_only         # 与SGLANG_DEEPGEMM_PATH 冲突，合并算子代码后可开启
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 export SGLANG_LM_HEAD_TP=8
+export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
+
+export SGLANG_NPU_MEGAKDA_VERIFY=1
+# MegaKDA backend: cce = libmega_kda_cce.so, obj = megakda.o (strict, no CCE fallback)
+export SGLANG_NPU_MEGAKDA_BACKEND=cce
+# Shared drop of the uploaded megakda_fp8_v8 object; adjust to the real upload path.
+# export MEGAKDA_OBJ_PATH=/mnt/share/f00932606/GLM/megakda_fp8_v8/megakda.o
+
+# replayssm, --max-mamba-cache-size xxx, --enable-linear-replayssm-spec \
+export SGLANG_NPU_MEGAKDA_LAZY_REPLAY=1
+
+export SGLANG_DEEPGEMM_PATH=/mnt/share/chenxu/codes/hangzhou/DeepGEMM-Ascend
+export DG_JIT_CACHE_DIR="${SGLANG_DEEPGEMM_PATH}/.jit"
+export SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY=/mnt/share/chenxu/codes/hangzhou/deepgemm-megagate-pr2/pod-ep64-topology.json
 
 for i in "${!NODE_IPS[@]}"; do
     if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]]; then
@@ -106,12 +118,12 @@ for i in "${!NODE_IPS[@]}"; do
             --kv-cache-dtype mxfp8 \
             --mamba-full-memory-ratio 36 \
             --page-size 256 \
+            --tokenizer-worker-num 16 \
+            --max-mamba-cache-size 5888 \
+            --enable-linear-replayssm-spec \
             --mamba-ssm-dtype bfloat16 2>&1 | tee run_glmx_node${i}.log
 
     fi
 done
-# --cuda-graph-max-bs-decode $((PER_RANK_BS * ATTN_TP_SIZE)) \
-#/mnt/share/t00882532/weight/glmx-w4a8
-# --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
-#            --enable-linear-replayssm-spec \
-#            --linear-replayssm-cache-len 16
+
+# --enable-linear-replayssm-spec, --mem-fraction-static 0.75   --enable-linear-replayssm-spec \

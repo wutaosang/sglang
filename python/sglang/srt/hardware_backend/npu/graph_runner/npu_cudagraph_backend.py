@@ -444,12 +444,20 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
         # Two warmups so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
-        for _ in range(2):
-            self._device_module.synchronize()
-            self._tp_group.barrier()
-            forward_fn()
-            if post_warmup_hook is not None:
-                post_warmup_hook()
+        # The capture buffers are zeroed, so warmup batches carry duplicate
+        # req_pool_indices; CSA's compressor host validation would reject them.
+        # Flag the warmup so it treats the batch like a capture (checks skipped).
+        import os as _os
+        _os.environ["SGLANG_CSA_GRAPH_WARMUP"] = "1"
+        try:
+            for _ in range(2):
+                self._device_module.synchronize()
+                self._tp_group.barrier()
+                forward_fn()
+                if post_warmup_hook is not None:
+                    post_warmup_hook()
+        finally:
+            _os.environ.pop("SGLANG_CSA_GRAPH_WARMUP", None)
 
         graph = torch.npu.NPUGraph()
 

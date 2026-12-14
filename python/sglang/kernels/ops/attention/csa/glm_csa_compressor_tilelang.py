@@ -780,7 +780,10 @@ def run(
     # The raw projection is only consumed on the prefill path (the decode /
     # verify raw window is rebuilt from the fp32 ``csa_state`` ring), so emit it
     # there and skip the caller's own ``wkv`` projection.
-    want_main_raw = path != "decode" and graph_n_tokens is None
+    # Graph-safe mode still writes the D=512 raw projection; it only skips
+    # host reads.  build_kernel/launch require kv_raw for the wide build, so
+    # keep want_raw on for every non-decode path, captured or not.
+    want_main_raw = path != "decode"
     main_raw = _run_instance(
         path=path, comp=comp, dim=layer.head_dim,
         state_view=pool.get_csa_state_view(layer.layer_id),

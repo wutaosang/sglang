@@ -776,6 +776,12 @@ class Glm5NextLinearAttention(nn.Module):
                 return cp_sequence_to_interleave_order(
                     output, forward_batch, gathered_rows
                 )
+            pool = getattr(active_megakda_backend(), "state_pool", None)
+            if getattr(pool, "megakda_lazy_pending", None) is not None:
+                raise RuntimeError(
+                    "Cannot fall back from MegaKDA with pending lazy replay. "
+                    "Check MegaKDA eligibility or disable SGLANG_NPU_MEGAKDA_LAZY_REPLAY."
+                )
 
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
@@ -846,7 +852,10 @@ class Glm5NextDecoderLayer(nn.Module):
         )
         self.layer_id = layer_id
         self.is_nextn = is_nextn
-        self.is_linear_attn = config.is_kda_layer(layer_id)
+        # The MTP/NextN slot reuses the draft-local index 0, which is a KDA
+        # layer in the target config. The checkpoint's MTP block is CSA, so the
+        # draft must skip the KDA branch and take the CSA attention.
+        self.is_linear_attn = (not is_nextn) and config.is_kda_layer(layer_id)
         self.is_csa = bool(getattr(config, "is_csa", False))
 
         if self.is_linear_attn:
@@ -931,6 +940,11 @@ class Glm5NextDecoderLayer(nn.Module):
 
         self.attn_identity_res = not bool(getattr(config, "mhc", True))
         self.ffn_identity_res = bool(getattr(config, "mhc_identity_res", False))
+        # Pre-split hc_ffn_fn blocks for the NPU mix_a boundary, filled once after
+        # weights load (see Glm5NextForConditionalGeneration._prepare_ffn_fn_bf16_split).
+        # None until then, and when the layer is not a mixed mHC/iHC FFN.
+        self._hc_ffn_bf16_hi = None
+        self._hc_ffn_bf16_lo = None
         if self.config.mhc:
             hc_mult = config.hc_mult
             mix_hc = (2 + hc_mult) * hc_mult
@@ -1286,8 +1300,21 @@ class Glm5NextDecoderLayer(nn.Module):
         from sglang.srt.layers.fused_mhc_ihc_ops import (
             mix_a_boundary,
             mix_a_unavailable_reason,
+            quant_output_available,
+        )
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            _PENDING_ROUTE_ATTR,
+            _UNSET_PENDING_ROUTE,
+            deep_gemm_unified_enabled,
+            is_deep_gemm_mega_moe_experts_ready,
+            resolve_mega_moe_buffer,
         )
 
+        # A fallback path must never inherit a marker set by an earlier layer.
+        experts = getattr(self.mlp, "experts", None)
+        if experts is not None:
+            experts._mega_moe_x_in_buffer = None
+            setattr(experts, _PENDING_ROUTE_ATTR, _UNSET_PENDING_ROUTE)
         if h_res is None:
             # iHC post path expects a comb matrix; mix_a needs the mHC post's comb.
             return None
@@ -1318,6 +1345,45 @@ class Glm5NextDecoderLayer(nn.Module):
         ):
             return None
         limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        # Fuse the MoE input quantisation into the boundary when the FFN will read
+        # the MegaMoE SymmBuffer: write the normed rows straight into
+        # buffer.x / buffer.x_sf and let forward_deep_gemm_mega_moe skip its own
+        # DynamicMxQuant + two copies.
+        y_fp8 = y_sf = None
+        forward_batch = getattr(self, "_mhc_forward_batch", None)
+        if forward_batch is None:
+            forward_batch = get_forward().forward_batch
+        if experts is not None:
+            if (
+                quant_output_available()
+                and deep_gemm_unified_enabled()
+                and forward_batch is not None
+                and not get_forward().sp_active
+                and is_deep_gemm_mega_moe_experts_ready(experts)
+            ):
+                # The MoE layer resolves its buffer from the same num_tokens and
+                # forward mode; stage into it and hand the route on, so the two
+                # cannot disagree when a POD topology is configured.
+                route, buffer = resolve_mega_moe_buffer(
+                    self.mlp, num_tokens, forward_batch
+                )
+                # Hand the resolved route on even when the buffer cannot hold
+                # the rows, so the launch replays it instead of selecting twice.
+                setattr(experts, _PENDING_ROUTE_ATTR, (num_tokens, route))
+                if (
+                    num_tokens <= buffer.x.shape[0]
+                    and buffer.x.shape[1] == hidden_size
+                    and buffer.x_sf.shape[1] == hidden_size // 64
+                ):
+                    y_fp8 = buffer.x[:num_tokens]
+                    y_sf = buffer.x_sf[:num_tokens]
+        # Pass the per-layer pre-split fn blocks when they exist and are on the
+        # activation's device; otherwise the kernel splits fn itself. Shape is
+        # fixed by presplit_fn_bf16 to what the kernel checks, so no numel test.
+        presplit_ok = (
+            self._hc_ffn_bf16_hi is not None
+            and self._hc_ffn_bf16_hi.device == hidden_states.device
+        )
         y, residual_mid, post_next = mix_a_boundary(
             x=hidden_states,
             residual=residual.reshape(num_tokens, hc_mult, hidden_size),
@@ -1332,7 +1398,15 @@ class Glm5NextDecoderLayer(nn.Module):
             hc_eps=self.config.hc_eps,
             hc_post_mult_value=_MHC_POST_MULT_VALUE,
             soft_clamp_limit=limit,
+            presplit_fn0=self._hc_ffn_bf16_hi if presplit_ok else None,
+            presplit_fn1=self._hc_ffn_bf16_lo if presplit_ok else None,
+            y_fp8=y_fp8,
+            y_sf=y_sf,
         )
+        if y_fp8 is not None:
+            # forward_deep_gemm_mega_moe consumes this marker and uses the rows
+            # already quantised in the SymmBuffer.
+            experts._mega_moe_x_in_buffer = num_tokens
         # residual_mid is [T, hc, H]; downstream expects flattened [T, hc*H].
         # post_next is [T, hc, 1]; MHCState stores h_post and hc_post views it as
         # (T, hc, 1), so the flattened (T, hc) form is the compatible shape.
@@ -1388,6 +1462,10 @@ class Glm5NextDecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor] = None,
         capture_output=None,
     ):
+        # The FFN boundary read below resolves the MegaMoE buffer and needs this
+        # batch; the ForwardFlags contextvar is unset on the graph-runner paths,
+        # so hand it over explicitly (host-side only, no device sync).
+        self._mhc_forward_batch = forward_batch
         hidden_states_orig = residual_access.buffer(hidden_states)
 
         hidden_states = self.attn_boundary.prepare(
@@ -2233,6 +2311,24 @@ class Glm5NextForConditionalGeneration(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        # One per-forward scope: the gate's row masks are built once and shared
+        # by every MoE layer. On NPU the fused gate follows
+        # SGLANG_NPU_ENABLE_MEGA_GATE, so the scope must be entered there too.
+        from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
+
+        with mega_gate_forward_scope(forward_batch):
+            return self._forward_impl(
+                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
+
+    def _forward_impl(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> torch.Tensor:
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
@@ -2274,10 +2370,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if hasattr(self.config, "num_nextn_predict_layers"):
                 num_nextn_layers = self.config.num_nextn_predict_layers
                 assert num_nextn_layers == 1, "Only 1 nextn layer is supported"
-                nextn_layer_id = (
+                nextn_layer_id = getattr(
+                    self.config,
+                    "mtp_layer_id",
                     0
                     if self.config.num_hidden_layers == 1
-                    else self.config.num_hidden_layers
+                    else self.config.num_hidden_layers,
                 )
             else:
                 raise ValueError("num_nextn_predict_layers is not in the config")
@@ -2511,6 +2609,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
+            self._prepare_ffn_fn_bf16_split()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2534,6 +2633,46 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if not is_nextn:
             self._prepare_fused_decode_layers()
+            self._prepare_ffn_fn_bf16_split()
+
+    def _prepare_ffn_fn_bf16_split(self) -> None:
+        """Pre-split each mixed mHC/iHC layer's ``hc_ffn_fn`` for the mix_a boundary.
+
+        The NPU ``fused_mhc_post_ihc_pre_norm`` kernel splits the iHC
+        pre-projection to bf16 hi/lo on every launch when the caller does not
+        supply a pre-split pair. Splitting once here and passing it per call
+        skips that per-call split. Only the first ``2*hc_mult`` rows are read,
+        and weights are static across decode steps, so a single split per layer
+        is valid until the weights change (this runs again after every reload).
+        """
+        # Step 1: bail out cheaply when there is no decoder stack or the kernel
+        # cannot take a pre-split pair (older library, non-NPU build).
+        if self.model is None:
+            return
+        from sglang.srt.layers.fused_mhc_ihc_ops import (
+            presplit_available,
+            presplit_fn_bf16,
+        )
+
+        if not presplit_available():
+            return
+
+        # Step 2: split each layer that actually routes through the mix_a boundary.
+        for layer in self.model.layers:
+            # Only mixed mHC-attn / iHC-ffn layers carry mix_mhc_post_ihc_pre; every
+            # other layer (and a pipeline-missing placeholder) keeps None.
+            layer._hc_ffn_bf16_hi = None
+            layer._hc_ffn_bf16_lo = None
+            if isinstance(layer, PPMissingLayer):
+                continue
+            if not getattr(layer, "ffn_identity_res", False):
+                continue
+            weight = layer.hc_ffn_fn.detach()
+            # Step 3: refuse to cache a split of non-finite weights; the kernel's
+            # in-launch split will then run as before.
+            if not torch.isfinite(weight).all():
+                continue
+            layer._hc_ffn_bf16_hi, layer._hc_ffn_bf16_lo = presplit_fn_bf16(weight)
 
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:
