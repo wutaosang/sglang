@@ -17,11 +17,13 @@ operator is opt-in via ``SGLANG_GLM_CSA_SFA_PREFILL=1``; when the KV cache is
 packed MXFP8 the ``sfa_mx.o`` runtime is the preferred prefill operator,
 otherwise prefill falls back to the eager ``_attend`` path.
 
-Packed-MX prefill (``sfa_mx.o``) is a separate, prefill-only runtime.  The
-framework-owned wrapper lives in :mod:`.glm_csa_sfa_mxfp8` (a sibling module in
-this package); this adapter only converts the
-framework's padded 3-D window into the operator's flat 2-D ``[T_kv, 528]`` form
-at the call boundary.  Decode keeps using the existing decode operator.
+Packed-MX prefill (``sfa_mx.o``) is the prefill runtime for an MXFP8-packed
+compressed cache.  The framework-owned wrapper lives in
+:mod:`.glm_csa_sfa_mxfp8` (a sibling module in this package); this adapter only
+converts the framework's padded 3-D window into the operator's flat 2-D form at
+the call boundary.  The only supported layout is **bf16 raw window + MXFP8
+(``uint8``) comp cache**: the raw ``kv_ring`` is never packed, and the packed
+comp rows are handed to the operator unconverted (no dequantization).
 """
 
 from __future__ import annotations
@@ -207,12 +209,13 @@ def _opentile_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
 def _native_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
                      blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
                      decode=False):
-    """torch-native entry: pick bf16 or MXFP8 by the KV dtype.
+    """torch-native entry: pick bf16 or MXFP8 by the comp-cache dtype.
 
     ``comp_cache.dtype == uint8`` means the pool stored packed MXFP8 rows; any
-    other dtype is the bf16 path.  This mirrors the pool's dtype-as-contract
-    dispatch, so callers pass the tensors unchanged.  ``decode`` is forwarded
-    so the loaded ops can serve the two modes with different kernels.
+    other dtype is the bf16 path.  The raw window is bf16 either way.  This
+    mirrors the pool's dtype-as-contract dispatch, so callers pass the tensors
+    unchanged.  ``decode`` is forwarded so the loaded ops can serve the two
+    modes with different kernels.
     """
     if comp_cache.dtype == torch.uint8:
         if _NATIVE_MXFP8 is None:
@@ -240,14 +243,19 @@ def _native_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
 def _prefill_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
                             blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
                             decode=False, cache=None, raw_idx_global=False):
-    """Packed-MX prefill entry: flatten the 3-D window and globalize raw_idx.
+    """MXFP8 prefill entry: flatten the 3-D window and globalize raw_idx.
 
-    ``run_sfa`` builds one padded ``[batch, raw_width, 528]`` window per layer,
-    while the operator takes the flat 2-D form with global row ids.  The
-    conversion is a zero-copy ``reshape`` plus an index shift by the request
-    base; ``-1`` padding is preserved.  When ``update_prefill`` already built
-    the global ``sfa_raw_idx_flat`` (``raw_idx_global``) the shift is skipped.
-    This path is prefill-only: decode keeps using the existing decode operator.
+    The operator's contract is **bf16 raw window + MXFP8-packed comp cache**
+    (``uint8`` rows of ``528`` bytes).  ``run_sfa`` builds one padded
+    ``[batch, raw_width, D]`` bf16 window per layer, while the operator takes the
+    flat 2-D form with global row ids, so this is a zero-copy ``reshape`` plus an
+    index shift by the request base; ``-1`` padding is preserved.  When
+    ``update_prefill`` already built the global ``sfa_raw_idx_flat``
+    (``raw_idx_global``) the shift is skipped.
+
+    The raw window is bf16 even though the comp cache is packed: only the
+    compressed *cache* is MXFP8 (see ``_raw_ring`` / ``write_raw_kv_ring``).
+    This path is prefill-only: decode uses the decode operator.
     """
     if not _mxfp8_prefill_available():
         raise RuntimeError(
@@ -259,11 +267,16 @@ def _prefill_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
         )
     if decode:
         raise RuntimeError("packed-MX prefill SFA cannot serve decode")
-    # if raw_window.dtype != torch.uint8 or comp_cache.dtype != torch.uint8:
-    #     raise RuntimeError(
-    #         "packed-MX prefill SFA requires uint8 packed KV "
-    #         f"(got raw={raw_window.dtype}, comp={comp_cache.dtype})"
-    #     )
+    if raw_window.dtype != torch.bfloat16:
+        raise RuntimeError(
+            "packed-MX prefill SFA needs a bf16 raw window (the comp cache is "
+            f"the packed side); got raw={raw_window.dtype}"
+        )
+    if comp_cache.dtype != torch.uint8:
+        raise RuntimeError(
+            "packed-MX prefill SFA needs a uint8 packed comp cache; "
+            f"got comp={comp_cache.dtype}"
+        )
     if raw_window.dim() == 3:
         batch, raw_width, row_width = raw_window.shape
         raw_window = raw_window.reshape(batch * raw_width, row_width)
@@ -283,12 +296,13 @@ def _prefill_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
 def _decode_mxfp8_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
                            blk_table, raw_idx, comp_idx, softmax_scale, attn_sink,
                            decode=True):
-    """Packed-MX decode entry: pass the framework tensors straight through.
+    """MXFP8 decode entry: pass the framework tensors straight through.
 
-    The operator already takes the padded 3-D window ``[T, W, 528]``, the
-    per-token block table and request-local ``raw_idx``, which is exactly what
-    the graph path and ``run_sfa`` build.  ``decode`` is accepted only so the
-    generic dispatcher can share one signature; the operator has no such kwarg.
+    The operator takes the padded 3-D bf16 window ``[T, W, D]``, the packed
+    ``uint8`` comp cache, the per-token block table and request-local
+    ``raw_idx``, which is exactly what the graph path and ``run_sfa`` build.
+    ``decode`` is accepted only so the generic dispatcher can share one
+    signature; the operator has no such kwarg.
     """
     if not decode:
         raise RuntimeError("packed-MX decode SFA cannot serve prefill")
@@ -487,8 +501,9 @@ def run_sfa(
                        same flat slab to every request (decode: the ring;
                        prefill: ``[chunk ; ring]``), so it is copied into each
                        batch row unchanged; all slabs must share one height.
-    ``comp_cache``:    ``[num_blocks, 1, 1, D]`` bf16, the pool's
-                       ``comp_cache_view``.
+    ``comp_cache``:    ``[num_blocks, 1, 1, D]`` bf16, or ``[.., D + D/mx_block]``
+                       ``uint8`` when ``--kv-cache-dtype mxfp8`` -- the pool's
+                       ``comp_cache_view`` passed through unchanged.
     ``block_tables``:  one ``[nblk_i]`` int tensor per request, each entry the
                        compressed block id (``block_end_slot // ratio``).
     ``raw_indices``:   one ``[L_i, raw_topk]`` int tensor per request, rows into
@@ -501,6 +516,12 @@ def run_sfa(
                        prefill operator (variable-length rows).
     """
     impl = _sfa_impl()
+    # Single supported layout: the raw window is **bf16** ``[..., D]`` rows and
+    # the compressed cache is the pool's encoding (bf16, or ``uint8`` packed
+    # when ``--kv-cache-dtype mxfp8``).  Only the compressed cache is packed;
+    # the raw window never is (see ``_raw_ring`` / ``write_raw_kv_ring``).  The
+    # operators consume whichever comp encoding they are given -- the packed-MX
+    # runtime takes ``uint8`` rows directly, so nothing is dequantized here.
     # Packed-MX prefill has its own runtime (prefill-only).  Decode stays on the
     # existing decode operator, so this branch is gated on ``not decode``.
     packed_prefill = (
@@ -536,9 +557,8 @@ def run_sfa(
         op = _native_dispatch
         pass_decode = True
     elif impl == "opentile" and decode and comp_cache.dtype == torch.uint8:
-        # Packed MXFP8 KV (decode only): the bf16 OpenTileAgent op cannot read
-        # it; use the MXFP8 fused op (adapted to the sglang call convention).
-        # The prefill op takes bf16 rows and keeps its own path.
+        # Packed MXFP8 KV (decode only): use the MXFP8 fused op (adapted to the
+        # sglang call convention).  The prefill op keeps its own path.
         op = _opentile_mxfp8_dispatch
         pass_decode = True
     else:
@@ -577,16 +597,10 @@ def run_sfa(
     # into its row (equal slabs land identical, which is exactly right).
     slab_rows = max((t.shape[0] for t in raw_windows), default=0)
     slab_rows = max(slab_rows, 1)
-    # The raw window keeps whatever row width the caller hands in: ``head_dim``
-    # bf16 for the unquantized path, or a packed ``uint8`` row (head_dim +
-    # head_dim/mx_block) under MXFP8.  Allocate in the caller's dtype/width so
-    # the operator receives packed rows unchanged.
-    if raw_windows:
-        raw_row_dtype = raw_windows[0].dtype
-        raw_row_width = raw_windows[0].shape[-1]
-    else:
-        raw_row_dtype = q.dtype
-        raw_row_width = head_dim
+    # The raw window is always bf16 ``head_dim`` rows: neither the compressor
+    # ring nor the SFA pack it, even when the compressed *cache* is MXFP8.
+    raw_row_dtype = torch.bfloat16
+    raw_row_width = head_dim
     # Reuse the caller's per-forward scratch buffers when given: the batch /
     # window shape is layer independent, so every CSA layer would otherwise
     # allocate and zero the same two tensors again.  Padding rows are never
@@ -601,10 +615,7 @@ def run_sfa(
                 raw_shape, dtype=raw_row_dtype, device=device
             )
             bufs[raw_key] = raw_window
-        elif not packed_prefill:
-            # The packed-MX prefill op only reads rows named by ``raw_idx``
-            # (written for this layer) and treats ``-1`` lanes as invalid, so
-            # stale padding rows can never be read.  Skip the per-layer memset.
+        else:
             raw_window.zero_()
     else:
         raw_window = torch.zeros(
@@ -636,9 +647,9 @@ def run_sfa(
                     blk_shape, dtype=torch.int32, device=device
                 )
                 bufs[blk_key] = blk_table
-            elif not packed_prefill:
+            else:
                 # Padded block ids are never referenced (``comp_idx`` stays
-                # below ``nblk``), so the packed-MX prefill path can reuse it.
+                # below ``nblk``), so the same buffer can be reused.
                 blk_table.zero_()
         else:
             blk_table = torch.zeros(
@@ -661,15 +672,46 @@ def run_sfa(
     # The caller (``GlmCsaMetadata.update_prefill``) already built these once
     # per forward; rebuilding them here costs a synchronous host->device copy
     # per CSA layer (the trace's 40 ms ``aclrtSynchronizeStream``).
+    #
+    # That prebuilt path only exists for *prefill* (``update_prefill``); decode
+    # and target-verify build their metadata in ``GlmCsaMetadata.update``, which
+    # has no ``sfa_lens_t``, so they land here on every CSA layer.  A
+    # ``torch.tensor(list(lens))`` is a host->device copy, which ACL rejects
+    # inside a captured graph (``aclrtMemcpy`` 107030 / "operation not permitted
+    # when a stream is capturing"), and the decode / verify graph is captured
+    # around the model forward.  Those two modes carry one fixed row count per
+    # entry (1 for decode, ``dn`` for target-verify), so build it from a
+    # constant instead -- no host->device transfer.
     if lens_t is None:
-        lens_t = torch.tensor(list(lens), dtype=torch.int32, device=device)
+        if decode and len(set(lens)) <= 1:
+            lens_t = torch.full(
+                (batch,),
+                int(lens[0]) if batch else 1,
+                dtype=torch.int32,
+                device=device,
+            )
+        else:
+            lens_t = torch.tensor(list(lens), dtype=torch.int32, device=device)
     if cu_seqlens is None:
         cu_seqlens = torch.zeros(batch + 1, dtype=torch.int32, device=device)
         cu_seqlens[1:] = torch.cumsum(lens_t, dim=0)
     if req_indices is None:
-        req_indices = torch.repeat_interleave(
-            torch.arange(batch, dtype=torch.int32, device=device), lens_t
-        )
+        # A tensor ``repeats`` makes ``repeat_interleave`` size its output from a
+        # device value, which torch_npu reads back with ``LocalScalarDenseNpu``
+        # (a synchronising sync ACL rejects mid-capture: 107027 "stream is
+        # captured").  Decode / target-verify carry one uniform row count, so use
+        # the scalar form -- its output shape is host-computable and it stays
+        # capture-safe.  Prefill's ragged counts keep the tensor form (never
+        # captured).
+        if decode and len(set(lens)) <= 1:
+            req_indices = torch.repeat_interleave(
+                torch.arange(batch, dtype=torch.int32, device=device),
+                int(lens[0]) if batch else 1,
+            )
+        else:
+            req_indices = torch.repeat_interleave(
+                torch.arange(batch, dtype=torch.int32, device=device), lens_t
+            )
 
     # ``decode`` rides along as a keyword only for the dispatch wrappers, which
     # use it to tell the two callers apart from the arguments alone (after the
@@ -768,8 +810,9 @@ def _opentile_decode_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache
                               decode=False):
     """Decode-side opentile dispatch: MXFP8 fused op for packed KV, else bf16.
 
-    The graph path selects the operator once but the KV dtype is only known at
-    call time, so this wrapper picks the implementation per call.
+    The graph path selects the operator once but the comp-cache dtype is only
+    known at call time, so this wrapper picks the implementation per call.  The
+    raw window is bf16 in both cases.
     """
     if comp_cache.dtype == torch.uint8:
         return _opentile_mxfp8_dispatch(
@@ -791,10 +834,11 @@ def _decode_dispatch(q, cu_seqlens, req_indices, raw_window, comp_cache,
                      decode=True):
     """Dtype-aware decode entry used by the graph path.
 
-    Packed MXFP8 KV goes to the framework-owned ``sfa_decode.o`` runtime; a
-    bf16 KV cache keeps the selected legacy implementation (torch-native or
-    opentile).  ``decode`` is forwarded only to the implementations that take
-    it; the packed-MX operator has no such kwarg.
+    A packed ``uint8`` comp cache goes to the framework-owned ``sfa_decode.o``
+    runtime; a bf16 comp cache keeps the selected legacy implementation
+    (torch-native or opentile).  The raw window is bf16 in both cases, so no
+    dequantization happens here.  ``decode`` is forwarded only to the
+    implementations that take it; the packed-MX operator has no such kwarg.
     """
     if comp_cache.dtype == torch.uint8 and _mxfp8_decode_enabled():
         return _decode_mxfp8_dispatch(
@@ -818,9 +862,10 @@ def sfa_decode_op():
     The graph-safe decode path calls this directly with pre-assembled batched
     tensors, bypassing :func:`run_sfa`'s per-request python padding loop.
     Returns the torch-native dispatcher under ``SGLANG_GLM_CSA_SFA_IMPL=native``;
-    under ``opentile`` it returns a dtype-aware dispatcher that routes packed
-    MXFP8 KV to the fused MXFP8 op.  When the framework-owned packed-MX decode
-    runtime is configured it is preferred for uint8 KV.
+    under ``opentile`` it returns a dtype-aware dispatcher that routes a packed
+    MXFP8 comp cache to the fused MXFP8 op.  When the framework-owned packed-MX
+    decode runtime is configured it is preferred for uint8 comp KV.  The raw
+    window is bf16 in every case.
     """
     impl = _sfa_impl()
     if impl == "eager":
