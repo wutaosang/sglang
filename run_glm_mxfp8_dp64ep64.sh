@@ -78,6 +78,9 @@ export SGLANG_NPU_MEGAKDA_BACKEND=cce
 # Shared drop of the uploaded megakda_fp8_v8 object; adjust to the real upload path.
 # export MEGAKDA_OBJ_PATH=/mnt/share/f00932606/GLM/megakda_fp8_v8/megakda.o
 
+# replayssm, --max-mamba-cache-size xxx, --enable-linear-replayssm-spec \
+export SGLANG_NPU_MEGAKDA_LAZY_REPLAY=1
+
 export SGLANG_DEEPGEMM_PATH=/mnt/share/chenxu/codes/hangzhou/DeepGEMM-Ascend
 export DG_JIT_CACHE_DIR="${SGLANG_DEEPGEMM_PATH}/.jit"
 export SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY=/mnt/share/chenxu/codes/hangzhou/deepgemm-megagate-pr2/pod-ep64-topology.json
@@ -117,9 +120,10 @@ for i in "${!NODE_IPS[@]}"; do
             --page-size 256 \
             --tokenizer-worker-num 16 \
             --max-mamba-cache-size 5888 \
+            --enable-linear-replayssm-spec \
             --mamba-ssm-dtype bfloat16 2>&1 | tee run_glmx_node${i}.log
 
     fi
 done
 
-# --enable-linear-replayssm-spec, --mem-fraction-static 0.75
+# --enable-linear-replayssm-spec, --mem-fraction-static 0.75   --enable-linear-replayssm-spec \
