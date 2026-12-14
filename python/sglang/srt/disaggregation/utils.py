@@ -228,13 +228,29 @@ def poll_and_all_reduce_transfer_release_pp(
     )
 
 
+def _has_dsa_nextn_draft(hf_config) -> bool:
+    """True for a target model whose NEXTN draft is DSA (GLM-CSA -> GLM-5 NextN)."""
+    archs = (
+        hf_config.get("architectures")
+        if isinstance(hf_config, dict)
+        else getattr(hf_config, "architectures", None)
+    )
+    arch = archs[0] if archs else None
+    index_topk = (
+        hf_config.get("index_topk")
+        if isinstance(hf_config, dict)
+        else getattr(hf_config, "index_topk", None)
+    )
+    return arch == "GlmCsaForConditionalGeneration" and index_topk is not None
+
+
 def get_dsa_seed_metadata_dim(hf_config) -> int:
     """Return the model-defined PD seed width, independent of local spec mode."""
     if not getattr(hf_config, "index_share_for_mtp_iteration", False):
         return 0
     # QSA models reuse the same flag for their draft-side index sharing but
     # carry no DSA seed metadata over PD.
-    if not is_deepseek_dsa(hf_config):
+    if not is_deepseek_dsa(hf_config) and not _has_dsa_nextn_draft(hf_config):
         return 0
     return get_dsa_mtp_topk_width(hf_config)
 
@@ -1809,11 +1825,21 @@ def append_state_component(
     kv_args.state_layer_ids.append(layer_ids or [])
 
 
-def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
-    if getattr(pool, "use_dsa", False):
+def get_dsa_tail_state_indices(
+    pool, req_pool_idx: int, seq_len: int, draft_pool=None
+) -> List[int]:
+    if getattr(pool, "use_dsa", False) and hasattr(pool, "full_kv_pool"):
         pool = pool.full_kv_pool
-    if not pool.kpool_use_compress:
-        return []
+    if not getattr(pool, "kpool_use_compress", False):
+        if (
+            draft_pool is not None
+            and getattr(draft_pool, "use_dsa", False)
+            and hasattr(draft_pool, "full_kv_pool")
+        ):
+            draft_pool = draft_pool.full_kv_pool
+        if draft_pool is None or not getattr(draft_pool, "kpool_use_compress", False):
+            return []
+        pool = draft_pool
 
     pool_size = int(pool.index_kpool)
     tail_size = pool_size + int(getattr(pool, "tail_extra_slots", 0))

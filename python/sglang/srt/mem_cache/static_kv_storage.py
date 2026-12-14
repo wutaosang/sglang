@@ -938,6 +938,7 @@ def _static_state_entries(
         MHATokenToKVPool,
         MHATokenToKVPoolMXFP8,
         MiniMaxSparseKVPool,
+        MLATokenToKVPool,
     )
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
@@ -1202,12 +1203,6 @@ def _static_state_entries(
                 # raw_state) ride in StateType.MAMBA via CsaRingPool on the
                 # state pool; here we register the two block-compressed caches
                 # by token page, listing each CSA layer by global id.
-                if draft_token_to_kv_pool is not None:
-                    raise NotImplementedError(
-                        "PD disaggregation does not support GLM-CSA with a "
-                        "draft model yet: the draft layer's caches have no "
-                        "transfer entries."
-                    )
                 csa_layer_ids = token_to_kv_pool.get_csa_state_layer_ids()
                 for state_type, buf_infos in (
                     (
@@ -1220,6 +1215,48 @@ def _static_state_entries(
                     ),
                 ):
                     add(state_type, *buf_infos(), layer_ids=csa_layer_ids)
+                if draft_token_to_kv_pool is not None:
+                    # GLM-CSA's NEXTN draft (Glm5NextForConditionalGenerationNextN)
+                    # uses an MLA/DSA draft pool with no CSA caches or KDA state:
+                    # - DSATokenToKVPool registers its latent KV in main KV and
+                    #   its indexer cache (plus optional kpool tail) as state.
+                    # - NPUMLATokenToKVPool registers its latent KV and indexer
+                    #   buffers in main KV via get_contiguous_buf_infos().
+                    # - Plain MLATokenToKVPool registers its latent KV in main KV
+                    #   with no extra state entries.
+                    if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                        draft_ptrs, draft_lens, draft_item_lens = (
+                            draft_token_to_kv_pool.get_state_buf_infos()
+                        )
+                        add(StateType.DSA, draft_ptrs, draft_lens, draft_item_lens)
+                        tail_ptrs, tail_lens, tail_item_lens = (
+                            draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                        )
+                        if tail_ptrs:
+                            add(
+                                StateType.DSA_TAIL,
+                                tail_ptrs,
+                                tail_lens,
+                                tail_item_lens,
+                            )
+                    elif isinstance(draft_token_to_kv_pool, NPUMLATokenToKVPool):
+                        if getattr(draft_token_to_kv_pool, "kpool_use_compress", False):
+                            tail_ptrs, tail_lens, tail_item_lens = (
+                                draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                            )
+                            if tail_ptrs:
+                                add(
+                                    StateType.DSA_TAIL,
+                                    tail_ptrs,
+                                    tail_lens,
+                                    tail_item_lens,
+                                )
+                    elif not isinstance(draft_token_to_kv_pool, MLATokenToKVPool):
+                        raise NotImplementedError(
+                            "PD disaggregation for GLM-CSA supports MLA/DSA draft "
+                            "pools (EAGLE/NEXTN), got "
+                            f"{type(draft_token_to_kv_pool).__name__}."
+                        )
         elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
             tail_ptrs, tail_lens, tail_item_lens = [], [], []
             if isinstance(token_to_kv_pool, DSATokenToKVPool):

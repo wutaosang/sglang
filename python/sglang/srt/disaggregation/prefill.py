@@ -2176,6 +2176,7 @@ class SchedulerDisaggregationPrefillMixin:
                     self.token_to_kv_pool_allocator.get_kvcache(),
                     req.kv.req_pool_idx,
                     seq_len,
+                    draft_pool=self.disagg_prefill_bootstrap_queue.draft_token_to_kv_pool,
                 )
 
             def _qsa_pending_payload():

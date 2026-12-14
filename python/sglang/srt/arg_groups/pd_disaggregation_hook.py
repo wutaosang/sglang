@@ -255,10 +255,14 @@ def _validate_glm_csa_pd(server_args: ServerArgs) -> None:
     unsupported = []
     if cfg.dcp_size > 1:
         unsupported.append(f"decode context parallelism (--dcp-size {cfg.dcp_size})")
-    if cfg.speculative_algorithm is not None:
+    if (
+        cfg.speculative_algorithm is not None
+        and cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN")
+    ):
         unsupported.append(
             "speculative decoding "
-            f"(--speculative-algorithm {cfg.speculative_algorithm})"
+            f"(--speculative-algorithm {cfg.speculative_algorithm}; "
+            "only EAGLE/NEXTN is supported)"
         )
     if cfg.disaggregation_enable_kv_checksum:
         unsupported.append(

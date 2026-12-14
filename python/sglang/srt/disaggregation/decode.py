@@ -2228,6 +2228,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.token_to_kv_pool,
                 decode_req.req.kv.req_pool_idx,
                 seq_len,
+                draft_pool=self.draft_token_to_kv_pool,
             )
 
         def _qsa_pending_payload():
