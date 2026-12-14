@@ -1225,6 +1225,26 @@ class MambaPool:
             # IS_KDA path + the g_cache layout). Read by the backend metadata to
             # decide the per-K (KDA) vs scalar (GDN) flush/advance handling.
             self.replayssm_is_kda = bool(_replayssm_on and cache_params.is_kda)
+            self.megakda_lazy_pending = None
+            if (
+                _is_npu
+                and self.replayssm_spec_fold
+                and os.getenv("SGLANG_NPU_MEGAKDA_LAZY_REPLAY") == "1"
+            ):
+                if (
+                    self.replayssm_request_ring
+                    or not get_exec().mamba.enable_mamba_extra_buffer
+                    or speculative_eagle_topk != 1
+                    or speculative_num_draft_tokens != 6
+                ):
+                    raise ValueError(
+                        "MegaKDA lazy replay requires extra_buffer, state-slot "
+                        "rings, topk=1 and six verify tokens"
+                    )
+                # One extra sink beyond the pool's own padding slot.
+                self.megakda_lazy_pending = torch.zeros(
+                    size + 2, dtype=torch.int32, device=device
+                )
             # Decode ReplaySSM remains keyed by persistent mamba slots.
             self.replayssm_write_pos = (
                 torch.zeros((size + 1,), dtype=torch.int32, device=device)
@@ -1341,6 +1361,8 @@ class MambaPool:
 
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        if self.megakda_lazy_pending is not None:
+            self.megakda_lazy_pending.index_fill_(0, indices.long(), 0)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
@@ -1390,6 +1412,10 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        if self.megakda_lazy_pending is not None:
+            if self.debug_memory_pool:
+                assert not self.megakda_lazy_pending[src_indices.long()].any().item()
+            self.megakda_lazy_pending.index_fill_(0, dst_indices.long(), 0)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]

@@ -199,6 +199,10 @@ class StateStorage:
 
     @property
     def tracks_decode_state(self) -> bool:
+        # Deferred working states cannot be donated. Keep the last completed
+        # prefill position and its ping-pong slot until request release.
+        if getattr(self.pool, "megakda_lazy_pending", None) is not None:
+            return False
         return self.own_state is None or self.own_state.tracks_decode_state
 
     @property
