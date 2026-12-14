@@ -923,6 +923,8 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
         return
     if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
         batch.mamba_track_indices = batch.mamba_track_mask = None
+        batch.mamba_track_seqlens = batch.mamba_prefill_track_mask_cpu = None
+        batch.mamba_track_seqlens_cpu = None
         return
     track_positions = None
     if get_exec().mamba.enable_mamba_extra_buffer_lazy:
@@ -1036,6 +1038,15 @@ def commit_mamba_states_after_verify(
 
     mamba_pool = model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
     bs = accept_lens.shape[0]
+    if getattr(mamba_pool, "megakda_lazy_pending", None) is not None:
+        from sglang.srt.hardware_backend.npu.attention.megakda_lazy import commit
+
+        # Linear NEXTN only. No step lookup, tracking or standalone fold.
+        if state_slots is None:
+            state_slots = model_runner.attn_backend.forward_state_slots(bs, None)
+        commit(mamba_pool, state_slots.working[:bs], accept_lens)
+        return
+
     src_indices_raw = (
         batch.req_pool_indices[:bs] if pp_spec_stable_rows_enabled() else None
     )

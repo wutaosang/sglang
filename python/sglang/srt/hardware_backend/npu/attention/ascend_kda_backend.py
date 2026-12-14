@@ -842,6 +842,17 @@ class AscendKDAHybridLinearAttnBackend:
                 if intermediate_state_cache is None and getattr(
                     mamba_caches, "replayssm_rawv", None
                 ) is not None:
+                    pool = self.linear_attn_backend.state_pool
+                    if getattr(pool, "megakda_lazy_pending", None) is not None:
+                        from .megakda_lazy import commit
+
+                        commit(
+                            pool,
+                            state_indices_tensor,
+                            last_correct_step_indices,
+                            from_step=True,
+                        )
+                        return
                     # Fused lazy ReplaySSM: the verify launch already wrote the
                     # committed state and the ring, so there is no snapshot to
                     # gather and no fold to run. Record the length only.

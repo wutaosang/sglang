@@ -1,7 +1,7 @@
 """Opt-in TP8 MegaKDA verify adapter for GLM5 Next.
 
 Preserves two-level BF16 gate projection and writes existing speculative scratch;
-central Hybrid commit remains the only writer of persistent recurrent state.
+lazy ReplaySSM advances the working checkpoint inside the next verify.
 Private padded pools isolate dummy requests and Conv's reserved slot zero.
 All per-forward buffers are preallocated per static shape and reused in place,
 so the path is safe inside the decode CUDA graph. LoRA and row-parallel
@@ -1065,8 +1065,11 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     conv_len = conv_states.shape[1]
     # ReplaySSM sizes the ring from the pool, not from a snapshot grid.
     steps = seq_len if replayssm is not None else intermediate.shape[1]
+    pending = getattr(getattr(backend, "state_pool", None), "megakda_lazy_pending", None)
+    # Linear layers execute in order on the same stream. Share staging and
+    # gather pending counts once per forward, including during graph capture.
     scratch = _verify_scratch(
-        layer,
+        backend if pending is not None else layer,
         padded_batch,
         seq_len,
         steps,
@@ -1090,13 +1093,28 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     # looked at -- and that is what removes the Sub/Greater/SelectV2/Fill/
     # ClipByValue/BroadcastTo chain that used to run ahead of each launch.
     conv_indices = scratch["conv_indices"]
-    conv_indices[:batch_size] = cache_indices
+    if pending is None:
+        conv_indices[:batch_size] = cache_indices
     ssm_indices = scratch["ssm_indices"]
     seq_lens = scratch["seq_lens"]
     # Snapshot-All replays nothing, so a constant works. ReplaySSM needs each
     # request's previous-round accept count, published by the commit hook.
     accepted = scratch["accepted"] if replayssm is None else scratch["pending_accepted"]
-    if replayssm is not None:
+    conv_accepted = accepted
+    if pending is not None:
+        from .megakda_lazy import prepare_verify
+
+        if replayssm is None or len(weights) != 1 or seq_len != 6 or conv_states.shape[1] != 8:
+            raise RuntimeError("Lazy MegaKDA requires single-group ReplaySSM and S=6")
+        conv_accepted = seq_lens
+        # State-scoped rings use the same physical index for SSM and Conv.
+        ssm_indices = conv_indices
+        if backend.state_layer_indices[layer.layer_id] == 0:
+            prepare_verify(
+                pending, cache_indices, query_start_loc, conv_indices,
+                accepted, conv_accepted,
+            )
+    elif replayssm is not None:
         hooks = active_replayssm_hooks()
         pending_accept = None if hooks is None else hooks.megakda_pending_accept
         if pending_accept is None:
@@ -1123,7 +1141,8 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     # the mamba slot map -- feeding it the latter indexes one pool with the
     # other's slot numbers and walks off the end on device.
     ssm_slots = scratch_indices if scratch_indices is not None else cache_indices
-    ssm_indices[:batch_size] = ssm_slots
+    if pending is None:
+        ssm_indices[:batch_size] = ssm_slots
     head0 = 0
     for bundle in weights:
         n = int(bundle.n_heads)
@@ -1131,7 +1150,7 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
         head1 = head0 + n
         # Private pools prevent padded requests and the reserved Conv slot 0
         # from aliasing real SGLang requests (where request slot 0 is valid).
-        g = _verify_group_scratch(
+        g = None if pending is not None else _verify_group_scratch(
             scratch,
             n,
             head0,
@@ -1146,7 +1165,6 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
             cache.temporal.dtype,
             device,
         )
-        conv_cols = g["conv_cols"]
         if single_group:
             # One group spans every head, so the column map is the whole width:
             # the kernel can address the real conv pool directly and no private
@@ -1167,6 +1185,7 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
             # A split head count still needs a private pool: the kernel treats
             # `conv_state` rows as whole 3P-wide vectors, and one layer's conv
             # columns for a single group are not adjacent in the real pool.
+            conv_cols = g["conv_cols"]
             conv_src = g["conv_src"][:batch_size]
             torch.index_select(
                 conv_states[: batch_size], 2, conv_cols, out=conv_src
@@ -1203,7 +1222,9 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
             # Snapshot-All hands the 5D snapshot block straight over; ReplaySSM
             # keeps its own single committed pool.
             recurrent_state=(
-                g["state_pool"] if replayssm is not None else interm_pool
+                cache.temporal if pending is not None else (
+                    g["state_pool"] if replayssm is not None else interm_pool
+                )
             ),
             conv_state_indices=conv_indices,
             ssm_state_indices=ssm_indices,
@@ -1212,7 +1233,7 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
             # length -- a constant across the whole run -- would make every round
             # read the same fixed slot regardless of what the previous round
             # actually accepted.
-            conv_num_accepted_tokens=accepted,
+            conv_num_accepted_tokens=conv_accepted,
             num_accepted_tokens=accepted,
             A_log=bundle.a_log,
             dt_bias=bundle.dt_bias,

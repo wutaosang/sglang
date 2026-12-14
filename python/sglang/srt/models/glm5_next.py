@@ -776,6 +776,12 @@ class Glm5NextLinearAttention(nn.Module):
                 return cp_sequence_to_interleave_order(
                     output, forward_batch, gathered_rows
                 )
+            pool = getattr(active_megakda_backend(), "state_pool", None)
+            if getattr(pool, "megakda_lazy_pending", None) is not None:
+                raise RuntimeError(
+                    "Cannot fall back from MegaKDA with pending lazy replay. "
+                    "Check MegaKDA eligibility or disable SGLANG_NPU_MEGAKDA_LAZY_REPLAY."
+                )
 
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
