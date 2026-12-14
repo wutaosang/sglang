@@ -2,6 +2,7 @@ import base64
 import functools
 import json
 import os
+import sys
 import warnings
 from contextlib import contextmanager
 from enum import IntEnum
@@ -334,6 +335,9 @@ class Envs:
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
+    # Opt in to the backend-neutral vocab-shard verify path (local int64 key +
+    # small all-gather) on NPU, without enabling the NV-only megakernel path.
+    SGLANG_ENABLE_SHARDED_VERIFY_NPU = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
 
@@ -1391,6 +1395,9 @@ class Envs:
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
+    # Give the LM head its own TP communication group of this width instead of
+    # reusing the model TP group. 1 disables it (the LM head follows tp_group).
+    SGLANG_LM_HEAD_TP = EnvInt(1)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
@@ -1421,6 +1428,8 @@ class Envs:
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)
     SGLANG_ZBAL_LOCAL_MEM_SIZE = EnvInt(0)
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
+    # MoE layers (MTP/nextn included) sizing the FuseEP pool (--moe-a2a-backend zbal_fuseep); 0 = fail fast.
+    SGLANG_ZBAL_DFC_MOE_LAYERS = EnvInt(0)
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
 
@@ -1799,6 +1808,19 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Ascend: route the decode and target-verify batches through DeepGEMM-Ascend's fused gate
+    # (the GLM model types) instead of the regular router. Off while the kernel is developed.
+    SGLANG_NPU_ENABLE_MEGA_GATE = EnvBool(False)
+    # Ascend: opt-in POD/URMA Combine for Decode. The JSON carries the EP rank
+    # topology and the per-EP row-count policy; see
+    # 3rdparty/ascend/deepgemm/README.md. Unset keeps the MTE Combine.
+    SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY = EnvJSON(None)
+    # Ascend: zero delegates the MegaMoE launch size to the DeepGEMM provider.
+    SGLANG_NPU_DEEPGEMM_MEGA_MOE_NUM_AI_CORES = EnvInt(0)
+    # A DeepGEMM build that is not the installed one, for development: the directory holding
+    # its deep_gemm package (what `pip install --target` fills). SGLang puts it first on
+    # sys.path, see select_deep_gemm_build().
+    SGLANG_DEEPGEMM_PATH = EnvStr(None)
 
     # ===================================================================
     # Top-k kernels
@@ -3055,6 +3077,33 @@ def redirect_third_party_caches():
     """
     for key, value in third_party_cache_defaults().items():
         os.environ.setdefault(key, value)
+
+
+def select_deep_gemm_build():
+    """Make the DeepGEMM build of SGLANG_DEEPGEMM_PATH the one ``import deep_gemm`` finds:
+    its directory goes first on sys.path, ahead of the installed package.
+
+    Called when sglang is imported, so that the build is in place before any sglang
+    module imports deep_gemm. Nothing happens unless the variable is set. A directory
+    without a deep_gemm package, or a deep_gemm that was imported from elsewhere before
+    sglang, raises here, at start-up, rather than at the first kernel.
+    """
+    path = envs.SGLANG_DEEPGEMM_PATH.get()
+    if not path:
+        return
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(os.path.join(path, "deep_gemm")):
+        raise FileNotFoundError(
+            f"{envs.SGLANG_DEEPGEMM_PATH.name} is {path}, which holds no deep_gemm package"
+        )
+    if sys.path[0] != path:
+        sys.path.insert(0, path)
+    loaded = sys.modules.get("deep_gemm")
+    if loaded is not None and not str(loaded.__file__).startswith(path + os.sep):
+        raise RuntimeError(
+            f"deep_gemm was imported from {loaded.__file__} before sglang, so the build of "
+            f"{envs.SGLANG_DEEPGEMM_PATH.name} ({path}) is not the one in use"
+        )
 
 
 _handle_deprecated_envs()

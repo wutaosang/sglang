@@ -181,6 +181,27 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
+def _track_csa_rings_after_replay(forward_batch: ForwardBatch) -> None:
+    """Publish GLM-CSA's ring checkpoints for a forward that ran as a replay.
+
+    A CSA ring is a slot sibling of the state pool, which the Mamba checkpoint
+    kernels do not write.  During an extend the backend copies it itself; during
+    a decode it cannot, because the forward is a captured graph, so the snapshot
+    is taken here instead.  A no-op for every other model (and for a decode with
+    nothing to track, the common case).
+    """
+    track = getattr(forward_batch, "mamba_track_indices", None)
+    if track is None or track.numel() == 0:
+        return
+    from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    pool = get_token_to_kv_pool()
+    if pool is None or not hasattr(pool, "csa_layer_ids"):
+        return
+    GlmCsaAttnBackend.track_csa_rings_after_replay(forward_batch, pool)
+
+
 def ragged_verify_compact_graphs_enabled(spec_algorithm: SpeculativeAlgorithm) -> bool:
     if not spec_algorithm.supports_ragged_verify():
         return False
@@ -2243,6 +2264,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
             output = self._process_output_after_replay(output, forward_batch)
+
+            # GLM-CSA rings are slot siblings of the state pool, which no
+            # checkpoint kernel writes, so a decode's track-grid snapshot has to
+            # be copied out here: the replay cannot carry it.
+            _track_csa_rings_after_replay(forward_batch)
 
         if isinstance(output, LogitsProcessorOutput):
             if self.is_dllm:

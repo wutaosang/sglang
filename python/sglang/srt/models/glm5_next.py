@@ -54,6 +54,7 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import post_experts_output_is_complete
@@ -111,6 +112,12 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
+from sglang.srt.models.glm_mhc_ops import (
+    fused_boundary_enabled,
+    mhc_post_pre_full,
+    mhc_post_pre_full_available,
+)
+from sglang.srt.models.glm_ihc_ops import ihc_post_pre, ihc_unavailable_reason
 from sglang.srt.models.glm_ocr import (
     GlmOcrRMSNorm,
     GlmOcrVisionBlock,
@@ -136,7 +143,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import BumpAllocator, LazyValue
-from sglang.srt.utils.log_utils import log_info_on_rank0
+from sglang.srt.utils.log_utils import log_info_on_rank0, print_info_once
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (
@@ -166,6 +173,22 @@ def swiglu_clamped(y: torch.Tensor, limit: float):
     gate = torch.clamp(gate, max=limit)
     up = torch.clamp(up, min=-limit, max=limit)
     return F.silu(gate) * up
+
+
+def _dense_mlp_parallel_group() -> str:
+    """The group a dense layer's MLP shards over.
+
+    Under attention DP the full TP group spans every DP replica, so sharding a
+    dense MLP over it makes all replicas gather each other's tokens. The
+    attention-TP group keeps the dense layers inside one replica, which is the
+    proven NPU layout (the same option Kimi-K3 uses). ``replicated`` still wins
+    when the FFN is fully data-parallel.
+    """
+    if is_dense_ffn_fully_dp():
+        return "replicated"
+    if get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled():
+        return "attn_tp"
+    return "tp"
 
 
 class Glm5NextVisionMLP(GlmOcrVisionMLP):
@@ -610,6 +633,12 @@ class Glm5NextLinearAttention(nn.Module):
         self.attn._k3_fused_decode_args = None
         self._kda_fused_decode_max_tokens = 0
         self._direct_weight_update_error = None
+        # Upstream 28835ce MegaKDA target-verify handoff (env-gated, NPU only):
+        # the vendored cannbot kernel consumes the raw pre-projection hidden
+        # states plus the full weight bundle, so the projections / o_norm /
+        # o_proj below are skipped on the covered path.
+        self.attn._megakda_weights = None
+        self.attn._megakda_prepared = False
 
     def _prepare_fused_decode(self) -> None:
         """Static inputs of the fused KDA decode kernel, stashed on the attention
@@ -661,6 +690,15 @@ class Glm5NextLinearAttention(nn.Module):
             "load_format='direct' does not refresh the GLM-5.3-Flash fused KDA "
             "decode buffers; update weights with the default load format."
         )
+
+    def _prepare_mega_kda(self) -> None:
+        """Deprecated: upstream MegaKDA prepares weights lazily.
+
+        Kept as a no-op for callers that still invoke it; the weight bundle is
+        built on the first eligible verify step by
+        ``megakda_verify.megakda_verify_eligible``.
+        """
+        return
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -714,6 +752,30 @@ class Glm5NextLinearAttention(nn.Module):
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
         )
+
+        # Fused target-verify path: one megakernel replaces the projections,
+        # conv1d, recurrence, gated norm and output projection. It needs the
+        # raw attention input, so it must run before any interleave reshape.
+        # This is the upstream 28835ce handoff: it returns rank-local projected
+        # hidden states, so the Radix preallocated-output contract is bypassed
+        # deliberately (see the interleave round-trip below).
+        if is_npu() and forward_batch.forward_mode.is_target_verify():
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                active_megakda_backend,
+                megakda_verify_eligible,
+            )
+
+            if megakda_verify_eligible(self, forward_batch, hidden_states):
+                gathered_rows = hidden_states.shape[0]
+                hidden_states = cp_interleave_to_sequence_order(
+                    hidden_states, forward_batch
+                )
+                output = active_megakda_backend().forward_megakda_verify(
+                    self.attn, forward_batch, hidden_states, self.attn._megakda_weights
+                )
+                return cp_sequence_to_interleave_order(
+                    output, forward_batch, gathered_rows
+                )
 
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
@@ -785,6 +847,7 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_nextn = is_nextn
         self.is_linear_attn = config.is_kda_layer(layer_id)
+        self.is_csa = bool(getattr(config, "is_csa", False))
 
         if self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
@@ -794,6 +857,16 @@ class Glm5NextDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
                 rms_norm_eps=config.rms_norm_eps,
+                reduce_results=False,
+            )
+        elif self.is_csa:
+            from sglang.srt.models.glm_csa_attention import GlmCsaAttention
+
+            self.self_attn = GlmCsaAttention(
+                config=config,
+                layer_id=layer_id,
+                quant_config=quant_config,
+                prefix=add_prefix("self_attn", prefix),
                 reduce_results=False,
             )
         else:
@@ -838,7 +911,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 reduce_results=False,
             )
         else:
-            mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
+            mlp_parallel_group = _dense_mlp_parallel_group()
             self.mlp = Glm5NextMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -856,6 +929,8 @@ class Glm5NextDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        self.attn_identity_res = not bool(getattr(config, "mhc", True))
+        self.ffn_identity_res = bool(getattr(config, "mhc_identity_res", False))
         if self.config.mhc:
             hc_mult = config.hc_mult
             mix_hc = (2 + hc_mult) * hc_mult
@@ -876,6 +951,35 @@ class Glm5NextDecoderLayer(nn.Module):
             )
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
+        is_sparse = self._is_layer_sparse(config, layer_id, is_nextn)
+        # The FFN -> attention boundary (iHC post + full mHC pre + norm) is
+        # fused when the producer is sparse and defers its write-back to the
+        # next layer's attention read.
+        self._mhc_fused_boundary = (
+            bool(getattr(config, "mhc", False))
+            and fused_boundary_enabled()
+            and not is_batch_invariant_mode_enabled()
+        )
+        self._mhc_full_fused = (
+            self._mhc_fused_boundary
+            and is_sparse
+            and not terminal
+            and mhc_post_pre_full_available()[0]
+        )
+        self._mhc_attn_read_fused = (
+            self._mhc_fused_boundary
+            and mhc_post_pre_full_available()[0]
+        )
+        if is_sparse and layer_id == config.first_k_dense_replace:
+            ok_full, why_full = mhc_post_pre_full_available()
+            print_info_once(
+                "GLM mHC FFN->attn boundary: "
+                f"defer={self._mhc_full_fused} "
+                f"read_fused={self._mhc_attn_read_fused} "
+                f"terminal={terminal}"
+            )
+            if self._mhc_fused_boundary and not ok_full:
+                print_info_once(f"GLM mHC FFN->attn fusion unavailable: {why_full}")
         mhc = None
         if self.config.mhc:
             mhc = MHCState(
@@ -885,9 +989,16 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_post=self.hc_post,
                 hc_ffn_post_pre=(
                     self.hc_ffn_post_pre
-                    if is_cross_layer_mhc_fusion_enabled()
+                    if is_cross_layer_mhc_fusion_enabled() and not self.ffn_identity_res
                     else None
                 ),
+                mix_mhc_post_ihc_pre=(
+                    self._mix_mhc_post_ihc_pre if self.ffn_identity_res else None
+                ),
+                hc_attn_post_pre=(
+                    self.hc_attn_post_pre if self._mhc_attn_read_fused else None
+                ),
+                defer_ffn_post=self._mhc_full_fused,
                 is_last_layer=terminal,
             ).residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
@@ -897,7 +1008,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 self.input_layernorm,
                 {
                     "qkv_latent_func": self.self_attn.prepare_qkv_latent
-                    if not self.is_linear_attn
+                    if not (self.is_linear_attn or self.is_csa)
                     else None,
                 },
             ),
@@ -916,6 +1027,7 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = MHCState.facts() if mhc is None else mhc
         else:
             residual = PLAIN_RESIDUAL_OPS
+        sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
         return (
             declare_attn(
                 read=residual.attn_readout,
@@ -926,18 +1038,31 @@ class Glm5NextDecoderLayer(nn.Module):
                 else SumGroup.ATTN_TP,
             ),
             declare_ffn(
-                sparse=cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn),
+                sparse=sparse,
                 next_layer_sparse=cls._is_layer_sparse(
                     config, layer_id + 1, is_nextn=False
                 ),
                 read=residual.ffn_readout,
                 update=residual.ffn_update,
+                # The dense MLP is built with this same group, so the boundary
+                # sums its partial output over that group instead of the full
+                # TP group (which would gather every DP replica's tokens).
+                dense_tp_size=(
+                    None
+                    if sparse
+                    else resolve_linear_parallel_group(_dense_mlp_parallel_group())[1]
+                ),
             ),
         )
 
     def _hc_pre(
-        self, hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
+        self, hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps,
+        identity_res,
     ):
+        if identity_res:
+            return self._ihc_pre(
+                hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
+            )
         return _hc_pre_fn(
             x=hidden_states,
             hc_fn=hc_fn,
@@ -953,6 +1078,84 @@ class Glm5NextDecoderLayer(nn.Module):
             out_norm_eps=out_norm_eps,
         )
 
+    def _ihc_pre(
+        self, hc_fn, hc_scale, hc_base, hidden_states, out_norm_weight, out_norm_eps
+    ):
+        """Identity hyper-connection pre (glm-kernel-ref/iHC)."""
+        hc_mult = self.config.hc_mult
+        hidden_size = self.config.hidden_size
+        num_tokens = hidden_states.shape[0]
+
+        # The CCE kernel always runs Post then Pre; a zero-weight Post leaves
+        # the residual bit-identical (no clamp), so the same launch computes
+        # this Pre alone.  Returns the same (layer_input, None, post, False).
+        # TODO
+        fused = self._ihc_pre_fused(
+            hc_fn, hc_scale, hc_base, hidden_states, num_tokens, hc_mult, hidden_size
+        )
+        if fused is not None:
+            return fused
+
+        residual = hidden_states.reshape(num_tokens, hc_mult, hidden_size)
+        flat = residual.reshape(num_tokens, hc_mult * hidden_size).float()
+        rms = torch.rsqrt(
+            flat.square().mean(dim=-1, keepdim=True) + self.config.rms_norm_eps
+        )
+        mixes = F.linear(flat, hc_fn[: 2 * hc_mult]) * rms
+        pre = (
+            torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult])
+            + self.config.hc_eps
+        )
+        post = _MHC_POST_MULT_VALUE * torch.sigmoid(
+            mixes[:, hc_mult : 2 * hc_mult] * hc_scale[1]
+            + hc_base[hc_mult : 2 * hc_mult]
+        )
+        # The reference applies the layer's input norm after ihc_pre; return the
+        # unnormalized mix (norm_fused=False) so MHCState runs out_norm once.
+        layer_input = (pre.unsqueeze(-1) * residual.float()).sum(dim=1)
+        layer_input = layer_input.to(hidden_states.dtype)
+        return layer_input, None, post, False
+
+    def _ihc_pre_fused(
+        self, hc_fn, hc_scale, hc_base, hidden_states, num_tokens, hc_mult, hidden_size
+    ):
+        """Pre through the CCE kernel, or ``None`` to take the PyTorch path."""
+        if num_tokens == 0:
+            return None
+        reason = ihc_unavailable_reason(
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            dtype=hidden_states.dtype,
+            num_tokens=num_tokens,
+        )
+        if reason is not None:
+            print_info_once(f"GLM iHC pre falls back to PyTorch: {reason}")
+            return None
+        residual = hidden_states.reshape(num_tokens, hc_mult, hidden_size)
+        # A zero Post gate with no clamp is the identity on the residual, so the
+        # kernel's Post step passes the input through untouched.  ``x`` is
+        # multiplied by that zero gate, so its values never reach the result;
+        # it still has to exist as a contiguous [T, H] bf16 operand.
+        x_operand = torch.zeros(
+            num_tokens, hidden_size, dtype=hidden_states.dtype, device=hidden_states.device
+        )
+        post_mix = torch.zeros(
+            num_tokens, hc_mult, dtype=torch.float32, device=hidden_states.device
+        )
+        _, _, post, layer_input, _ = ihc_post_pre(
+            x=x_operand,
+            residual=residual,
+            post_mix=post_mix,
+            fn=hc_fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            rms_eps=self.config.rms_norm_eps,
+            hc_pre_eps=self.config.hc_eps,
+            hc_post_mult_value=_MHC_POST_MULT_VALUE,
+            post_soft_clamp_limit=None,
+        )
+        return layer_input, None, post, False
+
     def hc_attn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
         return self._hc_pre(
             self.hc_attn_fn,
@@ -961,6 +1164,7 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states,
             out_norm_weight,
             out_norm_eps,
+            identity_res=self.attn_identity_res,
         )
 
     def hc_ffn_pre(self, hidden_states, out_norm_weight, out_norm_eps):
@@ -971,6 +1175,54 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states,
             out_norm_weight,
             out_norm_eps,
+            identity_res=self.ffn_identity_res,
+        )
+
+    def hc_attn_post_pre(self, hidden_states, residual, h_post, out_norm=None):
+        """Fused iHC Post + full mHC Pre + RMSNorm for a deferred FFN output.
+
+        Runs in the next layer's attention read when the previous (sparse)
+        layer deferred its FFN write-back. Returns ``(layer_input, new_residual,
+        h_res, h_post)`` or ``None`` to take the PyTorch path.
+        """
+        if not self._mhc_attn_read_fused or h_post is None:
+            return None
+        num_tokens, hidden_size = hidden_states.shape
+        if num_tokens == 0 or hidden_states.dtype != torch.bfloat16:
+            return None
+        if out_norm is None:
+            return None
+        hc_mult = self.config.hc_mult
+        norm_weight = out_norm.weight.data
+        norm_eps = out_norm.variance_epsilon
+        limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        try:
+            out = mhc_post_pre_full(
+                x=hidden_states,
+                residual=residual.reshape(num_tokens, hc_mult, hidden_size),
+                post_mix=h_post.reshape(num_tokens, hc_mult),
+                fn=self.hc_attn_fn,
+                hc_scale=self.hc_attn_scale,
+                hc_base=self.hc_attn_base,
+                rms_eps=self.config.rms_norm_eps,
+                hc_pre_eps=self.config.hc_eps,
+                hc_post_mult_value=_MHC_POST_MULT_VALUE,
+                post_soft_clamp_limit=limit,
+                sinkhorn_eps=self.config.hc_eps,
+                sinkhorn_iters=self.config.hc_sinkhorn_iters,
+                rmsnorm_weight=norm_weight,
+                rmsnorm_eps=norm_eps,
+            )
+        except (RuntimeError, ValueError):
+            return None
+        new_residual, _pre, post, comb, _layer_input, y_normed = out
+        if y_normed is None:
+            return None
+        return (
+            y_normed,
+            new_residual.reshape(num_tokens, -1),
+            comb.reshape(num_tokens, hc_mult * hc_mult),
+            post.reshape(num_tokens, hc_mult),
         )
 
     def hc_ffn_post_pre(
@@ -979,6 +1231,8 @@ class Glm5NextDecoderLayer(nn.Module):
         # Fuses hc_post into the pre-norm GEMM; the mhc_pre big-fuse stage
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
+        if self.ffn_identity_res:
+            return None
         num_tokens, hidden_size = hidden_states.shape
         # The fused boundary is used only up to a token count, so in batch-invariant
         # mode a token's kernels would follow its batch size.
@@ -1018,15 +1272,103 @@ class Glm5NextDecoderLayer(nn.Module):
             norm_fused,
         )
 
+    def _mix_mhc_post_ihc_pre(
+        self, hidden_states, residual, h_res, h_post, out_norm_weight, out_norm_eps
+    ):
+        """NPU fused mHC-post + iHC-pre + FFN-norm for a mixed mHC/iHC layer.
+
+        Runs ``fused_mhc_post_ihc_pre_norm`` (operator mix_a) when the FFN uses
+        iHC (``ffn_identity_res``) and the Ascend CCE kernel is usable. Returns
+        ``(hidden_states, residual, h_post)`` with the norm applied inside the
+        kernel, or ``None`` to let ``MHCState`` run its serial
+        ``hc_post``/``_ihc_pre``/``out_norm`` chain.
+        """
+        from sglang.srt.layers.fused_mhc_ihc_ops import (
+            mix_a_boundary,
+            mix_a_unavailable_reason,
+        )
+
+        if h_res is None:
+            # iHC post path expects a comb matrix; mix_a needs the mHC post's comb.
+            return None
+        num_tokens, hidden_size = hidden_states.shape
+        if num_tokens == 0:
+            return None
+        hc_mult = self.config.hc_mult
+        reason = mix_a_unavailable_reason(
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            dtype=hidden_states.dtype,
+            num_tokens=num_tokens,
+        )
+        if reason is not None:
+            return None
+        # Guard the remaining operands' dtype/shape so a mismatch falls back to the
+        # serial chain instead of tripping a hard TORCH_CHECK in the CCE adapter.
+        if (
+            residual.dtype != torch.bfloat16
+            or h_post.dtype != torch.float32
+            or h_res.dtype != torch.float32
+            or residual.numel() != num_tokens * hc_mult * hidden_size
+            or h_post.numel() != num_tokens * hc_mult
+            or h_res.numel() != num_tokens * hc_mult * hc_mult
+            or out_norm_weight is None
+            or out_norm_weight.numel() != hidden_size
+            or out_norm_weight.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            return None
+        limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        y, residual_mid, post_next = mix_a_boundary(
+            x=hidden_states,
+            residual=residual.reshape(num_tokens, hc_mult, hidden_size),
+            post_mix=h_post.reshape(num_tokens, hc_mult),
+            comb_mix=h_res.reshape(num_tokens, hc_mult, hc_mult),
+            fn=self.hc_ffn_fn,
+            hc_scale=self.hc_ffn_scale,
+            hc_base=self.hc_ffn_base,
+            norm_weight=out_norm_weight,
+            norm_eps=out_norm_eps,
+            rms_eps=self.config.rms_norm_eps,
+            hc_eps=self.config.hc_eps,
+            hc_post_mult_value=_MHC_POST_MULT_VALUE,
+            soft_clamp_limit=limit,
+        )
+        # residual_mid is [T, hc, H]; downstream expects flattened [T, hc*H].
+        # post_next is [T, hc, 1]; MHCState stores h_post and hc_post views it as
+        # (T, hc, 1), so the flattened (T, hc) form is the compatible shape.
+        return (
+            y,
+            residual_mid.reshape(num_tokens, -1),
+            post_next.reshape(num_tokens, hc_mult),
+        )
+
     def hc_post(self, hidden_states, residual, h_res, h_post):
         assert self.config.mhc, "hc_post is only valid when config.mhc=True"
-        return _hc_post_fn(
+        if h_res is None:
+            hc_mult = self.config.hc_mult
+            hidden_size = self.config.hidden_size
+            num_tokens = hidden_states.shape[0]
+            residual = residual.reshape(num_tokens, hc_mult, hidden_size)
+            out = (
+                residual.float()
+                + h_post.reshape(num_tokens, hc_mult, 1)
+                * hidden_states.float().unsqueeze(1)
+            ).to(residual.dtype)
+            limit = getattr(self.config, "layer_soft_clamp_limit", None)
+            if limit is not None:
+                out = (limit * torch.tanh(out.float() / limit)).to(out.dtype)
+            return out.view(num_tokens, hc_mult * hidden_size)
+        out = _hc_post_fn(
             x=hidden_states,
             residual=residual,
             h_post=h_post,
             h_res=h_res,
             hc_mult=self.config.hc_mult,
         )
+        limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        if limit is not None:
+            out = (limit * torch.tanh(out.float() / limit)).to(out.dtype)
+        return out
 
     @staticmethod
     def _is_layer_sparse(config, layer_id: int, is_nextn: bool) -> bool:
@@ -1132,7 +1474,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
         def attn_on_full_rows(full_rows):
             nonlocal topk_indices
-            if not self.is_linear_attn:
+            if not (self.is_linear_attn or self.is_csa):
                 # MLA reads its QKV latent from the boundary's cached input, which
                 # holds this rank's rows; point it at the gathered rows instead.
                 get_attn_tp_context().set_attn_inputs(
@@ -1683,6 +2025,72 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
         return num_shared_experts
 
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            deep_gemm_unified_enabled,
+        )
+        from sglang.srt.layers.moe.mega_moe import (
+            build_mega_moe_shared_weights,
+            should_fuse_mega_moe_shared_experts,
+        )
+
+        # Build the in-kernel shared FFN copy before ``_prepare_loaded_model``
+        # allocates the MegaMoE symmetric buffers: their geometry (and the
+        # kernel's C++ checks) must already know ``num_shared_experts``.
+        log_info_on_rank0(logger, "GLM precompile_kernels_after_loading entered")
+        for module in self.modules():
+            if not isinstance(module, Glm5NextMoE):
+                continue
+            shared = getattr(module, "shared_experts", None)
+
+            def _proj_desc(proj):
+                weight = getattr(proj, "weight", None)
+                scale = getattr(proj, "weight_scale_inv", None)
+                return (
+                    f"w={None if weight is None else (weight.dtype, tuple(weight.shape))}"
+                    f",sf={None if scale is None else (scale.dtype, tuple(scale.shape))}"
+                )
+
+            log_info_on_rank0(
+                logger,
+                "MegaMoE shared fusion check: "
+                f"ascend={module.moe_a2a_backend.is_ascend_ops()} "
+                f"unified={deep_gemm_unified_enabled()} "
+                f"n_shared={module.n_shared_experts} "
+                f"fused={module.num_fused_shared_experts} "
+                f"shared={'None' if shared is None else 'present'}"
+                + (
+                    ""
+                    if shared is None
+                    else " gate_up["
+                    + _proj_desc(shared.gate_up_proj)
+                    + "] down["
+                    + _proj_desc(shared.down_proj)
+                    + "]"
+                ),
+            )
+
+            if not should_fuse_mega_moe_shared_experts(module):
+                continue
+            if module.moe_a2a_backend.is_ascend_ops():
+                from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+                    build_deep_gemm_mega_moe_shared_weights,
+                )
+
+                build = build_deep_gemm_mega_moe_shared_weights
+            else:
+                build = build_mega_moe_shared_weights
+            (
+                module.mega_shared_l1_weights,
+                module.mega_shared_l2_weights,
+            ) = build(module.shared_experts)
+            log_info_on_rank0(
+                logger,
+                "MegaMoE shared fusion: built in-kernel shared weights "
+                f"(l1={module.mega_shared_l1_weights[0].shape}, "
+                f"l2={module.mega_shared_l2_weights[0].shape})",
+            )
+
     def wants_prefill_autotune(self) -> bool:
         backend = get_moe_runner_backend()
         return (
@@ -2130,11 +2538,25 @@ class Glm5NextForConditionalGeneration(nn.Module):
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:
             return
+        kda_attn = []
         for layer in self.model.layers:
             if not isinstance(layer, PPMissingLayer) and isinstance(
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
+                # Reset the upstream MegaKDA weight bundle so a later weight
+                # load rebuilds it; the bundle itself is prepared lazily on the
+                # first eligible verify step (see megakda_verify_eligible).
+                layer.self_attn.attn._megakda_weights = None
+                layer.self_attn.attn._megakda_prepared = False
+                kda_attn.append(layer.self_attn)
+        # The kernel-side weight fixups belong here too: this is the last point
+        # where the weights are final and no decode graph holds them yet, and
+        # doing them now keeps the bundle builder allocation free.
+        if kda_attn:
+            from sglang.srt.hardware_backend.npu.attention import megakda_verify
+
+            megakda_verify.prepare_megakda_layer_weights(kda_attn)
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:

@@ -132,7 +132,12 @@ _autotune_run_lm_head: Optional[bool] = None
 
 
 def _runtime_optimized_vocab_shards_enabled() -> bool:
-    return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+    # The NV master switch enables the megakernel path; the NPU switch enables
+    # only the backend-neutral int64-key exchange (local argmax + small gather).
+    return (
+        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+        or envs.SGLANG_ENABLE_SHARDED_VERIFY_NPU.get()
+    )
 
 
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.
@@ -420,6 +425,10 @@ class LogitsMetadata:
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor] = None
     # The gather mode for DP attention
     dp_padding_mode: Optional[DpPaddingMode] = None
+    # The batch's own DP padding mode, before this metadata pins SUM_LEN.
+    # The LM-head TP group path keys on it to know every rank holds the same
+    # padded row count.
+    orig_dp_padding_mode: Optional[DpPaddingMode] = None
 
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
@@ -501,6 +510,7 @@ class LogitsMetadata:
             global_num_tokens_for_logprob_cpu=forward_batch.global_num_tokens_for_logprob_cpu,
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
             dp_padding_mode=DpPaddingMode.SUM_LEN,
+            orig_dp_padding_mode=forward_batch.dp_padding_mode,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
         )
@@ -580,6 +590,15 @@ class LogitsProcessor(nn.Module):
             self.do_tensor_parallel_all_gather_dp_attn = (
                 self.do_tensor_parallel_all_gather and get_parallel().attn_dp_size != 1
             )
+        # A LM-head TP group narrower than the model TP group shards the LM
+        # head over its own ranks, so the hidden gather and the logits
+        # exchange both run inside it instead of over tp_group.
+        self.lm_head_tp_size = get_parallel().lmhead_tp_size
+        self.use_narrow_lm_head_tp_group = (
+            not self.use_attn_tp_group
+            and self.do_tensor_parallel_all_gather
+            and self.lm_head_tp_size != get_parallel().tp_size
+        )
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
@@ -1231,7 +1250,7 @@ class LogitsProcessor(nn.Module):
             tp_gather=self.do_tensor_parallel_all_gather,
         )
         hidden_states, local_hidden_states = self._gather_dp_attn_hidden_states(
-            hidden_states, logits_metadata
+            hidden_states, logits_metadata, lm_head
         )
         _trace_e2e_logits(
             "dp_hidden_gather_returned",
@@ -1296,7 +1315,18 @@ class LogitsProcessor(nn.Module):
             return logits
 
         used_tp_lm_head_all_to_all = False
-        if self.do_tensor_parallel_all_gather:
+        if self._uses_narrow_lm_head_tp_group(logits_metadata, lm_head):
+            # The LM head ran on its own narrower TP group, so the row blocks
+            # are exchanged inside that group; there is no DP scatter to do.
+            _trace_e2e_logits(
+                "lm_head_tp_all_to_all_enter", logits_shape=tuple(logits.shape)
+            )
+            logits = self._lm_head_tp_all_to_all(logits)
+            used_tp_lm_head_all_to_all = True
+            _trace_e2e_logits(
+                "lm_head_tp_all_to_all_returned", logits_shape=tuple(logits.shape)
+            )
+        elif self.do_tensor_parallel_all_gather:
             _trace_e2e_logits(
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )
@@ -1553,9 +1583,69 @@ class LogitsProcessor(nn.Module):
                 )
         return logits
 
+    def _uses_narrow_lm_head_tp_group(
+        self,
+        logits_metadata: LogitsMetadata,
+        lm_head: Optional[VocabParallelEmbedding] = None,
+    ) -> bool:
+        """Whether this batch's LM head runs on its own narrower TP group.
+
+        The narrower-group path needs every participating rank to hold the
+        same padded row count, which is exactly the MAX_LEN DP layout, and it
+        only holds when the head really is sharded at that width; tied
+        embeddings reuse ``embed_tokens`` and keep the model TP group. Other
+        layouts keep the stock gather + scatter.
+        """
+        if not (
+            self.use_narrow_lm_head_tp_group
+            and logits_metadata.orig_dp_padding_mode is not None
+            and logits_metadata.orig_dp_padding_mode.is_max_len()
+        ):
+            return False
+        # Every rank of the LM-head group must own a disjoint row block: only
+        # pure DP (attention TP width 1) makes each rank a distinct DP replica.
+        # With attn_tp > 1 the ranks of one replica hold the same logical rows
+        # after the attention all-reduce, and the gather would duplicate them.
+        if get_parallel().attn_tp_size != 1:
+            return False
+        if lm_head is not None:
+            base_lm_head = getattr(lm_head, "base_layer", lm_head)
+            if getattr(base_lm_head, "tp_size", None) != self.lm_head_tp_size:
+                return False
+        return True
+
+    def _gather_lm_head_tp_hidden_states(self, hidden_states: torch.Tensor):
+        """All-gather this rank's rows across the LM-head TP group.
+
+        The LM head is sharded over that group, so each rank must multiply
+        every peer's rows by its own vocab shard. The gather is row-major
+        (``all_gather_into_tensor``), which the logits all-to-all later undoes.
+        """
+        from sglang.srt.distributed import get_lm_head_tp_group
+
+        group = get_lm_head_tp_group()
+        if group.world_size == 1:
+            return hidden_states
+        gathered = torch.empty(
+            (hidden_states.shape[0] * group.world_size, hidden_states.shape[1]),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        group.all_gather_into_tensor(gathered, hidden_states)
+        return gathered
+
     def _gather_dp_attn_hidden_states(
-        self, hidden_states: torch.Tensor, logits_metadata: LogitsMetadata
+        self,
+        hidden_states: torch.Tensor,
+        logits_metadata: LogitsMetadata,
+        lm_head: Optional[VocabParallelEmbedding] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self._uses_narrow_lm_head_tp_group(logits_metadata, lm_head):
+            local_hidden_states = hidden_states
+            return (
+                self._gather_lm_head_tp_hidden_states(hidden_states),
+                local_hidden_states,
+            )
         if self.do_tensor_parallel_all_gather_dp_attn:
             _trace_e2e_logits(
                 "dp_metadata_enter",
@@ -1656,6 +1746,28 @@ class LogitsProcessor(nn.Module):
             all_to_all_output.view(-1), logits.view(-1)
         )
         return _reassemble_tp_lm_head_all_to_all_output(all_to_all_output)
+
+    def _lm_head_tp_all_to_all(self, logits: torch.Tensor) -> torch.Tensor:
+        """Redistribute vocab-shard logits inside the LM-head TP group.
+
+        Input is ``[lm_head_tp_size * local_rows, vocab_shard]`` because the
+        hidden states were gathered over the same group: every rank computed
+        every peer's rows against its own shard. Each rank sends back the
+        rows it owns and receives everyone's shard for those rows, so the
+        output is ``[local_rows, full_vocab]`` in the same row-major order the
+        ``all_gather_into_tensor`` produced.
+        """
+        from sglang.srt.distributed import get_lm_head_tp_group
+
+        logits = logits.contiguous()
+        group = get_lm_head_tp_group()
+        if group.world_size == 1:
+            return logits
+        all_to_all_output = torch.empty_like(logits)
+        group.all_to_all_single(all_to_all_output.view(-1), logits.view(-1))
+        return _reassemble_lm_head_tp_all_to_all_output(
+            all_to_all_output, group.world_size
+        )
 
     def _scatter_dp_attn_logits(
         self,
@@ -1928,6 +2040,26 @@ def _reassemble_tp_lm_head_all_to_all_output(
         all_to_all_output.view(tp_size, local_rows, vocab_shard)
         .permute(1, 0, 2)
         .reshape(local_rows, tp_size * vocab_shard)
+    )
+
+
+def _reassemble_lm_head_tp_all_to_all_output(
+    all_to_all_output: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    """Same row-major reassembly, over the LM head's own TP width.
+
+    ``all_to_all_single`` keeps source-major order, and the ranks of the LM
+    head group hold consecutive vocab shards in rank order, so the layout is
+    identical to the model-TP case with ``group_size`` in place of ``tp_size``.
+    """
+    assert all_to_all_output.shape[0] % group_size == 0
+    local_rows = all_to_all_output.shape[0] // group_size
+    vocab_shard = all_to_all_output.shape[1]
+    return (
+        all_to_all_output.view(group_size, local_rows, vocab_shard)
+        .permute(1, 0, 2)
+        .reshape(local_rows, group_size * vocab_shard)
     )
 
 

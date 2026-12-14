@@ -39,6 +39,16 @@ class MHCState:
     hc_ffn_pre: Callable
     hc_post: Callable
     hc_ffn_post_pre: Optional[Callable] = None
+    # NPU fused mHC-post + iHC-pre + FFN-norm for a layer whose FFN uses iHC
+    # (attn=mHC, ffn=iHC). Returns (hidden_states, residual, h_post) with the
+    # norm already applied, or None to fall back to the serial hc_post/ffn_pre
+    # + out_norm chain.
+    mix_mhc_post_ihc_pre: Optional[Callable] = None
+    # NPU fused iHC-post + full mHC-pre for a deferred FFN write-back,
+    # consumed by the next layer's attention read (attn=mHC, ffn=iHC).
+    hc_attn_post_pre: Optional[Callable] = None
+    # Defer this layer's FFN write-back to the next layer's attention read.
+    defer_ffn_post: bool = False
     # The last layer's write-back also contracts the streams into the hidden
     # states the layer stack hands on.
     is_last_layer: bool = False
@@ -67,6 +77,22 @@ class MHCState:
         self, hidden_states, residual, out_norm: Optional[torch.nn.Module] = None
     ):
         out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        if self.mix_mhc_post_ihc_pre is not None and hidden_states.shape[0] != 0:
+            # NPU fused mHC-post + iHC-pre + FFN-norm (attn=mHC, ffn=iHC). Norm is
+            # applied inside the kernel, so out_norm must not run again. Returns
+            # None when the kernel declines (platform/shape), then the chain runs.
+            fused = self.mix_mhc_post_ihc_pre(
+                hidden_states=hidden_states,
+                residual=residual,
+                h_res=self.h_res,
+                h_post=self.h_post,
+                out_norm_weight=out_norm_weight,
+                out_norm_eps=out_norm_eps,
+            )
+            if fused is not None:
+                hidden_states, residual, self.h_post = fused
+                self.h_res = None
+                return hidden_states, residual
         if self.hc_ffn_post_pre is not None and hidden_states.shape[0] != 0:
             # Returns None when it declines -- no fused kernel for this platform
             # or shape, or a shape the fusion is slower at -- and the chain runs.
@@ -159,7 +185,31 @@ class _AttnReadout:
         return self.state.read_attn_input(residual, out_norm=norm)
 
     def update_and_read(self, update, hidden_states, residual, norm, **kwargs):
-        raise NotImplementedError("an MHC layer takes its input written back")
+        # The previous FFN deferred its write-back so this read can fuse it
+        # with the full mHC pre and the input norm. Declining (or an update
+        # that is not a deferred FFN) runs the two steps in sequence.
+        if (
+            self.state.hc_attn_post_pre is not None
+            and isinstance(update, _FfnUpdate)
+            and update.state.h_post is not None
+            and hidden_states.shape[0] != 0
+            and not kwargs.get("quant_format")
+            and kwargs.get("post_residual_addition") is None
+        ):
+            fused = self.state.hc_attn_post_pre(
+                hidden_states=hidden_states,
+                residual=residual,
+                h_post=update.state.h_post,
+                out_norm=norm,
+            )
+            if fused is not None:
+                layer_input, new_residual, h_res, h_post = fused
+                update.state.clear_coefficients()
+                self.state.h_res = h_res
+                self.state.h_post = h_post
+                return layer_input, new_residual
+        hidden_states = update.update(hidden_states, residual)
+        return self.state.read_attn_input(hidden_states, out_norm=norm)
 
 
 class _AttnUpdate:
@@ -233,6 +283,12 @@ class _FfnUpdate:
 
     def __init__(self, state: MHCState):
         self.state = state
+        # A deferred write-back is consumed by the next layer's attention read,
+        # which fuses it with the mHC pre and norm. It must outlive this layer
+        # so the stream can carry it. The last layer must write the stream at
+        # its exit because it also contracts it.
+        self.applied_at_exit = not state.defer_ffn_post
+        self.outlives_layer = state.defer_ffn_post
 
     def update(self, hidden_states, residual):
         hidden_states = self.state.apply_post(hidden_states, residual)

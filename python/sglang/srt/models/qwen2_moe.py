@@ -847,6 +847,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             or self.moe_a2a_backend.is_deepep_v2()
             or self.moe_a2a_backend.is_mori()
             or self.moe_a2a_backend.is_ascend_fuseep()
+            or self.moe_a2a_backend.is_zbal_fuseep()
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 

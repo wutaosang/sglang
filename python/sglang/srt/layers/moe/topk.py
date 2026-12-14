@@ -2955,11 +2955,23 @@ def _post_process_topk_ids(
         topk_weights[:, -num_shared_topk_slots:] *= fused_shared_experts_scaling_factor
 
     if _is_npu:
-        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-        if recorder_topk_ids is not None and num_token_non_padded is not None:
-            recorder_topk_ids = recorder_topk_ids.masked_fill(
-                _padded_row_mask(topk_ids, num_token_non_padded)[:, None], -1
-            )
+        # When num_token_non_padded is None the caller (e.g. run_mega_gate with the
+        # fused padding-zero kernel) has already handled padded rows; skip both the
+        # weight-zero and the recorder masked_fill.
+        if num_token_non_padded is not None:
+            _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+            if recorder_topk_ids is not None:
+                # The masked_fill + its arange/ge prerequisites are launch-expensive on
+                # Ascend (3 separate aclnn kernels). Skip them entirely when the
+                # recorder is noop / not capturing: the recorder_ids tensor would be
+                # discarded by on_select_experts anyway. Returning None also lets the
+                # caller skip the on_select_experts call.
+                if get_global_expert_distribution_recorder()._hook_enabled():
+                    recorder_topk_ids = recorder_topk_ids.masked_fill(
+                        _padded_row_mask(topk_ids, num_token_non_padded)[:, None], -1
+                    )
+                else:
+                    recorder_topk_ids = None
 
     if _is_hip and not _skip_hip_pad_mask and not _fold_pad_weights_into_append:
         # Shared-expert append/remap can introduce non-zero weights after the

@@ -127,6 +127,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
 )
 from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
     TopK,
     TopKOutputFormat,
     fused_shared_expert_weight,
@@ -518,7 +519,7 @@ class DeepseekV2MLP(nn.Module):
 def routes_with_fp32_correction_bias(config) -> bool:
     """GLM-5.3-Flash's 288 fp32 biases per layer sit in a ~0.4-wide band where bf16
     keeps 8-11 of them, which reorders top-k, so it routes with the fp32 bias."""
-    return config.model_type == "glm5_next_text"
+    return config.model_type in ("glm5_next_text", "glm_csa_text")
 
 
 class MoEGate(nn.Module):
@@ -910,6 +911,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_nixl()
                 or get_moe_a2a_backend().is_mori()
                 or get_moe_a2a_backend().is_ascend_fuseep()
+                or get_moe_a2a_backend().is_zbal_fuseep()
                 or get_moe_a2a_backend().is_flashinfer()
                 or get_moe_a2a_backend().is_megamoe()
                 or get_moe_a2a_backend().is_flashinfer_megamoe()
@@ -1011,6 +1013,7 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_nixl()
             or get_moe_a2a_backend().is_mori()
             or get_moe_a2a_backend().is_ascend_fuseep()
+            or get_moe_a2a_backend().is_zbal_fuseep()
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_ascend_ops()
         ):
@@ -1034,6 +1037,7 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_nixl()
             or get_moe_a2a_backend().is_mori()
             or get_moe_a2a_backend().is_ascend_fuseep()
+            or get_moe_a2a_backend().is_zbal_fuseep()
             or get_moe_a2a_backend().is_flashinfer()
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_ascend_ops()
@@ -1655,8 +1659,17 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
+            # Ascend: the fused gate computes the MC2 dispatch's routing in one kernel,
+            # with the same padded-row contract as the regular router below.
+            mega_gate = self._mega_gate_topk_output(
+                hidden_states, forward_batch, input_ids_global
+            )
             # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+            router_logits = (
+                mega_gate.router_logits
+                if mega_gate is not None
+                else self.gate(hidden_states, forward_batch=forward_batch)
+            )
             if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
@@ -1678,10 +1691,10 @@ class DeepseekV2MoE(nn.Module):
                 if getattr(self, "is_hash", False)
                 else {}
             )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
+            topk_output = (
+                mega_gate
+                if mega_gate is not None
+                else self.topk(hidden_states, router_logits, **topk_kwargs)
             )
         else:
             topk_output = self.topk.empty_topk_output(
@@ -1999,6 +2012,30 @@ class DeepseekV2MoE(nn.Module):
         from sglang.srt.layers.moe.mega_gate import mega_gate_supported
 
         return mega_gate_supported(self)
+
+    def _mega_gate_topk_output(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch, input_ids_global
+    ) -> Optional[StandardTopKOutput]:
+        """Ascend: route through DeepGEMM-Ascend's fused gate (gate GEMM, scoring and
+        top-k in one kernel). None keeps the regular gate + router of the caller."""
+        if not _is_npu:
+            return None
+        from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
+
+        if not should_use_mega_gate(self, hidden_states, forward_batch):
+            return None
+        routing = run_mega_gate(
+            self, hidden_states, input_ids_global, forward_batch=forward_batch
+        )
+        if routing is None:
+            return None
+        # The Ascend MC2 dispatch reads only the ids and weights; the gate logits are
+        # never materialized, so the standard output carries an empty placeholder.
+        return StandardTopKOutput(
+            routing.topk_weights,
+            routing.topk_ids,
+            hidden_states.new_empty((0, self.gate.weight.shape[0])),
+        )
 
     def _compute_routed_mxfp8_prequant_enabled(self) -> Tuple[bool, str]:
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher

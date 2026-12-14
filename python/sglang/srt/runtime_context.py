@@ -223,6 +223,21 @@ def moe_tp_size_of(cfg: Any):
     return parallel_widths_of(cfg)["moe_tp_size"]
 
 
+def lmhead_tp_size_of(cfg: Any):
+    """`lmhead_tp_size`: SGLANG_LM_HEAD_TP when wider than one, else `tp_size`.
+
+    The LM head group is built from contiguous chunks of WORLD, so it does not
+    take part in the attention DP/CP factorization and needs no derivation from
+    the other widths.
+    """
+    from sglang.srt.environ import envs
+
+    width = envs.SGLANG_LM_HEAD_TP.get()
+    return width if width > 1 else cfg.tp_size
+
+
+
+
 def dcp_enabled_of(cfg: Any):
     """`dcp_enabled`, computed at publish. See `parallel_widths_of`."""
     return parallel_widths_of(cfg)["dcp_enabled"]
@@ -249,6 +264,7 @@ _RANK_AND_WIDTH = (
     ("attn_dp_rank", "attn_dp_size"),
     ("attn_cp_rank", "attn_cp_size"),
     ("moe_ep_rank", "moe_ep_size"),
+    ("lmhead_tp_rank", "lmhead_tp_size"),
 )
 
 # MoE-DP may alias a wider attention-CP group, so its configured width
@@ -259,6 +275,7 @@ _WIDTH_AND_GROUP = (
     ("attn_tp_size", "attn_tp_group"),
     ("attn_cp_size", "attn_cp_group"),
     ("moe_ep_size", "moe_ep_group"),
+    ("lmhead_tp_size", "lmhead_tp_group"),
 )
 
 _UNREADABLE = object()
@@ -1631,6 +1648,9 @@ def _configure_context(
         if parallel.dcp_enabled:
             placement["dcp_rank"] = placement["tp_rank"] % parallel.dcp_size
         placement["attn_dcp_rank"] = placement.get("dcp_rank", 0)
+        # The LM head group is a contiguous chunk of WORLD that starts at a
+        # multiple of its width, so the rank is the world rank modulo the width.
+        placement["lmhead_tp_rank"] = ranks.world_rank % parallel.lmhead_tp_size
         parallel.override_permanently(**placement)
         _validate_parallel(parallel, "publish")
     if _ROLE_NS_MODE == "record":

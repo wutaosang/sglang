@@ -168,14 +168,24 @@ def handle_model_specific_adjustments(server_args: Any):
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
 
+    # GLM-CSA runs its own decode-DCP path in GlmCsaAttention (partial + LSE
+    # merge); the backend-level DCP metadata is not what drives it.
+    is_glm_csa = model_arch in (
+        "GlmCsaForConditionalGeneration",
+        "Glm5NextForConditionalGeneration",
+    )
     if (
         get_platform().is_npu
         and cfg.dcp_size > 1
-        and not (is_deepseek_dsa(hf_config) or is_kimi_k3(hf_config))
+        and not (
+            is_deepseek_dsa(hf_config)
+            or is_kimi_k3(hf_config)
+            or is_glm_csa
+        )
     ):
         raise ValueError(
             "NPU decode context parallelism is currently implemented only for "
-            "DeepSeek DSA and Kimi-K3 models; got "
+            "DeepSeek DSA, Kimi-K3 and GLM-CSA models; got "
             f"{model_arch}. Set --decode-context-parallel-size=1 or use a supported model."
         )
 

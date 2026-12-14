@@ -102,11 +102,26 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
     )
 
 
+def _is_glm_csa_model(server_args: Any) -> bool:
+    """GLM-CSA carries its own packed MXFP8 KV pool, independent of the
+    NVIDIA FA4 block-scaled path this hook gates."""
+    try:
+        hf_config = model_config_of(server_args).hf_config
+    except Exception:
+        return False
+    return getattr(hf_config, "model_type", None) == "glm_csa"
+
+
 def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
     """MXFP8 KV cache runs on SM100+ (Blackwell) and, for Inkling 2, on SM90
     through a BF16 copy of the cache for prefill."""
     cfg = resolving_view(server_args)
     if cfg.kv_cache_dtype != "mxfp8":
+        return
+    # GLM-CSA stores packed MXFP8 KV in its own pool (glm_csa_memory_pool) and
+    # dequantizes in the SFA operator; it does not use the FA4 block-scaled
+    # path this hook guards, so the SM90/SM100 requirement does not apply.
+    if _is_glm_csa_model(server_args):
         return
     platform = get_platform()
     if not (platform.is_blackwell or platform.is_sm90):

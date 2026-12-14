@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
         AscendOpsCombineInput,
         AscendOpsDispatchOutput,
+        _DeepGemmMegaMoEState,
         _MegaMoEState,
     )
     from sglang.srt.layers.moe.token_dispatcher.deepep import (
@@ -134,6 +135,7 @@ class AscendRunnerInput(RunnerInput):
     expert_tokens: Optional[torch.Tensor]
     group_list_type: int  # 0 or 1 (passed to NPU ops)
     mega_moe: Optional[_MegaMoEState] = None
+    deep_gemm_mega_moe: Optional[_DeepGemmMegaMoEState] = None
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -284,6 +286,16 @@ class AscendRunnerCore(MoeRunnerCore):
         if runner_input.mega_moe is not None:
             return AscendRunnerOutput(
                 run_mega_moe(x, self.config, runner_input.mega_moe)
+            )
+        if runner_input.deep_gemm_mega_moe is not None:
+            from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+                run_deep_gemm_mega_moe,
+            )
+
+            return AscendRunnerOutput(
+                run_deep_gemm_mega_moe(
+                    x, self.config, runner_input.deep_gemm_mega_moe
+                )
             )
         original_dtype = torch.float16 if x.dtype == torch.float16 else torch.bfloat16
         expert_tokens = runner_input.expert_tokens
@@ -465,6 +477,22 @@ def pre_permute_ascend_ops_to_ascend(
             expert_tokens=None,
             group_list_type=dispatch_output.group_list_type,
             mega_moe=state,
+        )
+    if mode == "deepgemm":
+        from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+            _DeepGemmMegaMoEState,
+        )
+
+        state = dispatch_output.forward_state
+        if not isinstance(state, _DeepGemmMegaMoEState):
+            raise RuntimeError("DeepGEMM dispatch output is missing forward state")
+        running_state["ascend_ops_forward_state"] = state
+        return AscendRunnerInput(
+            hidden_states=dispatch_output.hidden_states,
+            hidden_states_scale=None,
+            expert_tokens=None,
+            group_list_type=dispatch_output.group_list_type,
+            deep_gemm_mega_moe=state,
         )
     if mode == "mc2":
         # Decode MC2 dispatch already groups rows per expert.

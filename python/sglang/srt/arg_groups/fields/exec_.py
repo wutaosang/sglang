@@ -994,6 +994,7 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
+            "zbal_fuseep",
         ],
         Arg(
             help="Choose the backend for MoE A2A. 'flashinfer_nvlink_one_sided' is "
@@ -1012,6 +1013,7 @@ class ExecMoe(msgspec.Struct):
                 "pplx",
                 "ascend_ops",
                 "flashinfer_megamoe",
+                "zbal_fuseep",
             ],
             resolvable=True,
         ),
@@ -1109,7 +1111,8 @@ class ExecMoe(msgspec.Struct):
             "Configuration for the ascend_ops MoE backend used by the main "
             "model and/or speculative draft as a JSON object, "
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
-            "Either phase can select fused_op to use MegaMoE."
+            "Either phase can select fused_op to use MegaMoE, or deepgemm to "
+            "run DeepGEMM-Ascend's fp8_fp4_mega_moe kernel (950 / arch35 only)."
         ),
     ] = None
     elastic_ep_backend: A[

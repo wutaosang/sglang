@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -22,6 +23,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     default_cuda_graph_config,
     with_phase,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -485,6 +487,50 @@ def apply_unlimited_ocr_v2_cuda_graph_default(server_args: Any):
             "_apply_unlimited_ocr_v2_cuda_graph_default",
             cuda_graph_backend_prefill=Backend.DISABLED,
         )
+
+
+def apply_glm_csa_nonfused_decode_graph_default(server_args: Any):
+    """Disable decode CUDA graphs for GLM-CSA only with the ``eager`` compressor.
+
+    ``compressor_v2`` (fused operator) and ``tilelang`` both have a graph-safe
+    decode path (``GlmCsaAttnBackend.forward`` gates on
+    ``_compressor_is_graph_safe()``).  ``eager`` walks the batch on the host, so
+    capturing it would drive a synchronising device->host read inside an ACL
+    stream capture, which the runtime rejects (``aclrtMemcpy`` 107030 /
+    "operation not permitted when a stream is capturing").  Declare decode
+    graphs off in that case; an explicit ``--cuda-graph-backend-decode`` from
+    the user still wins.
+
+    Runs before ``handle_cuda_graph_config`` (see ``pipeline``).
+    """
+    if not get_platform().is_npu:
+        return
+    impl = os.environ.get("SGLANG_GLM_CSA_COMPRESSOR_IMPL", "").strip().lower()
+    if impl != "eager":
+        return
+    cfg = resolving_view(server_args)
+    try:
+        hf_config = model_config_of(server_args).hf_config
+    except Exception:
+        return
+    if getattr(hf_config, "model_type", None) not in ("glm_csa", "glm_csa_text"):
+        return
+    if (
+        cfg.disable_cuda_graph
+        or cfg.disable_decode_cuda_graph
+        or cfg.cuda_graph_backend_decode is not None
+    ):
+        return
+    logger.warning(
+        "GLM-CSA: %s compressor has no graph-safe decode path; disabling decode "
+        "CUDA graphs (set --cuda-graph-backend-decode explicitly to override).",
+        impl,
+    )
+    declare_resolution(
+        server_args,
+        "_apply_glm_csa_nonfused_decode_graph_default",
+        cuda_graph_backend_decode=Backend.DISABLED,
+    )
 
 
 def handle_cuda_graph_config(server_args: Any):

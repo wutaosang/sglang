@@ -1,5 +1,18 @@
 """SGLang public API."""
 
+# tokenizers >= 1.0.0 removed `tokenizers.trainers` and several
+# `tokenizers.processors` classes that transformers imports at module load
+# time. Inject stubs before anything (transitively) imports transformers,
+# otherwise `AutoTokenizer` fails with ModuleNotFoundError on the very first
+# import.
+#
+# Strictly a no-op for tokenizers < 1.0.0: the compat module checks the major
+# version *and* probes the 1.0-only API at runtime, so an older (0.x) install,
+# or a build whose version string lies, is left completely untouched.
+from sglang._tokenizers_compat import install_tokenizers_compat as _install_tokenizers_compat
+
+_install_tokenizers_compat()
+
 import platform as _platform
 import sys as _sys
 
@@ -11,8 +24,11 @@ from sglang.srt.debug_utils.rocprofiler_register import torch_built_with_hip as 
 from sglang.srt.environ import (
     redirect_third_party_caches as _redirect_third_party_caches,
 )
+from sglang.srt.environ import select_deep_gemm_build as _select_deep_gemm_build
 
 _redirect_third_party_caches()
+# Before any sglang module can import deep_gemm: the build named by SGLANG_DEEPGEMM_PATH.
+_select_deep_gemm_build()
 
 from sglang._logging_once import install_logging_once as _install_logging_once
 

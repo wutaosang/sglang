@@ -460,3 +460,17 @@ class Parallel(msgspec.Struct):
     attn_cp_group = Derived(doc="The attention context-parallel group.")
     shared_experts_tp_group = Derived(doc=("The shared-expert tensor-parallel group."))
     dcp_group = Derived(doc="The decode context-parallel group.")
+    lmhead_tp_size = Derived(
+        fn="sglang.srt.runtime_context.lmhead_tp_size_of",
+        doc="LM head tensor-parallel width: SGLANG_LM_HEAD_TP when it is wider "
+        "than one, otherwise the model TP width.",
+    )
+    lmhead_tp_rank = Derived(
+        doc=("This process's place in the LM head tensor-parallel group."),
+    )
+    lmhead_tp_group = Derived(
+        doc=(
+            "The LM head tensor-parallel group. Aliases the TP group when "
+            "SGLANG_LM_HEAD_TP is not set."
+        )
+    )

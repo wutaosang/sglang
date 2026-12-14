@@ -5533,6 +5533,56 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         current_platform.synchronize()
 
 
+class NoOpMLATokenToKVPool(MLATokenToKVPool):
+    """MLA KV cache pool that skips physical K/V buffer allocation.
+
+    Used by ``GlmCsaTokenToKVPool`` for its full-attention layers: those carry
+    no per-token K/V in the checkpoint (their attention state lives in the
+    compressor / indexer caches), so the MLA pool would otherwise allocate
+    dead memory that ``get_kv_size_bytes`` charges to the KV budget.
+
+    The constructor (including ``kv_lora_rank`` / ``qk_rope_head_dim``) and
+    every getter are inherited unchanged; only the physical buffers shrink to
+    a one-row placeholder so buffer-dereferencing interfaces keep working.
+
+    Callers MUST ensure no real ``set_kv_buffer`` / ``get_*_buffer`` calls
+    happen against this pool.
+    """
+
+    def _create_buffers(self):
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.custom_mem_pool
+                else nullcontext()
+            ):
+                # One placeholder row per layer: keeps ``data_ptrs``,
+                # ``get_contiguous_buf_infos`` and the y/*_buffer getters valid
+                # without reserving ``size + page_size`` real rows.
+                self.kv_buffer = [
+                    torch.zeros(
+                        (1, 1, self.kv_cache_dim),
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+
+    def _finalize_allocation_log(self, num_tokens: int):
+        # Match NoOpMHATokenToKVPool: report the skipped allocation clearly.
+        logger.info(
+            f"KV Cache skipped (no-op MLA pool). Logical #tokens: {num_tokens}"
+        )
+
+    def set_kv_buffer(self, *args, **kwargs):
+        raise RuntimeError(
+            "NoOpMLATokenToKVPool.set_kv_buffer was called. This pool is only "
+            "valid where the model never reads or writes a per-token full KV "
+            "cache (e.g. GLM-CSA's full-attention layers); the attention "
+            "backend must never write to it."
+        )
+
+
 class MLATokenToKVPoolFP4(MLATokenToKVPool):
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
