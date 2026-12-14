@@ -38,6 +38,7 @@ MIX_A_FN_ROWS = 2 * MIX_A_HC_MULT
 # Library search order when SGLANG_GLM_MHC_IHC_SO is not set. The build script
 # (mhc_inc_3/csrc/cce/mhc_ihc/build_standalone.sh) emits into .../build/.
 _DEFAULT_SO_CANDIDATES = (
+    "/mnt/share/lws/glm5_x/mhc_inc/csrc/cce/mhc_ihc/build/libmhc_ihc_cce.so",
     "/workspace/mhc_post_ihc_pre/libmhc_ihc_cce.so",
 )
 
@@ -79,6 +80,16 @@ def _load_op():
         "mhc_inc/csrc/cce/mhc_ihc/build_standalone.sh or point "
         "SGLANG_GLM_MHC_IHC_SO at it"
     )
+
+
+@lru_cache(maxsize=1)
+def quant_output_available() -> bool:
+    """Whether the loaded kernel accepts caller-provided y_fp8/y_sf outputs."""
+    op, _ = _load_op()
+    if op is None:
+        return False
+    schema = str(op.default._schema)
+    return "Tensor(a!)? y_fp8=" in schema and "Tensor(b!)? y_sf=" in schema
 
 
 @lru_cache(maxsize=1)
@@ -157,6 +168,8 @@ def mix_a_boundary(
     soft_clamp_limit: Optional[float] = None,
     presplit_fn0: Optional[torch.Tensor] = None,
     presplit_fn1: Optional[torch.Tensor] = None,
+    y_fp8: Optional[torch.Tensor] = None,
+    y_sf: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the fused mHC-post + iHC-pre + FFN-norm boundary on NPU.
 
@@ -179,6 +192,9 @@ def mix_a_boundary(
             kernel accepts them, the in-kernel ``split_fn_bf16_kernel`` is
             skipped and these are used directly.
         presplit_fn1: Optional pre-split bf16 lo block.
+        y_fp8: Optional ``[T, H]`` fp8_e4m3 output; when given with ``y_sf`` the
+            kernel's RMSNorm epilogue also writes MXFP8 into this buffer.
+        y_sf: Optional ``[T, H/64]`` int16 output for the packed UE8M0 scales.
 
     Returns:
         ``(y[T,H] bf16, residual_mid[T,hc,H] bf16, post_next[T,hc,1] fp32)``.
@@ -186,6 +202,10 @@ def mix_a_boundary(
     op, reason = _load_op()
     if op is None:
         raise RuntimeError(f"fused mix_a kernel unavailable: {reason}")
+    if (y_fp8 is None) != (y_sf is None):
+        raise ValueError("y_fp8 and y_sf must both be provided or both be None")
+    if y_fp8 is not None and not quant_output_available():
+        raise RuntimeError("loaded mix_a kernel does not accept y_fp8/y_sf")
     num_tokens, hidden_size = x.shape
     hc_mult = residual.shape[1]
     if post_mix.dim() == 3:
@@ -223,6 +243,8 @@ def mix_a_boundary(
             limit_val,
             fn0=presplit_fn0.contiguous(),
             fn1=presplit_fn1.contiguous(),
+            y_fp8=y_fp8,
+            y_sf=y_sf,
         )
         return y, residual_mid, post_next
 
@@ -241,5 +263,7 @@ def mix_a_boundary(
         float(hc_eps),
         float(hc_post_mult_value),
         limit_val,
+        y_fp8=y_fp8,
+        y_sf=y_sf,
     )
     return y, residual_mid, post_next

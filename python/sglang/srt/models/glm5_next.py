@@ -1291,8 +1291,20 @@ class Glm5NextDecoderLayer(nn.Module):
         from sglang.srt.layers.fused_mhc_ihc_ops import (
             mix_a_boundary,
             mix_a_unavailable_reason,
+            quant_output_available,
         )
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            _SYMM_BUFFERS,
+            deep_gemm_unified_enabled,
+            is_deep_gemm_mega_moe_experts_ready,
+            pod_owns_buffers,
+        )
+        from sglang.srt.environ import envs
 
+        # A fallback path must never inherit a marker set by an earlier layer.
+        experts = getattr(self.mlp, "experts", None)
+        if experts is not None:
+            experts._mega_moe_x_in_buffer = None
         if h_res is None:
             # iHC post path expects a comb matrix; mix_a needs the mHC post's comb.
             return None
@@ -1323,6 +1335,30 @@ class Glm5NextDecoderLayer(nn.Module):
         ):
             return None
         limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        # Fuse the MoE input quantisation into the boundary when the FFN will read
+        # the MegaMoE SymmBuffer: write the normed rows straight into
+        # buffer.x / buffer.x_sf and let forward_deep_gemm_mega_moe skip its own
+        # DynamicMxQuant + two copies.
+        y_fp8 = y_sf = None
+        if experts is not None:
+            if (
+                quant_output_available()
+                and deep_gemm_unified_enabled()
+                and not pod_owns_buffers()
+                and envs.SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY.get() is None
+                and not get_forward().sp_active
+                and is_deep_gemm_mega_moe_experts_ready(experts)
+            ):
+                buf_id = getattr(experts, "_dg_mega_buf_id", None)
+                buffer = _SYMM_BUFFERS.get(buf_id) if buf_id is not None else None
+                if (
+                    buffer is not None
+                    and num_tokens <= buffer.x.shape[0]
+                    and buffer.x.shape[1] == hidden_size
+                    and buffer.x_sf.shape[1] == hidden_size // 64
+                ):
+                    y_fp8 = buffer.x[:num_tokens]
+                    y_sf = buffer.x_sf[:num_tokens]
         # Pass the per-layer pre-split fn blocks when they exist and are on the
         # activation's device; otherwise the kernel splits fn itself. Shape is
         # fixed by presplit_fn_bf16 to what the kernel checks, so no numel test.
@@ -1346,7 +1382,13 @@ class Glm5NextDecoderLayer(nn.Module):
             soft_clamp_limit=limit,
             presplit_fn0=self._hc_ffn_bf16_hi if presplit_ok else None,
             presplit_fn1=self._hc_ffn_bf16_lo if presplit_ok else None,
+            y_fp8=y_fp8,
+            y_sf=y_sf,
         )
+        if y_fp8 is not None:
+            # forward_deep_gemm_mega_moe consumes this marker and uses the rows
+            # already quantised in the SymmBuffer.
+            experts._mega_moe_x_in_buffer = num_tokens
         # residual_mid is [T, hc, H]; downstream expects flattened [T, hc*H].
         # post_next is [T, hc, 1]; MHCState stores h_post and hc_post views it as
         # (T, hc, 1), so the flattened (T, hc) form is the compatible shape.
@@ -2240,6 +2282,24 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
     @torch.no_grad()
     def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> torch.Tensor:
+        # One per-forward scope: the gate's row masks are built once and shared
+        # by every MoE layer. On NPU the fused gate follows
+        # SGLANG_NPU_ENABLE_MEGA_GATE, so the scope must be entered there too.
+        from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
+
+        with mega_gate_forward_scope(forward_batch):
+            return self._forward_impl(
+                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
+
+    def _forward_impl(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
