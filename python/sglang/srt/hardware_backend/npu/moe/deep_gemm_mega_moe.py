@@ -644,6 +644,7 @@ def _deep_gemm_mega_moe_op(
     num_ai_cores: int,
     eplb_row: torch.Tensor,
     topk_in_buffer: bool,
+    x_in_buffer: bool,
 ) -> None:
     import deep_gemm
     use_fake_topk = bool(int(os.getenv("ASCEND_FAKE_TOPK", "0")))
@@ -653,17 +654,18 @@ def _deep_gemm_mega_moe_op(
     num_tokens = x.shape[0]
 
     if num_tokens > 0:
-        import torch_npu
+        if not x_in_buffer:
+            import torch_npu
 
-        x_fp8, x_sf8 = torch_npu.npu_dynamic_mx_quant(
-            x, dst_type=torch.float8_e4m3fn
-        )
-        buffer.x[:num_tokens].copy_(x_fp8)
-        # mxscale is [T, H/64, 2] uint8; packing the trailing pair as int16
-        # yields [T, H/64, 1], so flatten it back to the buffer's [T, H/64].
-        buffer.x_sf[:num_tokens].copy_(
-            x_sf8.view(torch.int16).reshape(num_tokens, -1)
-        )
+            x_fp8, x_sf8 = torch_npu.npu_dynamic_mx_quant(
+                x, dst_type=torch.float8_e4m3fn
+            )
+            buffer.x[:num_tokens].copy_(x_fp8)
+            # mxscale is [T, H/64, 2] uint8; packing the trailing pair as int16
+            # yields [T, H/64, 1], so flatten it back to the buffer's [T, H/64].
+            buffer.x_sf[:num_tokens].copy_(
+                x_sf8.view(torch.int16).reshape(num_tokens, -1)
+            )
         if topk_in_buffer:
             # The fused gate already wrote ids and routed-scaled weights straight
             # into the SymmBuffer; only the fake-topk probe still needs a rewrite.
@@ -737,6 +739,7 @@ def _deep_gemm_mega_moe_op_fake(
     num_ai_cores,
     eplb_row,
     topk_in_buffer,
+    x_in_buffer,
 ):
     return None
 
@@ -762,6 +765,7 @@ def _launch(
     hidden_size: int,
     combine_urma: bool = False,
     topk_in_buffer: bool = False,
+    x_in_buffer: bool = False,
 ) -> torch.Tensor:
     num_tokens = x.shape[0]
 
@@ -827,6 +831,7 @@ def _launch(
         num_ai_cores,
         eplb_row,
         topk_in_buffer,
+        x_in_buffer,
     )
     return y[:num_tokens]
 
@@ -942,6 +947,9 @@ def forward_deep_gemm_mega_moe(
             _log_pod_launch(pod_route.backend, num_tokens)
 
     experts = moe.experts
+    staged_rows = getattr(experts, "_mega_moe_x_in_buffer", None)
+    experts._mega_moe_x_in_buffer = None
+    x_in_buffer = staged_rows is not None and int(staged_rows) == num_tokens
     config = experts.moe_runner_config
     num_shared_experts = 0 if not fused_shared else moe.n_shared_experts
     layer = experts
@@ -1015,6 +1023,7 @@ def forward_deep_gemm_mega_moe(
         moe.config.hidden_size,
         combine_urma=pod_route is not None,
         topk_in_buffer=topk_in_buffer,
+        x_in_buffer=x_in_buffer,
     )
     if shared_output is not None:
         y.add_(shared_output)
