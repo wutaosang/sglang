@@ -1,5 +1,7 @@
 """BF16 and MXFP8 compressor decode for Ascend 950DT 9582. Build and invoke with build_kernel()."""
 
+import os
+
 from functools import lru_cache
 
 import torch

@@ -1,7 +1,13 @@
-"""Single-kernel Tensor interface to the TileLang Ascend MXFP8 MQA kernels.
+"""Single-kernel Tensor interface to the TileLang Ascend MXFP8 MQA paged kernels.
 
 Design guarantees on the default hot path (``check_metadata=False``, preallocated ``out``):
-- Exactly ONE TileLang kernel launch per call (both Prefill and Decode, contiguous and paged).
+- Exactly ONE TileLang kernel launch per call (both Prefill and Decode, direct-paged 144B/132B).
+- Native support for both BF16 (+ host ``weight_scale``) and effective FP32 weights across
+  both Prefill and Decode paths.
+- Decode supports two specialized regimes covering ``q_per_req`` in ``[1, 8]``:
+    * ``q_per_req in (1, 2)`` (Memory-bound): ``decode_membound`` (Flat 1D persistent + 4-stage L1 ring + 2xAIV CacheSF offload).
+    * ``q_per_req in [3, 8]`` (Compute-bound): ``decode_computebound`` (Flat 1D persistent + 4-stage L1 ring + exact odd-Q M64xN128 + adaptive CacheSF offload for Q=3,4).
+- Prefill / ``q_per_req >= 9``: ``prefill`` (``mqa_prefill_kernel``).
 - Ultra-lean Python dispatch: only routing-essential metadata checks run on the hot path;
   full tensor/stride/int32/aliasing/D2H metadata validations run when ``check_metadata=True``.
 - Zero stray PyTorch compute/transpose/copy ops, zero H2D/D2H/D2D transfers, and zero
@@ -16,7 +22,10 @@ from numbers import Real
 
 import torch
 
-_DECODE_AUTO_MAX_ROWS = 768
+DECODE_MIN_Q = 1
+DECODE_MEMBOUND_MAX_Q = 2
+DECODE_MAX_Q = 8
+
 _MODULES: dict[str, object] = {}
 
 
@@ -147,9 +156,9 @@ def _scales(sf, n, device, name):
     )
 
 
-def _size_guard(rows, keys, width):
+def _size_guard(rows, width):
     pitch = (width + 127) // 128 * 128
-    if max(rows * 64 * 128, keys * 128, rows * pitch, pitch) > 2**31 - 1:
+    if max(rows * 64 * 128, rows * pitch, pitch) > 2**31 - 1:
         raise ValueError("shape exceeds int32 kernel indexing")
     return pitch
 
@@ -211,67 +220,70 @@ def _validate_pages(table_rows, req_list, len_list, nreq, tw, npages, width):
 
 
 def _select_prefill(width):
-    return "medium_n160"
+    return "prefill"
+
+
+def _decode_q_per_req(rows, num_requests):
+    """Return valid decode ``q_per_req`` in ``[DECODE_MIN_Q, DECODE_MAX_Q]`` or ``None``."""
+    if not rows or num_requests is None or num_requests <= 0:
+        return None
+    if rows % num_requests != 0:
+        return None
+    q_per_req = rows // num_requests
+    if DECODE_MIN_Q <= q_per_req <= DECODE_MAX_Q:
+        return q_per_req
+    return None
+
+
+def _decode_schedule_for_q(q_per_req):
+    if q_per_req is None:
+        return None
+    if q_per_req <= DECODE_MEMBOUND_MAX_Q:
+        return "decode_membound"
+    return "decode_computebound"
 
 
 def select_schedule(
-    rows, width, *, mode="auto", layout="contiguous", num_requests=None
+    rows, width, *, mode="auto", layout="paged", num_requests=None
 ):
-    """Return the optimal dynamic single-kernel candidate for the workload regime."""
-    if layout not in ("contiguous", "paged"):
-        raise ValueError("layout must be contiguous or paged")
+    """Return the optimal dynamic single-kernel paged candidate for the workload regime."""
+    if layout != "paged":
+        raise ValueError("only paged layout is supported")
     if mode not in ("auto", "prefill", "decode"):
         raise ValueError("mode must be auto, prefill or decode")
     if mode == "prefill":
         return _select_prefill(width)
+    q_per_req = _decode_q_per_req(rows, num_requests)
     if mode == "decode":
-        if not rows or rows % 6 or not width:
+        if not width or q_per_req is None:
             raise ValueError(
-                "decode requires nonempty groups of six rows and positive width"
+                f"decode requires positive width and uniform q_per_req in [{DECODE_MIN_Q}, {DECODE_MAX_Q}]"
             )
-        return "decode_dynamic_" + layout
-    is_q6 = (
-        rows > 0 and width > 0 and rows == num_requests * 6
-        if num_requests is not None
-        else 0 < rows <= _DECODE_AUTO_MAX_ROWS and rows % 6 == 0 and width > 0
-    )
-    if is_q6:
-        return "decode_dynamic_" + layout
+        return _decode_schedule_for_q(q_per_req)
+    if width > 0 and q_per_req is not None:
+        return _decode_schedule_for_q(q_per_req)
     return _select_prefill(width)
 
 
-def _q6_route(schedule, id_values, width, mode, check_metadata, *, valid_shape=True):
-    """Validate Q6 decode eligibility without redundant host sync."""
+def _decode_group_route(
+    schedule, id_values, width, mode, check_metadata, q_per_req, *, valid_shape=True
+):
+    """Validate uniform-Q decode group eligibility without redundant host sync."""
     strict = mode == "decode"
-    if valid_shape:
+    if valid_shape and q_per_req is not None:
         if not check_metadata:
             return schedule
-        if all(len(set(id_values[i : i + 6])) == 1 for i in range(0, len(id_values), 6)):
+        if all(
+            len(set(id_values[i : i + q_per_req])) == 1
+            for i in range(0, len(id_values), q_per_req)
+        ):
             return schedule
     if strict:
         raise ValueError(
-            "decode requires BF16 weights, nonempty storage, compatible dimensions and a shared K start or request ID per Q6 group"
+            f"decode requires nonempty storage, uniform q_per_req in [{DECODE_MIN_Q}, {DECODE_MAX_Q}], "
+            "compatible dimensions, and a shared request ID per decode group"
         )
     return _select_prefill(width)
-
-
-def _launch_contiguous(schedule, width, grid, fused, qs_row_major, ks_row_major, args):
-    if schedule == "decode_dynamic_contiguous":
-        q2, k, qs, ks, weights, starts, ends, y, factor = args
-        nrows = weights.shape[0]
-        pitch = y.stride(0)
-        span = (nrows - 1) * pitch + width
-        out_flat = y.as_strided((span,), (1,))
-        reqs = nrows // 6
-        tiles = (width + 255) >> 8
-        bands = min(tiles, (grid + reqs - 1) // reqs)
-        _get_module(".decode_dynamic_contiguous").compiled(
-            grid, qs_row_major, ks_row_major
-        )(q2, k, qs, ks, weights, starts, ends, out_flat, factor, pitch, tiles, bands)
-        return
-    _get_module(".prefill_" + schedule).compiled_dynamic(
-        grid, fused, qs_row_major, ks_row_major
-    )(*args)
 
 
 def _launch_paged(schedule, width, grid, fused, row_bytes, qs_row_major, args):
@@ -285,150 +297,31 @@ def _launch_paged(schedule, width, grid, fused, row_bytes, qs_row_major, args):
         (64 * row_bytes, row_bytes >> 1, 1),
         (fused_cache.storage_offset() >> 1) + 64,
     )
-    if schedule == "decode_dynamic_paged":
+    if schedule == "decode_membound":
         nreq = block_table.shape[0]
+        q_per_req = weights.shape[0] // nreq
         tiles = (width + 255) >> 8
-        band_shift = (min(tiles, (grid + nreq - 1) // nreq) - 1).bit_length()
-        _get_module(".decode_dynamic_paged").compiled(
-            grid, row_bytes, qs_row_major
+        _get_module(".decode_membound").compiled(
+            grid, q_per_req, fused, row_bytes, qs_row_major
         )(
             q2, cache_k, cache_sf, qs, block_table, row_request, visible, weights, y,
-            factor, tiles, band_shift,
+            factor, tiles,
         )
         return
-    _get_module(".prefill_" + schedule).compiled_paged_dynamic(
+    if schedule == "decode_computebound":
+        nreq = block_table.shape[0]
+        q_per_req = weights.shape[0] // nreq
+        tiles = (width + 255) >> 8
+        _get_module(".decode_computebound").compiled(
+            grid, q_per_req, fused, row_bytes, qs_row_major
+        )(
+            q2, cache_k, cache_sf, qs, block_table, row_request, visible, weights, y,
+            factor, tiles,
+        )
+        return
+    _get_module(".prefill").compiled(
         grid, fused, row_bytes, qs_row_major
     )(q2, cache_k, cache_sf, qs, block_table, row_request, visible, weights, y, factor)
-
-
-def _score_contiguous_checked(
-    q, q_scale, k, k_scale, weights, starts, ends,
-    width, grid, weight_scale, out, mode,
-):
-    _nat(width, "width")
-    if q.ndim not in (3, 4) or q.shape[1:] not in ((64, 128), (1, 64, 128)):
-        raise ValueError("q: expected [rows,64,128] or [rows,1,64,128]")
-    rows, dev = q.shape[0], q.device
-    _tensor(q, "q", q.shape, torch.float8_e4m3fn, dev)
-    _npu(dev)
-    resolved_grid = _resolve_grid(dev, grid)
-    fused, factor = _weight_factor(weights, weight_scale)
-    _tensor(weights, "weights", (rows, 64), weights.dtype, dev)
-    qs, qs_row_major = _scales(q_scale, rows * 64, dev, "q_scale")
-    q2 = q.view(rows * 64, 128)
-    if k.ndim != 2:
-        raise ValueError("k: expected [keys,128]")
-    keys = k.shape[0]
-    _tensor(k, "k", (keys, 128), torch.float8_e4m3fn, dev)
-    ks, ks_row_major = _scales(k_scale, keys, dev, "k_scale")
-    _tensor(starts, "starts", (rows,), torch.int32, dev)
-    _tensor(ends, "ends", (rows,), torch.int32, dev)
-
-    starts_list = starts.tolist()
-    ends_list = ends.tolist()
-    schedule = select_schedule(rows, width, mode=mode)
-    if schedule == "decode_dynamic_contiguous":
-        schedule = _q6_route(
-            schedule, starts_list, width, mode, True, valid_shape=fused and keys > 0
-        )
-    if any(
-        not (0 <= a <= b <= keys and b - a <= width)
-        for a, b in zip(starts_list, ends_list)
-    ):
-        raise ValueError("invalid row bounds or width smaller than a visible row")
-    pitch = _size_guard(rows, keys, width)
-    y = _output_checked(
-        q, rows, pitch, out,
-        strided_width=width if schedule == "decode_dynamic_contiguous" else None,
-    )
-    _check_storage([y], [q2, k, qs, ks, weights, starts, ends])
-    if rows and width and keys:
-        _launch_contiguous(
-            schedule, width, resolved_grid, fused, qs_row_major, ks_row_major,
-            (q2, k, qs, ks, weights, starts, ends, y, factor),
-        )
-    return y if y.shape[1] == width else y[:, :width]
-
-
-def score_contiguous(
-    q,
-    q_scale,
-    k,
-    k_scale,
-    weights,
-    starts,
-    ends,
-    *,
-    width,
-    grid=None,
-    weight_scale=None,
-    out=None,
-    check_metadata=False,
-    mode="auto",
-):
-    """Single-kernel contiguous MQA scoring.
-
-    Default ``check_metadata=False`` takes the minimal-overhead hot path (zero D2H sync).
-    Pass ``check_metadata=True`` for full tensor, aliasing, and host-side bounds checks.
-    """
-    if check_metadata:
-        return _score_contiguous_checked(
-            q, q_scale, k, k_scale, weights, starts, ends,
-            width, grid, weight_scale, out, mode,
-        )
-    dev = q.device
-    if dev.type != "npu":
-        _npu(dev)
-    rows = q.shape[0]
-    keys = k.shape[0]
-    resolved_grid = _device_cores(dev) if grid is None else grid
-    w_dtype = weights.dtype
-    if w_dtype == torch.bfloat16:
-        fused = True
-        if weight_scale is None or type(weight_scale) is bool:
-            raise ValueError(
-                "expected BF16 weights plus a finite host weight_scale, or effective FP32 weights"
-            )
-        factor = float(weight_scale)
-    elif w_dtype == torch.float32:
-        fused = False
-        factor = 1.0
-    else:
-        raise ValueError(
-            "expected BF16 weights plus a finite host weight_scale, or effective FP32 weights"
-        )
-    if mode == "auto":
-        is_decode = (
-            fused
-            and 0 < rows <= _DECODE_AUTO_MAX_ROWS
-            and rows % 6 == 0
-            and width > 0
-            and keys > 0
-        )
-    elif mode == "decode":
-        if not (fused and rows > 0 and rows % 6 == 0 and width > 0 and keys > 0):
-            raise ValueError(
-                "decode requires BF16 weights, nonempty storage, compatible dimensions and a shared K start or request ID per Q6 group"
-            )
-        is_decode = True
-    elif mode == "prefill":
-        is_decode = False
-    else:
-        raise ValueError("mode must be auto, prefill or decode")
-    if out is None:
-        y = torch.empty((rows, (width + 127) // 128 * 128), dtype=torch.float32, device=dev)
-    else:
-        y = out
-    if rows and width and keys:
-        q2 = q.view(rows * 64, 128)
-        qs, qs_row_major = _scales_fast(q_scale, rows * 64)
-        ks, ks_row_major = _scales_fast(k_scale, keys)
-        schedule = "decode_dynamic_contiguous" if is_decode else "medium_n160"
-        _launch_contiguous(
-            schedule, width, resolved_grid, fused, qs_row_major, ks_row_major,
-            (q2, k, qs, ks, weights, starts, ends, y, factor),
-        )
-    return y if y.shape[1] == width else y[:, :width]
 
 
 def _score_paged_checked(
@@ -470,26 +363,27 @@ def _score_paged_checked(
     vis_list = visible.tolist()
     table_rows = block_table.tolist()
 
+    q_per_req = _decode_q_per_req(rows, nreq)
     schedule = select_schedule(
         rows, width, mode=mode, layout="paged", num_requests=nreq
     )
-    if schedule == "decode_dynamic_paged":
-        schedule = _q6_route(
+    if schedule in ("decode_membound", "decode_computebound"):
+        schedule = _decode_group_route(
             schedule,
             req_list,
             width,
             mode,
             True,
+            q_per_req,
             valid_shape=(
-                fused
-                and nreq == rows // 6
+                q_per_req is not None
                 and width <= tw * 128
                 and 0 < pages * page_bytes < 2**31
             ),
         )
     if max(pages * page_bytes, nreq * tw) > 2**31 - 1:
         raise ValueError("page cache or table exceeds int32 indexing")
-    pitch = _size_guard(rows, 0, width)
+    pitch = _size_guard(rows, width)
     _validate_pages(table_rows, req_list, vis_list, nreq, tw, pages, width)
     y = _output_checked(
         q, rows, pitch, out, strided_width=width if width > 0 else None
@@ -524,6 +418,9 @@ def score_paged(
     Reads compressor P128 cache ``[pages, 128, 1, 144]`` (or unpadded ``132``) directly
     via MTE2 strided ND->NZ and DN->NZ with zero gather kernel, zero workspace, and
     minimal CPU hot-path overhead under default ``check_metadata=False``.
+    Supports both BF16 (with host ``weight_scale``) and effective FP32 weights across
+    Prefill and Decode, and generalized Decode query counts ``q_per_req`` in ``[1, 8]``
+    (``[1, 2]`` -> ``decode_membound``, ``[3, 8]`` -> ``decode_computebound``).
     Pass ``check_metadata=True`` for full tensor, aliasing, and host-side page/bounds checks.
     """
     if check_metadata:
@@ -562,26 +459,24 @@ def score_paged(
         raise ValueError(
             "expected BF16 weights plus a finite host weight_scale, or effective FP32 weights"
         )
+    q_per_req = (
+        rows // nreq
+        if (nreq > 0 and rows > 0 and rows % nreq == 0)
+        else 0
+    )
+    decode_ok = (
+        DECODE_MIN_Q <= q_per_req <= DECODE_MAX_Q
+        and width > 0
+        and width <= tw * 128
+        and 0 < pages * 128 * row_bytes < 2147483648
+    )
     if mode == "auto":
-        is_decode = (
-            fused
-            and rows > 0
-            and width > 0
-            and rows == nreq * 6
-            and width <= tw * 128
-            and 0 < pages * 128 * row_bytes < 2147483648
-        )
+        is_decode = decode_ok
     elif mode == "decode":
-        if not (
-            fused
-            and rows > 0
-            and width > 0
-            and rows == nreq * 6
-            and width <= tw * 128
-            and 0 < pages * 128 * row_bytes < 2147483648
-        ):
+        if not decode_ok:
             raise ValueError(
-                "decode requires BF16 weights, nonempty storage, compatible dimensions and a shared K start or request ID per Q6 group"
+                f"decode requires nonempty storage, uniform q_per_req in [{DECODE_MIN_Q}, {DECODE_MAX_Q}], "
+                "compatible dimensions, and a shared request ID per decode group"
             )
         is_decode = True
     elif mode == "prefill":
@@ -595,7 +490,14 @@ def score_paged(
     if rows and width and pages and nreq and tw:
         q2 = q.view(rows * 64, 128)
         qs, qs_row_major = _scales_fast(q_scale, rows * 64)
-        schedule = "decode_dynamic_paged" if is_decode else "medium_n160"
+        if is_decode:
+            schedule = (
+                "decode_membound"
+                if q_per_req <= DECODE_MEMBOUND_MAX_Q
+                else "decode_computebound"
+            )
+        else:
+            schedule = "prefill"
         _launch_paged(
             schedule, width, resolved_grid, fused, row_bytes, qs_row_major,
             (q2, fused_cache, qs, block_table, row_request, visible, weights, y, factor),

@@ -493,7 +493,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # The compressor writes every row the SFA can reach; unreachable
             # lanes (an invalid ``raw_idx``) are skipped by the operator.
             self.csa_raw_kv_ring = [
-                torch.empty(
+                torch.zeros(
                     (self.csa_num_request_slots, self.csa_ring_size, raw_row_width),
                     dtype=raw_dtype,
                     device=device,
@@ -857,16 +857,23 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 "GLM-CSA needs a state sub-pool (mamba_pool) to carry its "
                 "continuation rings; this pool has none"
             )
-        siblings = getattr(state_pool, "_slot_siblings", ())
-        for sibling in siblings:
-            if isinstance(sibling, CsaRingPool):
-                return sibling
         layers = self.csa_layer_ids()
         if not layers:
             raise RuntimeError(
                 "GLM-CSA: this pool reports no CSA layers, so it has no ring to "
                 "build; the layer mapping is empty"
             )
+        # Reuse a sibling only when it indexes exactly this pool's layers. A
+        # draft shares the target's state pool but owns a private pool whose
+        # local layer id is [0]; reusing the target's ring (target layer ids)
+        # would make that lookup miss and, worse, alias the draft onto a
+        # target layer's rings.
+        siblings = getattr(state_pool, "_slot_siblings", ())
+        for sibling in siblings:
+            if isinstance(sibling, CsaRingPool) and set(sibling.layer_map) == set(
+                layers
+            ):
+                return sibling
         size = int(getattr(state_pool, "size", 0) or 0)
         if size <= 0:
             raise RuntimeError(
@@ -998,10 +1005,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         """
         i = self.csa_index(layer_id)
         flat = self.csa_raw_kv_ring[i].reshape(-1, self.csa_raw_kv_ring[i].shape[-1])
-        if self.csa_kv_mxfp8 and raw.dtype != torch.uint8:
-            raw = mx_quant_rows(raw.reshape(-1, raw.shape[-1]), self.csa_mx_block)
+        raw = raw.reshape(-1, raw.shape[-1])
+        if flat.dtype == torch.uint8 and raw.dtype != torch.uint8:
+            raw = mx_quant_rows(raw, self.csa_mx_block)
         else:
-            raw = raw.reshape(-1, raw.shape[-1]).to(flat.dtype)
+            raw = raw.to(flat.dtype)
         flat[ring_loc.reshape(-1)] = raw
 
     # ------------------------------------------------------------------

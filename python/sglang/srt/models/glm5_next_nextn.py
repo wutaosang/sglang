@@ -12,11 +12,79 @@
 # limitations under the License.
 # ==============================================================================
 
+import copy
+import glob
+import json
 import logging
+import os
+import struct
 
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.utils import WeightsMapper
+
+
+# Truncated deployments keep only a few target layers but the checkpoint still
+# stores the MTP block at its physical layer index (e.g. 78). The draft-local
+# runtime index stays 0; the physical id only names weights/quant descriptions.
+_MTP_LAYER_ID_CACHE: dict[str, int] = {}
+
+
+def _probe_mtp_layer_id(model_path: str | None) -> int | None:
+    if not model_path or not os.path.isdir(model_path):
+        return None
+    if model_path in _MTP_LAYER_ID_CACHE:
+        return _MTP_LAYER_ID_CACHE[model_path]
+    found = None
+    for path in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
+        try:
+            with open(path, "rb") as fh:
+                header_len = struct.unpack("<Q", fh.read(8))[0]
+                header = json.loads(fh.read(header_len))
+        except (OSError, ValueError, struct.error):
+            continue
+        for key in header:
+            if key.endswith(".enorm.weight") and ".layers." in key:
+                try:
+                    found = int(key.split(".layers.")[-1].split(".")[0])
+                except ValueError:
+                    found = None
+                break
+        if found is not None:
+            break
+    _MTP_LAYER_ID_CACHE[model_path] = found
+    return found
+
+
+def _resolve_mtp_layer_id(config) -> int:
+    text_config = getattr(config, "text_config", config)
+    explicit = getattr(text_config, "mtp_layer_id", None)
+    if explicit is None:
+        explicit = getattr(config, "mtp_layer_id", None)
+    if explicit is not None:
+        return int(explicit)
+
+    model_path = getattr(config, "_name_or_path", None) or getattr(
+        text_config, "_name_or_path", None
+    )
+    if not model_path:
+        try:
+            from sglang.srt.runtime_context import get_model
+
+            model_path = get_model().model_path
+        except Exception:
+            model_path = None
+    probed = _probe_mtp_layer_id(model_path)
+    if probed is not None:
+        return probed
+    return int(text_config.num_hidden_layers)
+
+
+def _build_glm_csa_mtp_decoder(config, layer_id, **kwargs):
+    from sglang.srt.models.glm5_next import Glm5NextDecoderLayer
+
+    return Glm5NextDecoderLayer(config, layer_id, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +101,7 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> WeightsMapper:
-        text_config = getattr(config, "text_config", config)
-        n = text_config.num_hidden_layers
+        n = _resolve_mtp_layer_id(config)
         # lookups arrive as checkpoint and normalized names, so every rule has both forms
         draft_rules: dict[str, str] = {}
         for ckpt_prefix in (f"model.language_model.layers.{n}", f"model.layers.{n}"):
@@ -59,7 +126,10 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             if isinstance(raw_quant_config, dict)
             else []
         )
-        nextn_layer_pattern = f"model.layers.{config.num_hidden_layers}.*"
+        nextn_layer_id = getattr(config, "mtp_layer_id", None)
+        if nextn_layer_id is None:
+            nextn_layer_id = _resolve_mtp_layer_id(config)
+        nextn_layer_pattern = f"model.layers.{nextn_layer_id}.*"
         if nextn_layer_pattern in ignored:
             logger.warning(
                 "GLM5 NextN layer %s is checkpoint-declared unquantized; "
@@ -70,8 +140,20 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         return super()._resolve_nextn_quant_config(config, quant_config)
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        text_config = getattr(config, "text_config", config)
+        mtp_layer_id = _resolve_mtp_layer_id(config)
+        # The draft is a standalone copy: give it its physical MTP layer id for
+        # weight/quant names and swap in the checkpoint-matching CSA decoder.
+        # The checkpoint MTP block has no hc_* tensors, so it uses a plain
+        # residual instead of the target's multi-stream mHC.
+        draft_config = copy.copy(text_config)
+        draft_config.mtp_layer_id = mtp_layer_id
+        draft_config.nextn_decoder_factory = _build_glm_csa_mtp_decoder
+        draft_config.mhc = False
+        if hasattr(draft_config, "is_csa"):
+            draft_config.is_csa = True
         super().__init__(
-            getattr(config, "text_config", config),
+            draft_config,
             quant_config=quant_config,
             prefix=prefix,
         )
@@ -84,7 +166,9 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
             self.fuse_qkv_a_proj = getattr(self.config, "q_lora_rank", None) is not None
-        layer_id = self.config.num_hidden_layers
+        layer_id = getattr(
+            self.config, "mtp_layer_id", self.config.num_hidden_layers
+        )
         layer_prefixes = (
             f"model.layers.{layer_id}.",
             f"model.language_model.layers.{layer_id}.",

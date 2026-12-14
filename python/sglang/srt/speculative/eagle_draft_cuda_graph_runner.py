@@ -564,6 +564,17 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             ),
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
+        # GLM-CSA's graph-safe decode path (fused mxfp8 indexer + SFA) is
+        # gated on ``can_run_decode_cuda_graph``.  The capture batch is built
+        # here without going through the scheduler's DP vote, so the attribute
+        # keeps its default ``False`` and the CSA layer falls back to the
+        # host-side eager path.  That path cannot run inside a capture (its
+        # per-request setup does H2D copies: 107030), and its dummy
+        # ``seq_lens == 0`` makes it skip every request, leaving the captured
+        # draft graph with a constant-zero attention.  Mark the capture batch
+        # as graph-capable so the layer records the device-only path instead;
+        # replay still uses the per-step attention backend's metadata update.
+        forward_batch.can_run_decode_cuda_graph = True
         if (
             self.make_draft_step_fold is not None
             and self.topk == 1
