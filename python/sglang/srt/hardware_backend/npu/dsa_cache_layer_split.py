@@ -716,7 +716,7 @@ class LayerSplitNPUMLATokenToKVPool(NPUMLATokenToKVPool):
         count divided by the group count — not the raw entry count.
         """
         groups = 1  # latent k (v stays packed into k in c8 mode)
-        if not self.dsa_kv_cache_store_c8:
+        if not self.dsa_kv_cache_store_c8 and getattr(self, "kr_cache_dim", 1) > 0:
             groups += 1  # v
         if self.index_head_dim is not None:
             groups += 1  # indexer k

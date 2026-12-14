@@ -1327,9 +1327,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             for buffer, layer_id in zip(self.k_buffer, kv_layer_ids, strict=True)
         ]
         if not self.dsa_kv_cache_store_c8:
+            # No-RoPE models (e.g. GLM-CSA with use_rope=false) allocate a
+            # zero-width v_buffer; omit empty buffers so transport registration
+            # and transfer stay aligned.
             entries += [
                 (buffer, global_kv, layer_id)
                 for buffer, layer_id in zip(self.v_buffer, kv_layer_ids, strict=True)
+                if buffer.nbytes > 0
             ]
         if self.index_head_dim is not None:
             entries += [
