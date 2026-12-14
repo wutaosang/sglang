@@ -822,9 +822,10 @@ class GlmCsaIndexer(nn.Module):
                 (``mxfp8_logits_pitch(tw * 128)``) kept fixed across graph
                 replay; reused by ``deep_select.topk`` zero-copy when its row
                 stride is continuous (the v4 recommendation).
-            mode: ``"auto"`` / ``"prefill"`` / ``"decode"``.  ``mode="auto"``
-                routes a Q6 batch to the paged decode kernel and everything else
-                to the unified prefill kernel; ``"decode_reuse"`` was removed.
+            mode: ``"auto"`` / ``"prefill"`` / ``"decode"``.  v7 routes a
+                uniform ``q_per_req`` in ``[1, 8]`` to ``decode_membound``
+                (Q<=2) or ``decode_computebound`` (Q>=3); wider or non-uniform
+                batches use ``prefill``.
 
         Returns:
             ``[T, index_topk]`` long block ids relative to each request's
@@ -869,7 +870,7 @@ class GlmCsaIndexer(nn.Module):
         # ``deep_select.topk`` already drops columns past ``visible`` and fills
         # empty lanes with -1, so no post-mask is needed; only pad the lane count
         # up to ``index_topk`` when the page span was narrower.
-        return self._pad_topk(topk_idx.to(torch.long), self.index_topk)
+        return self._pad_topk(topk_idx, self.index_topk)
 
     def forward_indexer_opentile(
         self,

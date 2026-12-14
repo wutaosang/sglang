@@ -846,7 +846,10 @@ class Glm5NextDecoderLayer(nn.Module):
         )
         self.layer_id = layer_id
         self.is_nextn = is_nextn
-        self.is_linear_attn = config.is_kda_layer(layer_id)
+        # The MTP/NextN slot reuses the draft-local index 0, which is a KDA
+        # layer in the target config. The checkpoint's MTP block is CSA, so the
+        # draft must skip the KDA branch and take the CSA attention.
+        self.is_linear_attn = (not is_nextn) and config.is_kda_layer(layer_id)
         self.is_csa = bool(getattr(config, "is_csa", False))
 
         if self.is_linear_attn:
@@ -2274,10 +2277,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if hasattr(self.config, "num_nextn_predict_layers"):
                 num_nextn_layers = self.config.num_nextn_predict_layers
                 assert num_nextn_layers == 1, "Only 1 nextn layer is supported"
-                nextn_layer_id = (
+                nextn_layer_id = getattr(
+                    self.config,
+                    "mtp_layer_id",
                     0
                     if self.config.num_hidden_layers == 1
-                    else self.config.num_hidden_layers
+                    else self.config.num_hidden_layers,
                 )
             else:
                 raise ValueError("num_nextn_predict_layers is not in the config")

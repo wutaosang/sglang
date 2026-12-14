@@ -303,10 +303,10 @@ def compressed_block_topk_mxfp8(
         topk: lanes in the answer.
         logits_out: optional preallocated ``[T, pitch]`` fp32 score buffer,
             ``pitch >= width`` (``mxfp8_logits_pitch(width)``).
-        mode: ``"prefill"`` / ``"decode"`` / ``"auto"``.  ``"auto"`` routes to
-            the decode kernel only for a Q6 batch (``rows == nreq * 6``) and to
-            the unified ``medium_n160`` prefill kernel otherwise; pass the stage
-            explicitly to pin it (``"decode_reuse"`` no longer exists).
+        mode: ``"prefill"`` / ``"decode"`` / ``"auto"``.  v7 routes a uniform
+            ``q_per_req`` in ``[1, 8]`` to ``decode_membound`` (Q<=2) or
+            ``decode_computebound`` (Q>=3); wider or non-uniform batches use
+            ``prefill``.  Pass the stage explicitly to pin it.
 
     Returns:
         ``[T, topk]`` int32 block ids relative to each request's history

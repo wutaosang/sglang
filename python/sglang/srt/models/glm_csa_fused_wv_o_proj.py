@@ -238,7 +238,7 @@ class FusedWaWoProj:
         if bias is not None and bias.numel():
             logger.info("CSA layer %d: fused wa->wo skipped (wo_b bias unsupported)", attn.layer_id)
             return None
-        args = dict(out=torch.empty((0, hidden), dtype=torch.bfloat16, device=dev))
+        args = dict(hidden=hidden)
         args.update(wv_weight=wa.to(dev), o_weight=(o_data, o_sf))
         self._args = args
         logger.info(
@@ -255,12 +255,12 @@ class FusedWaWoProj:
         if args is None:
             return None
         t = x3d.size(0)
-        out = args["out"]
-        if out.size(0) < t:
-            out = args["out"] = torch.empty(
-                (t, out.size(1)), dtype=torch.bfloat16, device=out.device
-            )
-        y = out[:t]
+        # Transient per-call output (FIA-style). Under graph capture this
+        # allocation lands in the graph's private memory pool, so the captured
+        # address is owned by the graph and never reused by a later eager call.
+        y = torch.empty(
+            (t, args["hidden"]), dtype=torch.bfloat16, device=x3d.device
+        )
         api = _load_v41f()
         if api is None:
             return None

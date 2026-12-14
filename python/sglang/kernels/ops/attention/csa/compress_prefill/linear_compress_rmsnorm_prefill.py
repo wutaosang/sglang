@@ -1,5 +1,6 @@
 """BF16 and MXFP8 compressor prefill for Ascend 950DT. Public entry: build_kernel."""
 
+import os
 import torch
 import torch_npu
 import tilelang

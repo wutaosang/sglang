@@ -65,6 +65,12 @@ def resolve_draft_extend_seq_len_fill_value(
     dsa_index_kpool = getattr(full_attn_backend, "dsa_index_kpool", 1)
     if dsa_index_kpool > 1:
         fill_value = max(fill_value, captured_req_width + dsa_index_kpool)
+    # GLM-CSA's draft-extend graph runs its compressor through the q<=6 decode
+    # kernel's ``full_segments`` variant, which rejects an all-ghost batch
+    # (``seq_lens == 0`` -> ``start_pos = -1``, ``seqused = 0``) with aclError
+    # 107030 while capturing.  A non-zero fill makes the capture forward a
+    # normal (non-ghost) extend; replay still overwrites ``seq_lens`` with the
+    # real per-request values before the graph runs.
     return fill_value
 
 
@@ -198,9 +204,34 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if _hidden_size is not None
                 else None
             )
+            # GLM-CSA detection from config (``compress_ratio`` is CSA-only);
+            # backend-attribute probing proved unreliable for the wrapped
+            # draft-extend backend.
+            def _hf_get(_o, _n):
+                if _o is None:
+                    return None
+                if isinstance(_o, dict):
+                    return _o.get(_n)
+                return getattr(_o, _n, None)
+
+            try:
+                _hf = self.model_runner.model_config.hf_config
+                _tc = _hf_get(_hf, "text_config") or _hf
+                self._is_csa_model = (
+                    _hf_get(_tc, "compress_ratio") is not None
+                    or _hf_get(_hf, "compress_ratio") is not None
+                )
+            except Exception:
+                self._is_csa_model = False
             self.seq_len_fill_value = resolve_draft_extend_seq_len_fill_value(
                 self.draft_extend_attn_backend, self.captured_req_width
             )
+            if self._is_csa_model:
+                # Non-zero synthetic history: the capture forward must be a
+                # normal (non-ghost) extend; replay overwrites ``seq_lens``.
+                self.seq_len_fill_value = max(
+                    self.seq_len_fill_value, self.captured_req_width
+                )
             seq_lens = torch.full(
                 (self.max_bs,), self.seq_len_fill_value, dtype=torch.int64
             )
@@ -377,7 +408,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     def _make_graph_key(self, bs, variant_label=None, attention_variant=None):
         return ShapeKey(size=bs, attention_variant=attention_variant)
 
+    def capture(self):
+        if getattr(self, "_disable_csa_graph", False):
+            return
+        super().capture()
+
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if getattr(self, "_disable_csa_graph", False):
+            return False
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
@@ -449,6 +487,19 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             else None
         )
         num_correct_drafts = buffers.num_correct_drafts[:bs]
+        # GLM-CSA: the graph-recorded indexer feeds its scores to the
+        # Ascend ``deep_select.topk`` kernel, which errors (107030) when the
+        # captured causal cut is all zero -- the capture buffers hold
+        # ``positions == 0``.  Give the capture forward a non-zero, per-request
+        # periodic position pattern; replay overwrites the buffer with the
+        # real positions before the graph runs.
+        if getattr(self, "_is_csa_model", False):
+            positions.copy_(
+                torch.arange(
+                    num_tokens, dtype=positions.dtype, device=positions.device
+                )
+                % self.captured_req_width
+            )
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
         next_token_logits_buffer = buffers.next_token_logits_buffer[:bs]
@@ -523,6 +574,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             capture_hidden_mode=CaptureHiddenMode.LAST,
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
+        # The draft-extend batch is built here without the scheduler's DP
+        # vote, so ``can_run_decode_cuda_graph`` keeps its default False and the
+        # CSA layer falls back to its host-side eager path -- which cannot run
+        # inside a capture and whose dummy ``seq_lens == 0`` makes it skip every
+        # request (a constant-zero attention baked into the graph).  Mark the
+        # batch graph-capable so the layer records the device-only path; replay
+        # still refreshes the metadata from the per-step seq_lens/positions.
+        forward_batch.can_run_decode_cuda_graph = True
 
         if self.buffers.dsa_seed_topk_capture is not None:
             spec_info.dsa_seed_topk_capture = self.buffers.dsa_seed_topk_capture[
@@ -546,6 +605,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         def run_once():
             self.draft_extend_attn_backend.init_forward_metadata_in_graph(forward_batch)
+            # The draft-extend backend is not the ``GlmCsaAttnBackend`` wrapper,
+            # so the call above does not build CSA's graph metadata.  Do it
+            # here, before the model layers run, so the capture records the
+            # update once and every CSA layer reads it from the shared cache.
+            if getattr(self, "_is_csa_model", False):
+                from sglang.srt.layers.attention.glm_csa_backend import (
+                    GlmCsaAttnBackend,
+                )
+
+                GlmCsaAttnBackend.prepare_graph_metadata(
+                    forward_batch, forward_batch.positions
+                )
             if (
                 self._runtime_optimization
                 and self.draft_extend_attn_backend.shared_read_ends(self.forward_mode)
