@@ -1868,8 +1868,11 @@ class KVCacheConfigurator:
         )
         # GLM-CSA implements its own packed MXFP8 KV pool (glm_csa_memory_pool),
         # so it does not need the in-tree block-scaled MHA/MLA pool seam.
+        _hf = self.model_config.hf_config
+        _text = _hf.get_text_config() if hasattr(_hf, "get_text_config") else _hf
         _is_glm_csa_model = (
-            getattr(self.model_config.hf_config, "model_type", None) == "glm_csa"
+            getattr(_hf, "model_type", None) == "glm_csa"
+            or bool(getattr(_text, "is_csa", False))
         )
         if (
             is_float4_e2m1fn_x2(self.kv_cache_dtype)
@@ -1899,7 +1902,20 @@ class KVCacheConfigurator:
             get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
         ):
             self._reject_registered_kv_cache_dtype(pool="the Ascend KV pool")
-            if self.is_hybrid_swa:
+            if _is_glm_csa_model and self.is_draft_worker:
+                # The CSA draft's text config clears linear_attn_config, so it
+                # has no mambaish config and would fall into the MLA pool above.
+                # Its decoder still uses GlmCsaAttention, which requires the
+                # packed GlmCsaTokenToKVPool with draft-local layer id [0].
+                token_to_kv_pool = self._build_hybrid_linear_kv_pool(
+                    max_total_num_tokens=sizes.max_total_num_tokens,
+                    req_to_token_pool=req_to_token_pool,
+                    state_pool=None if state is None else state.pool,
+                    mha_pool_class=mha_pool_class,
+                    mla_pool_class=mla_pool_class,
+                    dsa_pool_class=dsa_pool_class,
+                )
+            elif self.is_hybrid_swa:
                 token_to_kv_pool = self._build_ascend_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
@@ -2894,7 +2910,23 @@ class KVCacheConfigurator:
             }
             if _is_npu:
                 extra_args["use_combined_kv_buffer"] = self.use_combined_kv_buffer
-            if is_deepseek_dsa(self.model_config.hf_config):
+            # A GLM-CSA draft is named *NextN and carries index_topk, so the
+            # generic DSA probe matches it, but its full-attention layers use
+            # the CSA pool's own compressed/indexer buffers, not a DSA cache.
+            _csa_hf = self.model_config.hf_config
+            _csa_text = (
+                _csa_hf.get_text_config()
+                if hasattr(_csa_hf, "get_text_config")
+                else _csa_hf
+            )
+            _csa_model = (
+                getattr(_csa_hf, "model_type", None) == "glm_csa"
+                or bool(getattr(_csa_text, "is_csa", False))
+            )
+            if (
+                is_deepseek_dsa(self.model_config.hf_config)
+                and not _csa_model
+            ):
                 dsa_index_kpool = get_dsa_index_kpool(self.model_config.hf_config)
                 extra_args.update(
                     use_dsa=True,
@@ -2987,8 +3019,13 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
+        _hf = self.model_config.hf_config
+        _text = _hf.get_text_config() if hasattr(_hf, "get_text_config") else _hf
+        # The draft worker shares the CSA checkpoint; its architecture name is
+        # rewritten to NextN but the text config still declares is_csa.
         is_glm_csa = (
-            getattr(self.model_config.hf_config, "model_type", None) == "glm_csa"
+            getattr(_hf, "model_type", None) == "glm_csa"
+            or bool(getattr(_text, "is_csa", False))
         )
         if qsa_profile is None and is_glm_csa:
             from sglang.srt.mem_cache.glm_csa_memory_pool import (
@@ -3033,7 +3070,13 @@ class KVCacheConfigurator:
             head_num=self.model_config.get_num_kv_heads(
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),
-            head_dim=self.model_config.head_dim,
+            head_dim=(
+                # The CSA checkpoint's head dim lives on the text config; the
+                # *NextN draft otherwise inherits the MLA default (256).
+                int(text_config.head_dim)
+                if (qsa_profile is None and is_glm_csa)
+                else self.model_config.head_dim
+            ),
             # if draft worker, we only need 1 attention layer's kv pool
             full_attention_layer_ids=full_attention_layer_ids,
             device=self.device,

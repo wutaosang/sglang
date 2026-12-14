@@ -125,20 +125,40 @@ class DeepseekModelNextN(nn.Module):
         if _is_npu and (
             get_spec().speculative_draft_model_path == get_model().model_path
         ):
-            layer_name = "layers." + str(config.num_hidden_layers)
+            # mtp_layer_id lets a truncated model point the draft module at
+            # the checkpoint's physical MTP layer (used for quant descriptions)
+            # while the runtime layer index stays 0.
+            layer_name = "layers." + str(
+                getattr(config, "mtp_layer_id", config.num_hidden_layers)
+            )
+
+        # Optional model-specific decoder (e.g. GLM-CSA uses a custom attention
+        # for its checkpoint's MTP layer). Falls back to the generic MLA decoder.
+        decoder_factory = getattr(config, "nextn_decoder_factory", None)
 
         self.quant_config = quant_config
         with layer_stack():
-            self.decoder = DeepseekV2DecoderLayer(
-                config,
-                0,
-                quant_config=quant_config,
-                moe_quant_config_override=moe_quant_config_override,
-                is_nextn=True,
-                prefix=add_prefix(layer_name, prefix),
-                alt_stream=self.alt_stream,
-                skip_rope=config.qk_rope_head_dim == 0,
-            )
+            if decoder_factory is not None:
+                self.decoder = decoder_factory(
+                    config,
+                    0,
+                    quant_config=quant_config,
+                    moe_quant_config_override=moe_quant_config_override,
+                    is_nextn=True,
+                    prefix=add_prefix(layer_name, prefix),
+                    alt_stream=self.alt_stream,
+                )
+            else:
+                self.decoder = DeepseekV2DecoderLayer(
+                    config,
+                    0,
+                    quant_config=quant_config,
+                    moe_quant_config_override=moe_quant_config_override,
+                    is_nextn=True,
+                    prefix=add_prefix(layer_name, prefix),
+                    alt_stream=self.alt_stream,
+                    skip_rope=config.qk_rope_head_dim == 0,
+                )
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
