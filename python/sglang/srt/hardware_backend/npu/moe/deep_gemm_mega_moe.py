@@ -914,6 +914,43 @@ def _npu_eplb_load_row(moe):
     )
 
 
+# The FFN input boundary resolves this step's buffer before the MoE layer runs,
+# so the route is staged per layer and replayed instead of being selected twice.
+_PENDING_ROUTE_ATTR = "_mega_moe_pending_route"
+_UNSET_PENDING_ROUTE = object()
+
+
+def resolve_mega_moe_buffer(moe, num_tokens: int, forward_batch):
+    """Resolve the (POD route, SymmBuffer) this step's MegaMoE will read.
+
+    ``forward_deep_gemm_mega_moe`` picks the route (or the shared MTE buffer)
+    from ``num_tokens`` and ``forward_mode``, both fixed for the step.  The FFN
+    input boundary runs before the MoE layer and must stage the quantised
+    activation into that same buffer, so it resolves the route here and stashes
+    it for the launch to replay.
+    """
+    pod_route = _select_pod_route(moe, num_tokens, forward_batch)
+    if pod_route is not None:
+        return pod_route, _SYMM_BUFFERS[pod_route.buf_id]
+    from sglang.srt.runtime_context import get_parallel
+
+    experts = moe.experts
+    if getattr(experts, "_dg_mega_buf_id", None) is None:
+        config = experts.moe_runner_config
+        group = get_parallel().moe_ep_group.device_group
+        _, buf_id = _get_symm_buffer_by_geometry(
+            group,
+            deep_gemm_moe_tcap(),
+            experts.num_experts,
+            config.top_k,
+            moe.config.hidden_size,
+            moe.config.moe_intermediate_size,
+            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts,
+        )
+        experts._dg_mega_buf_id = buf_id
+    return None, _SYMM_BUFFERS[experts._dg_mega_buf_id]
+
+
 def forward_deep_gemm_mega_moe(
     moe,
     hidden_states: torch.Tensor,
@@ -937,16 +974,28 @@ def forward_deep_gemm_mega_moe(
     fused_shared = moe.mega_shared_l1_weights is not None
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
+    # The FFN boundary may have resolved this step's buffer to stage the
+    # quantised activation into it.  Replay that route only when the row count
+    # matches, so a boundary/launch shape mismatch cannot reuse the wrong one.
+    experts = moe.experts
+    pending = getattr(experts, _PENDING_ROUTE_ATTR, _UNSET_PENDING_ROUTE)
+    setattr(experts, _PENDING_ROUTE_ATTR, _UNSET_PENDING_ROUTE)
+    reuse_pending = (
+        pending is not _UNSET_PENDING_ROUTE and pending[0] == num_tokens
+    )
     # The POD Combine serves only rank-uniform low-latency buckets; every other
     # shape keeps the shared MTE buffer.
-    pod_route = _select_pod_route(moe, num_tokens, forward_batch)
+    pod_route = (
+        pending[1]
+        if reuse_pending
+        else _select_pod_route(moe, num_tokens, forward_batch)
+    )
     if pod_route is not None:
         from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import _log_pod_launch
 
         if pod_route.log_launch:
             _log_pod_launch(pod_route.backend, num_tokens)
 
-    experts = moe.experts
     staged_rows = getattr(experts, "_mega_moe_x_in_buffer", None)
     experts._mega_moe_x_in_buffer = None
     x_in_buffer = staged_rows is not None and int(staged_rows) == num_tokens
