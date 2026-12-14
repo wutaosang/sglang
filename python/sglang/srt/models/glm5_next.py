@@ -1294,17 +1294,18 @@ class Glm5NextDecoderLayer(nn.Module):
             quant_output_available,
         )
         from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
-            _SYMM_BUFFERS,
+            _PENDING_ROUTE_ATTR,
+            _UNSET_PENDING_ROUTE,
             deep_gemm_unified_enabled,
             is_deep_gemm_mega_moe_experts_ready,
-            pod_owns_buffers,
+            resolve_mega_moe_buffer,
         )
-        from sglang.srt.environ import envs
 
         # A fallback path must never inherit a marker set by an earlier layer.
         experts = getattr(self.mlp, "experts", None)
         if experts is not None:
             experts._mega_moe_x_in_buffer = None
+            setattr(experts, _PENDING_ROUTE_ATTR, _UNSET_PENDING_ROUTE)
         if h_res is None:
             # iHC post path expects a comb matrix; mix_a needs the mHC post's comb.
             return None
@@ -1340,20 +1341,28 @@ class Glm5NextDecoderLayer(nn.Module):
         # buffer.x / buffer.x_sf and let forward_deep_gemm_mega_moe skip its own
         # DynamicMxQuant + two copies.
         y_fp8 = y_sf = None
+        forward_batch = getattr(self, "_mhc_forward_batch", None)
+        if forward_batch is None:
+            forward_batch = get_forward().forward_batch
         if experts is not None:
             if (
                 quant_output_available()
                 and deep_gemm_unified_enabled()
-                and not pod_owns_buffers()
-                and envs.SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY.get() is None
+                and forward_batch is not None
                 and not get_forward().sp_active
                 and is_deep_gemm_mega_moe_experts_ready(experts)
             ):
-                buf_id = getattr(experts, "_dg_mega_buf_id", None)
-                buffer = _SYMM_BUFFERS.get(buf_id) if buf_id is not None else None
+                # The MoE layer resolves its buffer from the same num_tokens and
+                # forward mode; stage into it and hand the route on, so the two
+                # cannot disagree when a POD topology is configured.
+                route, buffer = resolve_mega_moe_buffer(
+                    self.mlp, num_tokens, forward_batch
+                )
+                # Hand the resolved route on even when the buffer cannot hold
+                # the rows, so the launch replays it instead of selecting twice.
+                setattr(experts, _PENDING_ROUTE_ATTR, (num_tokens, route))
                 if (
-                    buffer is not None
-                    and num_tokens <= buffer.x.shape[0]
+                    num_tokens <= buffer.x.shape[0]
                     and buffer.x.shape[1] == hidden_size
                     and buffer.x_sf.shape[1] == hidden_size // 64
                 ):
@@ -1444,6 +1453,10 @@ class Glm5NextDecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor] = None,
         capture_output=None,
     ):
+        # The FFN boundary read below resolves the MegaMoE buffer and needs this
+        # batch; the ForwardFlags contextvar is unset on the graph-runner paths,
+        # so hand it over explicitly (host-side only, no device sync).
+        self._mhc_forward_batch = forward_batch
         hidden_states_orig = residual_access.buffer(hidden_states)
 
         hidden_states = self.attn_boundary.prepare(
