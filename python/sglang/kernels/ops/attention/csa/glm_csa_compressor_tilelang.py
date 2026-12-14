@@ -314,6 +314,25 @@ def _ape(comp) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 # per-request geometry (host side; mirrors the delivered prefill contract)
 # ---------------------------------------------------------------------------
+def _is_npu_stream_capturing() -> bool:
+    """Whether the current NPU stream is being captured into a graph.
+
+    The glue must not issue a synchronising ``tolist()`` (D2H) while capturing:
+    ACL rejects it with ``aclrtMemcpy`` 107030 / "operation not permitted when a
+    stream is capturing".  ``torch_npu`` exposes the check as
+    ``torch.npu.is_current_stream_capturing()``; a non-NPU build or an erroring
+    probe simply reports ``False``.
+    """
+    try:
+        npu = getattr(torch, "npu", None)
+        check = getattr(npu, "is_current_stream_capturing", None)
+        if check is None:
+            return False
+        return bool(check())
+    except Exception:  # noqa: BLE001 - never let a probe decide correctness
+        return False
+
+
 class _Geometry:
     """Per-request geometry for one compressor call.
 
@@ -343,13 +362,24 @@ class _Geometry:
                  "state_indices", "_device", "_graph", "_start_pos_t")
 
     def __init__(self, start_pos, seqused, cu_seqlens, block_ids, comp_offsets,
-                 req_pool_indices, *, graph_n_tokens=None):
+                 req_pool_indices, *, graph_n_tokens=None,
+                 starts=None, lengths=None, start_pos_t=None):
         self.comp_offsets = comp_offsets
         self.slot = block_ids.to(torch.int32)
         # The state ring is bank-indexed by ``req_pool_indices`` (the same banks
         # the SFA raw-window gather uses), NOT a dense ``arange(batch)``.
         self.state_indices = req_pool_indices.to(torch.int32)
         self._device = start_pos.device
+        if graph_n_tokens is None and _is_npu_stream_capturing():
+            # Capture detected even though the caller did not pass
+            # ``graph_n_tokens``.  The graph path sets that flag from the graph
+            # metadata, but a caller that reaches here without one (e.g.
+            # ``_eager_compress`` falling back because ``_prefill_metadata``
+            # does not describe this batch) would otherwise fall through to the
+            # ``tolist()`` reads below -- a synchronising D2H that ACL rejects
+            # mid-capture (``aclrtMemcpy`` 107030).  The token count is a
+            # capture-time constant, so derive it from the device tensor.
+            graph_n_tokens = int(start_pos.shape[0])
         if graph_n_tokens is not None:
             # Graph path: no host reads.  Fixed shapes come from the capture;
             # the values ride on the caller's device tensors.
@@ -357,13 +387,28 @@ class _Geometry:
             self.batch = int(start_pos.shape[0])
             self.lengths = None
             self.starts = None
-            # Ghost (start_pos < 0) -> 0 without a host round trip.
-            self._start_pos_t = torch.where(
-                start_pos < 0, torch.zeros_like(start_pos), start_pos
-            ).to(torch.int32).contiguous()
+            # Ghost (start_pos < 0) -> 0 without a host round trip.  The forward
+            # metadata prebuilds this same tensor once, so prefer it.
+            self._start_pos_t = (
+                start_pos_t
+                if start_pos_t is not None
+                else torch.where(
+                    start_pos < 0, torch.zeros_like(start_pos), start_pos
+                ).to(torch.int32).contiguous()
+            )
             return
         self._graph = False
         self._start_pos_t = None
+        if starts is not None and lengths is not None:
+            # Prebuilt once per forward by ``GlmCsaMetadata``: the three
+            # ``tolist()`` below are synchronising D2H, and every CSA layer used
+            # to repeat them.  The caller already applied the ghost rule.
+            self.starts = starts
+            self.lengths = lengths
+            self.batch = len(starts)
+            if self.batch != len(lengths) or self.batch != int(start_pos.numel()):
+                raise ValueError("inconsistent compressor geometry")
+            return
         raw_start = start_pos.tolist()
         used = seqused.tolist()
         bounds = cu_seqlens.tolist()
@@ -427,22 +472,30 @@ def _select_path(is_decode: bool, max_q: int) -> str:
 def _raw_ring(layer, geo: "_Geometry", max_q: int, pool, quant_mode: int):
     """The persistent ``raw_kv_ring`` as the kernel's ``kv_fun_ring_cache``.
 
-    The kernel contract is ``[B, W_ring, stride]``: it writes
+    The kernel contract is ``[B, W_ring, D]`` **bf16**: it writes
     ``RING_CACHE[b, pos % W_ring]`` and emits ``raw_idx = pos % W_ring``.  The
-    pool keeps the ring batch-indexed exactly for this (and for the SFA's
+    ring row dtype does not follow ``quant_mode`` (which only selects the
+    compressed *cache* encoding): the raw window is always bf16, so a packed
+    ``quant_mode=1`` pool still hands the kernel bf16 rows.
+
+    The pool keeps the ring batch-indexed exactly for this (and for the SFA's
     ``raw_window[batch, W, D]``), so this is a zero-copy slice of the first
     ``geo.batch`` rows -- no scratch copy, and the SFA reads back what the
     kernel wrote.
     """
     ring = pool.get_csa_raw_kv_ring(layer.layer_id)
-    # expected = torch.uint8 if quant_mode else torch.bfloat16
-    # if ring.dtype != expected:
-    #     # The kernels pick the raw row dtype from ``quant_mode``; a mismatch
-    #     # means the pool was not told about MXFP8.  Fail before the kernel does.
-    #     raise ValueError(
-    #         f"GLM-CSA raw_kv_ring dtype {ring.dtype} != {expected} "
-    #         f"(quant_mode={quant_mode})"
-    #     )
+    if ring.dtype != torch.bfloat16:
+        # The raw window is bf16 end to end (compressor kernel + SFA); a
+        # non-bf16 ring means the pool allocated the wrong layout.
+        raise ValueError(
+            f"GLM-CSA raw_kv_ring must be bfloat16, got {ring.dtype} "
+            f"(quant_mode={quant_mode} only affects the compressed cache)"
+        )
+    if ring.shape[-1] != layer.head_dim:
+        raise ValueError(
+            f"GLM-CSA raw_kv_ring row width {ring.shape[-1]} != head_dim "
+            f"{layer.head_dim}; the raw window is unpacked bf16"
+        )
     return ring[: geo.batch]
 
 
@@ -504,13 +557,17 @@ def _run_instance(
     weight_dtype = 1 if weight_mxfp8 else 0
 
     if path == "decode":
-        # The decode kernel (``linear_compress_rmsnorm_decode.py``) writes the
-        # current raw window straight into ``kv_fun_ring_cache`` (= our
-        # ``raw_kv_ring``) and takes a per-token ``raw_idx`` naming each query's
-        # dependency -- both are mandatory for D=512.  ``kv_raw`` is only the
-        # optional bf16 output gated by ``want_raw`` (decode discards it, so it
-        # is not requested).
+        # The decode kernel (``linear_compress_rmsnorm_decode.py``) serves both
+        # instance widths: ``wide = dim == 512`` only selects the optimisations
+        # (dual-vector, large MX tile, raw-window emission).  Only the wide
+        # main instance carries the raw ring -- the D=128 indexer passes
+        # ``is_main=False`` and therefore no ``kv_fun_ring_cache`` (the kernel
+        # rejects raw buffers for ``not wide``).  ``kv_raw`` is the optional
+        # bf16 output gated by ``want_raw``; decode discards it, so it is never
+        # requested.
         want_raw = 0
+        if not is_main and raw_cache is not None:
+            raise ValueError("raw ring is only supported for the main (D=512) instance")
         kernel = _decode_build_kernel()(
             max_reqs=geo.batch,
             hidden=x_in.shape[1],
@@ -683,6 +740,9 @@ def run(
     is_decode: bool,
     max_q: int,
     graph_n_tokens: int = None,
+    starts=None,
+    lengths=None,
+    start_pos_t=None,
 ) -> Optional[torch.Tensor]:
     """Run the main (BF16 / opt-in MXFP8) and indexer (BF16) compressors.
 
@@ -698,6 +758,12 @@ def run(
     graph (``forward_graph``).  It carries the capture-fixed token count ``T``
     and switches :class:`_Geometry` to its no-host-read mode, so the whole call
     is replayable (``is_decode`` / ``max_q`` are already capture-time constants).
+
+    ``starts`` / ``lengths`` / ``start_pos_t`` are optional prebuilt geometry
+    from :class:`GlmCsaMetadata` (one per forward, layer independent).  Passing
+    them avoids the three synchronising ``tolist()`` reads that ``_Geometry``
+    would otherwise repeat for every CSA layer; ``start_pos_t`` is the
+    ghost-cleaned device copy the graph path consumes.
 
     Returns the main instance's normalised raw projection ``[T, D]`` bf16 on the
     prefill path (the kernel emits it via ``want_raw``), ``None`` for decode /
@@ -739,6 +805,9 @@ def run(
         start_pos_clean, seqused_clean, cu_seqlens, block_ids, comp_offsets,
         req_pool_indices,
         graph_n_tokens=graph_n_tokens,
+        starts=starts,
+        lengths=lengths,
+        start_pos_t=start_pos_t,
     )
     path = _select_path(is_decode, max_q)
 
