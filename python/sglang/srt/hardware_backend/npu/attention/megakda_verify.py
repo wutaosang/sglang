@@ -750,11 +750,11 @@ def _verify_scratch(
             "mega_hidden": torch.zeros(
                 (padded_batch, seq_len, hidden_size), dtype=dtype, device=device
             ),
-            "output_sum": torch.zeros(
-                (padded_batch, seq_len, hidden_size),
-                dtype=torch.float32,
-                device=device,
-            ),
+            # `output_sum` is accumulated only when a layer is split into
+            # several head groups; a single group writes its output straight
+            # into `mega_hidden`. It is created on first use (see the forward)
+            # so the common path does not reserve a per-layer fp32 copy of the
+            # hidden state that nothing ever reads.
             # No gathered conv/ssm staging buffers: the kernel addresses the
             # real pools directly, so the [B, L_conv, 3P] conv copy and the
             # [B, S, N, D, D] snapshot copy (the largest buffer in the forward)
@@ -810,22 +810,23 @@ def _verify_group_scratch(
     conv_dtype,
     state_dtype,
     device,
+    *,
+    need_state_pool: bool,
+    need_conv_pool: bool,
 ):
-    """Per-head-group pools and column maps, allocated once per shape."""
+    """Per-head-group pools and column maps, allocated once per shape.
+
+    ``state_pool`` is only read on the ReplaySSM path -- Snapshot-All hands the
+    kernel the real ``intermediate_ssm`` block instead -- and the private conv
+    pools are only built when a layer is split into several head groups. Both
+    are therefore created on demand: a default deployment (Snapshot-All, one
+    group spanning every head) would otherwise reserve ~150 MB per layer that
+    no op ever touches, and that cost is paid again by every KDA layer.
+    """
     key = (n, head0)
     g = scratch["groups"].get(key)
     if g is None:
         g = {
-            "conv_pool": torch.zeros(
-                (padded_batch + 1, conv_len, 3 * p),
-                dtype=conv_dtype,
-                device=device,
-            ),
-            "state_pool": torch.zeros(
-                (padded_batch * seq_len, n, d, d),
-                dtype=state_dtype,
-                device=device,
-            ),
             "conv_cols": torch.cat(
                 [
                     torch.arange(
@@ -836,13 +837,25 @@ def _verify_group_scratch(
                     for proj in range(3)
                 ]
             ),
-            "conv_src": torch.empty(
-                (padded_batch, conv_len, 3 * p),
-                dtype=conv_dtype,
-                device=device,
-            ),
         }
         scratch["groups"][key] = g
+    if need_state_pool and "state_pool" not in g:
+        g["state_pool"] = torch.zeros(
+            (padded_batch * seq_len, n, d, d),
+            dtype=state_dtype,
+            device=device,
+        )
+    if need_conv_pool and "conv_pool" not in g:
+        g["conv_pool"] = torch.zeros(
+            (padded_batch + 1, conv_len, 3 * p),
+            dtype=conv_dtype,
+            device=device,
+        )
+        g["conv_src"] = torch.empty(
+            (padded_batch, conv_len, 3 * p),
+            dtype=conv_dtype,
+            device=device,
+        )
     return g
 
 
@@ -1103,8 +1116,20 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     single_group = len(weights) == 1
     # A split layer sums its groups; a single group takes the kernel's own output
     # below, so it needs neither the clear nor the FP32 round trip.
-    output_sum = scratch["output_sum"] if not single_group else None
-    if output_sum is not None:
+    output_sum = None
+    if not single_group:
+        # Created on first use: a single group writes the kernel's output
+        # straight through, so the fp32 accumulator is dead weight unless the
+        # layer is actually split. Cached on `scratch` so its address is stable
+        # across captures and replays of the same graph shape.
+        output_sum = scratch.get("output_sum")
+        if output_sum is None:
+            output_sum = torch.zeros(
+                (padded_batch, seq_len, hidden_size),
+                dtype=torch.float32,
+                device=device,
+            )
+            scratch["output_sum"] = output_sum
         output_sum.zero_()
     # Nothing is staged any more: the kernel reads the committed state straight
     # from `cache.temporal` through `initial_state_source` +
@@ -1138,6 +1163,8 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
             conv_states.dtype,
             cache.temporal.dtype,
             device,
+            need_state_pool=replayssm is not None,
+            need_conv_pool=not single_group,
         )
         conv_cols = g["conv_cols"]
         if single_group:
