@@ -30,6 +30,11 @@ import torch
 # The CCE kernel is specialized for 4 residual streams.
 MIX_A_HC_MULT = 4
 
+# Rows of ``hc_ffn_fn`` the iHC pre projection reads (2 * hc_mult). The kernel's
+# in-kernel split_fn_bf16_kernel also splits exactly these rows, so a pre-split
+# buffer only needs this many rows to stand in for it.
+MIX_A_FN_ROWS = 2 * MIX_A_HC_MULT
+
 # Library search order when SGLANG_GLM_MHC_IHC_SO is not set. The build script
 # (mhc_inc_3/csrc/cce/mhc_ihc/build_standalone.sh) emits into .../build/.
 _DEFAULT_SO_CANDIDATES = (
@@ -76,6 +81,41 @@ def _load_op():
     )
 
 
+@lru_cache(maxsize=1)
+def presplit_available() -> bool:
+    """Whether the loaded kernel accepts caller-pre-split ``fn0``/``fn1`` operands."""
+    op, _ = _load_op()
+    if op is None:
+        return False
+    # The optional operands appear as ``Tensor? fn0=``/``Tensor? fn1=``; match the
+    # ``=`` so the plain ``fn`` operand never satisfies the test.
+    schema = str(op.default._schema)
+    return "Tensor? fn0=" in schema and "Tensor? fn1=" in schema
+
+
+def presplit_fn_bf16(fn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Split ``fn``'s first ``MIX_A_FN_ROWS`` rows into the kernel's bf16 hi/lo pair.
+
+    Mirrors ``vf_split_fn_chunk_1024`` bit for bit: ``b0 = bf16(f)``,
+    ``hi = fp32(b0)``, ``b1 = bf16(f - hi)`` (PyTorch's bf16 cast rounds to
+    nearest even, the kernel's ``ROUND_R`` rule).
+
+    Args:
+        fn: iHC pre projection ``[mix_hc, hc*H]`` fp32; only ``fn[:MIX_A_FN_ROWS]``
+            is read.
+
+    Returns:
+        ``(fn0, fn1)``, each ``[MIX_A_FN_ROWS, hc*H]`` contiguous bf16 on ``fn``'s
+        device.
+    """
+    if fn.shape[0] < MIX_A_FN_ROWS:
+        raise ValueError(f"fn needs >= {MIX_A_FN_ROWS} rows, got {fn.shape[0]}")
+    head = fn[:MIX_A_FN_ROWS].detach().float()
+    fn0 = head.to(torch.bfloat16)
+    fn1 = (head - fn0.float()).to(torch.bfloat16)
+    return fn0.contiguous(), fn1.contiguous()
+
+
 def mix_a_unavailable_reason(
     *,
     hc_mult: int,
@@ -115,6 +155,8 @@ def mix_a_boundary(
     hc_eps: float,
     hc_post_mult_value: float = 2.0,
     soft_clamp_limit: Optional[float] = None,
+    presplit_fn0: Optional[torch.Tensor] = None,
+    presplit_fn1: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the fused mHC-post + iHC-pre + FFN-norm boundary on NPU.
 
@@ -132,6 +174,11 @@ def mix_a_boundary(
         hc_eps: iHC pre gate additive epsilon.
         hc_post_mult_value: iHC post gate multiplier.
         soft_clamp_limit: mHC-post soft clamp limit, None to skip.
+        presplit_fn0: Optional pre-split bf16 hi block of ``fn`` (from
+            :func:`presplit_fn_bf16`). When both blocks are given and the loaded
+            kernel accepts them, the in-kernel ``split_fn_bf16_kernel`` is
+            skipped and these are used directly.
+        presplit_fn1: Optional pre-split bf16 lo block.
 
     Returns:
         ``(y[T,H] bf16, residual_mid[T,hc,H] bf16, post_next[T,hc,1] fp32)``.
@@ -155,6 +202,31 @@ def mix_a_boundary(
     hc_base = hc_base.contiguous()
     norm_weight = norm_weight.contiguous()
     limit_val = 0.0 if soft_clamp_limit is None else float(soft_clamp_limit)
+
+    # Step 1: use the pre-split fn only when both blocks are present and the
+    # loaded kernel exposes the extra operands; otherwise the kernel splits fn.
+    # fn0/fn1 are optional trailing operands, so pass them by keyword.
+    if presplit_fn0 is not None and presplit_fn1 is not None and presplit_available():
+        y, residual_mid, post_next = op(
+            x,
+            residual,
+            post_mix,
+            comb_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            float(norm_eps),
+            float(rms_eps),
+            float(hc_eps),
+            float(hc_post_mult_value),
+            limit_val,
+            fn0=presplit_fn0.contiguous(),
+            fn1=presplit_fn1.contiguous(),
+        )
+        return y, residual_mid, post_next
+
+    # Step 2: no pre-split pair (or legacy schema) -- the kernel splits fn itself.
     y, residual_mid, post_next = op(
         x,
         residual,
