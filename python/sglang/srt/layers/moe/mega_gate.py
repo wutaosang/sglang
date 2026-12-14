@@ -24,6 +24,9 @@ _is_npu = is_npu()
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
+# Sampled once per forward scope: stream-capture mode changes per layer under
+# nested scopes, and torch.cuda does not see NPU capture.
+_ROW_MASKS_CAPTURING_ATTR = "_mega_gate_row_masks_capturing"
 
 # Expert-count ceilings of the two DeepGEMM builds (layout::kNumMaxExperts on Ascend).
 _NUM_MAX_EXPERTS_NPU = 1024
@@ -191,25 +194,56 @@ def _physical_dispatch_maps(info) -> tuple[torch.Tensor, torch.Tensor]:
     )
 
 
+def _mega_gate_scope_enabled() -> bool:
+    """The fused gate's NPU/CUDA switches differ; the scope must follow the one
+    that actually serves this forward."""
+    if _is_npu:
+        return envs.SGLANG_NPU_ENABLE_MEGA_GATE.get()
+    return envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+
+
 @contextmanager
 def mega_gate_forward_scope(forward_batch):
     """One model forward: the gate's row masks are built once and shared by its
     MoE layers. Each forward (eager, warmup or graph capture) builds its own."""
-    if forward_batch is None or not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
+    if forward_batch is None or not _mega_gate_scope_enabled():
         yield
         return
+    sentinel = object()
+    prev_masks = getattr(forward_batch, _ROW_MASKS_ATTR, sentinel)
+    prev_capturing = getattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, sentinel)
     try:
         setattr(forward_batch, _ROW_MASKS_ATTR, {})
+        # One driver query per scope instead of one per MoE layer; nested scopes
+        # (e.g. decoder replay tail warmup vs capture) sample their own mode.
+        setattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, _stream_is_capturing())
     except (AttributeError, TypeError):
         yield
         return
     try:
         yield
     finally:
+        for attr, prev in (
+            (_ROW_MASKS_ATTR, prev_masks),
+            (_ROW_MASKS_CAPTURING_ATTR, prev_capturing),
+        ):
+            try:
+                if prev is sentinel:
+                    delattr(forward_batch, attr)
+                else:
+                    setattr(forward_batch, attr, prev)
+            except AttributeError:
+                pass
+
+
+def _stream_is_capturing() -> bool:
+    """Stream-capture query that also works on NPU (torch.cuda does not see it)."""
+    if _is_npu:
         try:
-            delattr(forward_batch, _ROW_MASKS_ATTR)
-        except AttributeError:
-            pass
+            return bool(torch.npu.is_current_stream_capturing())
+        except Exception:
+            return False
+    return bool(torch.cuda.is_current_stream_capturing())
 
 
 def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_batch):
@@ -221,7 +255,8 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         id(image_input_ids) if image_input_ids is not None else None,
         # A graph captured inside a forward (decoder replay tail) builds its own
         # masks; ones from its eager warm-up runs would not be rebuilt on replay.
-        isinstance(cache, dict) and torch.cuda.is_current_stream_capturing(),
+        isinstance(cache, dict)
+        and getattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, None),
     )
     if isinstance(cache, dict):
         hit = cache.get(key)
@@ -229,7 +264,10 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         if hit is not None and hit[0] is bound and hit[1] is image_input_ids:
             return hit[2], hit[3]
     valid = None
-    if bound is not None:
+    draft = getattr(forward_batch, "_draft_gate_rows", None)
+    if draft is not None and draft[0] is bound and draft[1].numel() == num_tokens:
+        valid = draft[1]
+    elif bound is not None:
         valid = (
             torch.arange(num_tokens, device=device, dtype=torch.int32)
             < bound.reshape(-1)[:1]
@@ -259,19 +297,17 @@ def run_mega_gate(
         and moe.gate.e_score_correction_bias_vl is not None
         and input_ids is not None
     )
-    # Ascend: the regular NPU router leaves graph-padding rows with valid ids and zeroes only
-    # their weights (_finalize_topk_npu); MC2 dispatch is unverified for -1 ids, so the gate
-    # is not masked and _post_process_topk_ids below keeps that padding contract.
-    valid = image = None
-    if not _is_npu:
-        valid, image = _gate_row_masks(
-            moe,
-            num_tokens,
-            bound,
-            input_ids if use_image else None,
-            hidden_states.device,
-            forward_batch,
-        )
+    # Mask graph-padding rows so the gate writes -1 / 0 for them.  The MegaMoE
+    # metadata builder scans [0, num_tokens * topk) and skips -1, so padded rows
+    # cost no dispatch/GEMM work and the buffer tail never needs clearing.
+    valid, image = _gate_row_masks(
+        moe,
+        num_tokens,
+        bound,
+        input_ids if use_image else None,
+        hidden_states.device,
+        forward_batch,
+    )
     hash_ids = None
     if moe.is_hash:
         token_ids = input_ids[:num_tokens]
@@ -309,7 +345,12 @@ def run_mega_gate(
             else None
         ),
         # Ascend's MatMulV3 gate materializes bf16 logits; MC2 dispatch takes int32 ids.
-        ids_dtype=torch.int32 if _is_npu else torch.int64,
+        # Writing straight into the MegaMoE SymmBuffer needs its int64 topk_idx layout.
+        ids_dtype=(
+            torch.int64
+            if in_buffer
+            else (torch.int32 if _is_npu else torch.int64)
+        ),
         round_logits_to_bf16=_is_npu,
         num_token_non_padded=bound if _is_npu else None,
     )
