@@ -29,15 +29,25 @@ or unusable, so the caller keeps the eager KDA chain instead of failing.
 The compiled library is not part of torch_npu. It is discovered through an env
 override first, then next to this module, then from the shared drop directory,
 so every node of a multi-node launch reads the same artifact.
+
+``SGLANG_NPU_MEGAKDA_BACKEND`` selects the implementation:
+
+* ``cce`` (default when ``SGLANG_NPU_MEGAKDA_CCE`` is on) -- the ``.so`` above;
+* ``obj`` -- the v5 ``megakda.o`` loaded through ``ascend_o_runtime``
+  (:mod:`megakda_obj_backend`). This selection is strict: it never falls back
+  to the CCE library, even when the object is missing.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import lru_cache
 from typing import Optional
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 # Library search order when SGL_MEGA_KDA_CCE_SO is not set. The shared drop
 # directory mirrors the layout of the other NPU CCE operators in this tree
@@ -46,15 +56,63 @@ _DEFAULT_SO_CANDIDATES = (
     "/mnt/share/fy/mega_kda_cce/libmega_kda_cce.so",
 )
 
-# Hard kernel limits (mega_kda_params.h).
-_MEGAKDA_MAX_SEQ_LEN = 16
+# Hard kernel limit (mega_kda_params.h).
 _MEGAKDA_MAX_HEADS = 96
+
+# Backend selection: the legacy CCE ``.so`` (``torch.ops.cce``) or the v5
+# prebuilt ``megakda.o`` loaded through ``ascend_o_runtime``.
+#   cce  -> only libmega_kda_cce.so
+#   obj  -> only megakda.o (never falls back to the CCE path)
+#   auto -> cce when SGLANG_NPU_MEGAKDA_CCE is on, otherwise obj
+_BACKEND_ENV = "SGLANG_NPU_MEGAKDA_BACKEND"
+_CCE_LAUNCH_LOGGED = False
+
+
+def megakda_backend() -> str:
+    """Return ``"cce"`` or ``"obj"`` for the process lifetime."""
+    raw = os.environ.get(_BACKEND_ENV, "auto").strip().lower()
+    if raw in ("obj", "v5", "object", "megakda_obj"):
+        return "obj"
+    if raw in ("cce", "so", "dsl"):
+        return "cce"
+    if raw not in ("", "auto"):
+        raise ValueError(
+            f"invalid {_BACKEND_ENV}={raw!r}; expected 'cce', 'obj' or 'auto'"
+        )
+    return "cce" if _cce_env_enabled() else "obj"
+
+
+def _cce_env_enabled() -> bool:
+    raw = os.environ.get("SGLANG_NPU_MEGAKDA_CCE", "1").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def megakda_cce_enabled() -> bool:
-    """Whether the CCE MegaKDA binding is enabled (default on)."""
-    raw = os.environ.get("SGLANG_NPU_MEGAKDA_CCE", "1").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    """Whether the selected MegaKDA backend is enabled."""
+    if megakda_backend() == "obj":
+        return True
+    return _cce_env_enabled()
+
+
+def _load_obj():
+    """Load the megakda_fp8_v8 ``megakda.o`` adapter; never falls back to CCE."""
+    try:
+        from sglang.srt.hardware_backend.npu.attention import megakda_obj_backend
+    except Exception as exc:  # noqa: BLE001 - report the real import failure
+        return None, f"failed to import megakda_obj_backend: {exc}"
+    reason = megakda_obj_backend.available()
+    if reason is not None:
+        return None, reason
+    logger.info(
+        "MegaKDA backend: megakda_fp8_v8 megakda.o (%s)",
+        os.environ.get("MEGAKDA_OBJ_PATH", "<sibling megakda.o>"),
+    )
+    return megakda_obj_backend, None
+
+
+def _is_obj_backend(op) -> bool:
+    """Whether ``op`` is the v5 adapter module rather than a torch op."""
+    return getattr(op, "__name__", "").endswith("megakda_obj_backend")
 
 
 def _search_paths() -> list[str]:
@@ -68,7 +126,9 @@ def _search_paths() -> list[str]:
 
 @lru_cache(maxsize=1)
 def _load_op():
-    """Load the CCE library once; return the op or ``None`` plus a reason."""
+    """Load the selected backend once; return it or ``None`` plus a reason."""
+    if megakda_backend() == "obj":
+        return _load_obj()
     if not hasattr(torch, "npu") or not torch.npu.is_available():
         return None, "not an NPU build"
     for path in _search_paths():
@@ -88,25 +148,13 @@ def _load_op():
     )
 
 
-def megakda_cce_unavailable_reason(*, seq_len: int, num_heads: int) -> Optional[str]:
-    """Why the CCE kernel cannot serve this call, or ``None`` if it can."""
-    if not megakda_cce_enabled():
-        return "SGLANG_NPU_MEGAKDA_CCE not enabled"
-    op, reason = _load_op()
-    if op is None:
-        return reason
-    if not 1 <= seq_len <= _MEGAKDA_MAX_SEQ_LEN:
-        return f"CCE MegaKDA needs 1 <= S <= {_MEGAKDA_MAX_SEQ_LEN}, got {seq_len}"
-    if not 1 <= num_heads <= _MEGAKDA_MAX_HEADS:
-        return f"CCE MegaKDA needs 1 <= N <= {_MEGAKDA_MAX_HEADS}, got {num_heads}"
-    return None
-
-
 def load_library() -> str:
-    """Load ``libmega_kda_cce.so`` and return the path that served it."""
+    """Load the selected backend and return the artifact path that served it."""
     op, reason = _load_op()
     if op is None:
-        raise RuntimeError(f"MegaKDA CCE unavailable: {reason}")
+        raise RuntimeError(f"MegaKDA unavailable: {reason}")
+    if _is_obj_backend(op):
+        return os.environ.get("MEGAKDA_OBJ_PATH", "<preloaded megakda.o>")
     for path in _search_paths():
         if os.path.isfile(path):
             return path
@@ -126,26 +174,6 @@ def _as_index(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     if t.dtype not in (torch.int32, torch.int64):
         return t.to(torch.int32).contiguous()
     return t if t.is_contiguous() else t.contiguous()
-
-
-def get_workspace_bytes(batch: int, seq_len: int, num_heads: int, has_ext_gate: bool) -> int:
-    """Exact transient workspace bytes the kernel needs for this shape."""
-    op, reason = _load_op()
-    if op is None:
-        raise RuntimeError(f"MegaKDA CCE unavailable: {reason}")
-    return int(
-        torch.ops.cce.mega_kda_workspace_bytes(
-            int(batch), int(seq_len), int(num_heads), bool(has_ext_gate)
-        )
-    )
-
-
-def get_cached_workspace_bytes() -> int:
-    """Workspace bytes currently held outside a call (always 0 in v4/v5)."""
-    op, reason = _load_op()
-    if op is None:
-        raise RuntimeError(f"MegaKDA CCE unavailable: {reason}")
-    return int(torch.ops.cce.mega_kda_cached_workspace_bytes())
 
 
 def run_megakda_cce(
@@ -248,10 +276,59 @@ def run_megakda_cce(
     """
     op, reason = _load_op()
     if op is None:
-        raise RuntimeError(f"MegaKDA CCE unavailable: {reason}")
+        raise RuntimeError(f"MegaKDA unavailable: {reason}")
     if ring is not None and pad_slot_id is None:
         pad_slot_id = -1
+    if _is_obj_backend(op):
+        # v5 ``megakda.o`` backend. It consumes the same keyword surface but
+        # has no CCE head-range/query_start_loc arguments.
+        return op.run_megakda_obj(
+            hidden_states=hidden_states,
+            qkv_projection_weight=qkv_projection_weight,
+            decay_projection_a_weight=decay_projection_a_weight,
+            decay_projection_b_weight=decay_projection_b_weight,
+            beta_projection_weight=beta_projection_weight,
+            output_norm_weight=output_norm_weight,
+            output_projection_weight=output_projection_weight,
+            conv1d_weight=conv1d_weight,
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
+            conv_state_indices=conv_state_indices,
+            ssm_state_indices=ssm_state_indices,
+            conv_num_accepted_tokens=conv_num_accepted_tokens,
+            num_accepted_tokens=num_accepted_tokens,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            lower_bound=lower_bound,
+            rms_norm_eps=rms_norm_eps,
+            output_gate=output_gate,
+            ring=ring,
+            ring_indices=ring_indices,
+            pad_slot_id=pad_slot_id,
+            initial_state_source=initial_state_source,
+            initial_state_indices=initial_state_indices,
+            head_start=head_start,
+            head_end=head_end,
+            output_gate_a_weight=output_gate_a_weight,
+            output_gate_b_weight=output_gate_b_weight,
+            query_start_loc=query_start_loc,
+            seq_len=seq_len,
+            qkv_projection_weight_scale=qkv_projection_weight_scale,
+            decay_projection_a_weight_scale=decay_projection_a_weight_scale,
+            beta_projection_weight_scale=beta_projection_weight_scale,
+            output_projection_weight_scale=output_projection_weight_scale,
+            output_gate_a_weight_scale=output_gate_a_weight_scale,
+            hidden_states_scale=hidden_states_scale,
+            mx_quant_scale_alg=mx_quant_scale_alg,
+        )
     rawv, rawk, g, beta = ring if ring is not None else (None, None, None, None)
+    global _CCE_LAUNCH_LOGGED
+    if not _CCE_LAUNCH_LOGGED:
+        _CCE_LAUNCH_LOGGED = True
+        logger.warning(
+            "[MegaKDA] using legacy CCE .so kernel (torch.ops.cce)"
+        )
     return op(
         hidden_states,
         qkv_projection_weight,
@@ -327,7 +404,21 @@ def commit_kda_replayssm(
     """
     op, reason = _load_op()
     if op is None:
-        raise RuntimeError(f"MegaKDA CCE unavailable: {reason}")
+        raise RuntimeError(f"MegaKDA unavailable: {reason}")
+    if _is_obj_backend(op):
+        return op.commit_kda_replayssm(
+            checkpoint_state=checkpoint_state,
+            replayssm_rawv=replayssm_rawv,
+            replayssm_rawk=replayssm_rawk,
+            replayssm_g=replayssm_g,
+            replayssm_beta=replayssm_beta,
+            ssm_state_indices=ssm_state_indices,
+            accept_lens=accept_lens,
+            ring_indices=ring_indices,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+        )
     if not hasattr(torch.ops.cce, "commit_kda_replayssm"):
         raise RuntimeError(
             "the loaded libmega_kda_cce.so has no commit_kda_replayssm; "
@@ -348,21 +439,10 @@ def commit_kda_replayssm(
     )
 
 
-def replayssm_available() -> bool:
-    """Whether the loaded kernel carries the ReplaySSM extension."""
-    op, _ = _load_op()
-    if op is None:
-        return False
-    return hasattr(torch.ops.cce, "commit_kda_replayssm")
-
-
 __all__ = [
     "commit_kda_replayssm",
-    "get_cached_workspace_bytes",
-    "get_workspace_bytes",
     "load_library",
+    "megakda_backend",
     "megakda_cce_enabled",
-    "megakda_cce_unavailable_reason",
-    "replayssm_available",
     "run_megakda_cce",
 ]
