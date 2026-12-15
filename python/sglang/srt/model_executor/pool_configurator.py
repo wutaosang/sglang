@@ -559,13 +559,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             ):
                 from sglang.srt.mem_cache.glm_csa_memory_pool import (
                     GlmCsaTokenToKVPool,
+                    LayerSplitGlmCsaTokenToKVPool,
                 )
 
                 text_config = model_config.hf_config.get_text_config()
+                csa_cache_layers = num_layers
+                if (
+                    get_parallel().enable_csa_cache_layer_split
+                    and not kvc.is_draft_worker
+                ):
+                    csa_cache_layers = LayerSplitGlmCsaTokenToKVPool.max_csa_cache_layers(
+                        num_layers, get_parallel().attn_cp_size
+                    )
                 cell_size += GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
                     head_dim=model_config.head_dim,
                     index_head_dim=int(text_config.index_head_dim),
-                    num_layers=num_layers,
+                    num_layers=csa_cache_layers,
                     element_size=kv_size,
                     mxfp8=self.kv_cache_dtype_str == "mxfp8",
                 )
