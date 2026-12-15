@@ -586,20 +586,24 @@ class GlmCsaMetadata:
     ) -> None:
         """Request / page-table half of :meth:`update` (step-invariant)."""
         bs = self.bs
+        num_padding = int(getattr(forward_batch, "num_padding", 0) or 0)
+
+        raw_bs = bs - num_padding
         dn = self.dn
         T = self.T
         device = self.seq_lens.device
         self.is_extend = is_extend
         # compressor metadata
-        self.seq_lens.copy_(forward_batch.seq_lens.to(torch.int32))
+        self.seq_lens[:raw_bs].copy_(forward_batch.seq_lens[:raw_bs].to(torch.int32))
+        self.seq_lens[raw_bs:].fill_(0)
         self.reqs.copy_(forward_batch.req_pool_indices.to(torch.int64))
         # The ring's slot ids. Resolved here, once per forward, so every CSA
         # layer and both compressor paths read the same table.
-        self.state_slots.copy_(_csa_state_slots(forward_batch.req_pool_indices))
+        self.state_slots.copy_(_csa_state_slots(forward_batch.req_pool_indices, req_to_token))
         # start_pos: decode = seq_lens - 1, verify = seq_lens, draft-extend
         # = seq_lens - lens (the accepted prefix); ghost -> -1.
         if is_verify:
-            base_start = self.seq_lens.clone()
+            base_start = self.seq_lens.clone() - dn
         elif is_extend:
             base_start = self.seq_lens - self.lens
         else:
@@ -702,10 +706,10 @@ class GlmCsaMetadata:
         # with its (dummy) block-table row.  Fixed ``dn`` also keeps this
         # capture-safe (no dependence on per-batch ``lens``).
         self.row_request.fill_(0)
-        self.row_request[:T].copy_(
+        self.row_request[:(raw_bs*dn)].copy_(
             torch.repeat_interleave(
-                torch.arange(bs, dtype=torch.int32, device=device), dn
-            )[:T]
+                torch.arange(raw_bs, dtype=torch.int32, device=device), dn
+            )
         )
         # Compressor row -> cache slot, resolved end to end (was
         # ``_row_to_slot`` + the index half of ``_scatter_comp``).
