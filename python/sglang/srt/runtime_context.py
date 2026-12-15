@@ -494,9 +494,13 @@ _install_parallel_properties()
 
 def linear_attn_parallel_group() -> str:
     """The group linear attention partitions its heads over: the attention-TP
-    group, or the TP group under CP-TP group sharing, where the attention-TP
-    group is one rank wide."""
-    return "tp" if get_parallel().enable_cp_tp_group_sharing else "attn_tp"
+    group, or the CP-TP sharing group, where the attention-TP group is one rank
+    wide. That sharing group is the TP group without attention DP, and the
+    per-replica attention-CP group once attention DP splits the TP group."""
+    parallel = get_parallel()
+    if not parallel.enable_cp_tp_group_sharing:
+        return "attn_tp"
+    return "tp" if parallel.attn_dp_size == 1 else "attn_cp"
 
 
 def linear_attn_tp_size() -> int:

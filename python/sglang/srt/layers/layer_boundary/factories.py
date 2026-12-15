@@ -782,8 +782,25 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
             if parallel.attn_cp_size == parallel.tp_size and parallel.attn_cp_size > 1
             else SumGroup.TP
         )
+    elif tp_group is SumGroup.ATTN_CP:
+        # Linear attention under CP-TP group sharing with attention DP: the
+        # heads follow the per-replica CP group while the stage reads the whole
+        # sequence, so its output owes the sum over that group.
+        parallel = get_parallel()
+        if sp or scattered:
+            raise NotImplementedError(
+                "CP-partitioned attention requires unscattered input"
+            )
+        # The residual is sharded over attention DP, not over attention CP:
+        # the KDA stage reads this replica's whole sequence (the CP gather ran
+        # upstream) and partitions only its heads over the CP group.
+        compute_rows = Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=axes)
+        owes = parallel.attn_cp_size > 1
+        group = SumGroup.ATTN_CP
     elif tp_group is not SumGroup.ATTN_TP:
-        raise ValueError("attention heads must be partitioned over ATTN_TP or TP")
+        raise ValueError(
+            "attention heads must be partitioned over ATTN_TP, ATTN_CP or TP"
+        )
     # On a CP extend a token-order stage takes the whole sequence.
     in_token_order = stage.in_token_order and variant is BatchVariant.CONTEXT_PARALLEL
     if in_token_order:

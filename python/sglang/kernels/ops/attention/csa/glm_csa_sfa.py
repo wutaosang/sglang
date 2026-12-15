@@ -455,6 +455,22 @@ def sfa_prefill_available() -> bool:
     return (_PREFILL is not None or _NATIVE_BF16 is not None) and sfa_available()
 
 
+def sfa_raw_window_needs_packing(decode: bool, kv_is_mxfp8: bool) -> bool:
+    """Whether the caller should pack the raw window to MXFP8 before run_sfa.
+
+    Decode always needs packed rows under MXFP8 KV.  Prefill needs them only
+    when a packed-MX prefill operator will actually serve it -- the framework
+    CCE runtime (``SGLANG_GLM_CSA_SFA_PREFILL_MXFP8``) or the native MXFP8
+    fallback.  The bf16 prefill op takes bf16 rows, so packing for it would
+    make ``_prefill_mxfp8_dispatch`` reject the bf16 call instead.
+    """
+    if not kv_is_mxfp8:
+        return False
+    if decode:
+        return True
+    return sfa_prefill_mxfp8_available()
+
+
 def _cat_pad(tensors: Sequence[torch.Tensor], width: int, device) -> torch.Tensor:
     """Concatenate ``[L_i, k_i]`` index tensors, right-padding to ``width``."""
     if not tensors:
@@ -798,6 +814,7 @@ __all__ = [
     "sfa_partial_op",
     "sfa_prefill_available",
     "sfa_prefill_mxfp8_available",
+    "sfa_raw_window_needs_packing",
     "run_sfa",
     "sfa_decode_op",
     "localize_dcp_comp_indices",
