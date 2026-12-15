@@ -549,9 +549,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 comp_rows = -(-comp_rows // block) * block
                 if self.csa_kv_mxfp8:
                     # Packed rows are bytes; the pool dtype is the compute
-                    # dtype, so allocate uint8 explicitly.
+                    # dtype, so allocate uint8 explicitly.  Zero-init so
+                    # unwritten rows (partially-filled pages) dequantize to
+                    # 0.0 instead of NaN from random bytes.
                     self.csa_comp_kv = [
-                        torch.empty(
+                        torch.zeros(
                             (comp_rows, self.csa_comp_row_width),
                             dtype=torch.uint8,
                             device=device,
@@ -571,7 +573,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 # bf16).
                 if self.csa_indexer_p128:
                     self.csa_idx_comp_kv = [
-                        torch.empty(
+                        torch.zeros(
                             (comp_rows, self.csa_index_row_width),
                             dtype=torch.uint8,
                             device=device,
@@ -581,7 +583,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 else:
                     idx_comp_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
                     self.csa_idx_comp_kv = [
-                        torch.empty(
+                        torch.zeros(
                             (comp_rows, self.csa_index_head_dim),
                             dtype=idx_comp_dtype,
                             device=device,
