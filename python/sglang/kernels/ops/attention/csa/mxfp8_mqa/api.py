@@ -5,7 +5,7 @@ Design guarantees on the default hot path (``check_metadata=False``, preallocate
 - Native support for both BF16 (+ host ``weight_scale``) and effective FP32 weights across
   both Prefill and Decode paths.
 - Decode supports two specialized regimes covering ``q_per_req`` in ``[1, 8]``:
-    * ``q_per_req in (1, 2)`` (Memory-bound): ``decode_membound`` (Flat 1D persistent + 4-stage L1 ring + 2xAIV CacheSF offload).
+    * ``q_per_req in (1, 2)`` (Memory-bound): ``decode_membound`` (Flat 1D persistent + 7-stage L1 fused ND2NZ ring + AIC ``l12ub`` + zero-``vgather2`` ``vdintlv`` SF pack + ``NOTALLOC_PW`` Y writeback).
     * ``q_per_req in [3, 8]`` (Compute-bound): ``decode_computebound`` (Flat 1D persistent + 4-stage L1 ring + exact odd-Q M64xN128 + adaptive CacheSF offload for Q=3,4).
 - Prefill / ``q_per_req >= 9``: ``prefill`` (``mqa_prefill_kernel``).
 - Ultra-lean Python dispatch: only routing-essential metadata checks run on the hot path;
@@ -289,6 +289,18 @@ def _decode_group_route(
 def _launch_paged(schedule, width, grid, fused, row_bytes, qs_row_major, args):
     q2, fused_cache, qs, block_table, row_request, visible, weights, y, factor = args
     pages = fused_cache.shape[0]
+    if schedule == "decode_membound":
+        nreq = block_table.shape[0]
+        q_per_req = weights.shape[0] // nreq
+        tiles = (width + 255) >> 8
+        cache_full = fused_cache.view(torch.float8_e4m3fn).view(pages, 128, row_bytes)
+        _get_module(".decode_membound").compiled(
+            grid, q_per_req, fused, row_bytes, qs_row_major
+        )(
+            q2, cache_full, qs, block_table, row_request, visible, weights, y,
+            factor, tiles,
+        )
+        return
     cache_k = fused_cache.view(torch.float8_e4m3fn).as_strided(
         (pages, 128, 128), (128 * row_bytes, row_bytes, 1)
     )
@@ -297,17 +309,6 @@ def _launch_paged(schedule, width, grid, fused, row_bytes, qs_row_major, args):
         (64 * row_bytes, row_bytes >> 1, 1),
         (fused_cache.storage_offset() >> 1) + 64,
     )
-    if schedule == "decode_membound":
-        nreq = block_table.shape[0]
-        q_per_req = weights.shape[0] // nreq
-        tiles = (width + 255) >> 8
-        _get_module(".decode_membound").compiled(
-            grid, q_per_req, fused, row_bytes, qs_row_major
-        )(
-            q2, cache_k, cache_sf, qs, block_table, row_request, visible, weights, y,
-            factor, tiles,
-        )
-        return
     if schedule == "decode_computebound":
         nreq = block_table.shape[0]
         q_per_req = weights.shape[0] // nreq

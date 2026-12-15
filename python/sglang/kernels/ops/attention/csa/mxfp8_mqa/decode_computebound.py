@@ -3,9 +3,11 @@
 Architecture (Ascend 950 v7 white-box compute-bound optimal):
 - Supports compute-bound decode MTP/query counts ``q_per_req`` in ``[3, 8]`` with full 64 KiB
   L0A residency (``Q * 64 * 128 B <= 64 KiB``, zero MTE1 Q reloads in the K sweep).
-- Flat 1D persistent tile scheduler: evenly partitions ``reqs * tiles`` across all ``grid``
-  AI cores, eliminating multi-wave tail idle cores on 28-core SKUs (9572) and non-power-of-2
-  batches on 32-core SKUs (9582).
+- Visible-aware Flat 1D persistent tile scheduler: scans device ``Visible`` in scalar registers
+  at kernel entry to compute ``total_active = sum(min(tiles, ceildiv(end_r, 256)))`` and evenly
+  partitions ONLY non-empty tiles across all ``grid`` AI cores (max imbalance <= 1 active tile).
+  100% ACLGraph-compatible (zero D2H sync) and immune to oversized static ``width``,
+  ``visible == 0`` pad requests, and heterogeneous request lengths.
 - 4-stage decoupled L1 K prefetch ring (``_K_STAGES = 4, _K_PREFETCH = 3``, 6 pages / 96 KiB
   in flight ahead of Cube) hiding cold-HBM latency spikes behind MAC/FixPipe.
 - Exact M-block decomposition ``q_per_req = 4*n4 + 2*has_m128 + has_m64`` with ZERO dummy-row
@@ -263,11 +265,6 @@ def program(grid, q_per_req=6, fused=True, row_bytes=144, qs_row_major=True):
             # 128 KiB UB: BANK 0 (cols 0:64) vs BANK 1 (cols 64:128), 512 B row stride
             dots = T.alloc_shared((2, 128, 128), 'float32')
             sb = T.alloc_l1((_K_STAGES, 256, 2), 'uint16')
-            total_tiles = reqs * tiles
-            t_start = T.truncdiv(core * total_tiles, grid)
-            t_end = T.truncdiv((core + 1) * total_tiles, grid)
-            r_first = T.truncdiv(t_start, tiles)
-            r_last = T.if_then_else(t_start < t_end, T.truncdiv(t_end - 1, tiles), r_first - 1)
             with T.Cube():
                 if n4 > 0:
                     a_m256 = T.alloc_l1((n4, 256, 128), dtype)
@@ -304,6 +301,17 @@ def program(grid, q_per_req=6, fused=True, row_bytes=144, qs_row_major=True):
                 pstep = T.alloc_var('int32', init=0)
                 cstep = T.alloc_var('int32', init=0)
                 end_v = T.alloc_var('int32', init=0)
+                total_active = T.alloc_var('int32', init=0)
+                prefix = T.alloc_var('int32', init=0)
+
+                for r_scan in T.serial(reqs):
+                    row_s = r_scan * q_per_req
+                    end_v = Visible[row_s]
+                    for qi in T.unroll(1, q_per_req):
+                        end_v = T.max(end_v, Visible[row_s + qi])
+                    total_active = total_active + T.min(tiles, T.ceildiv(T.max(0, end_v), 256))
+                t_start = T.truncdiv(core * total_active, grid)
+                t_end = T.truncdiv((core + 1) * total_active, grid)
 
                 T.ascend_set_flag('MTE1_MTE2', 4)
                 T.ascend_set_flag('M_MTE1', 4)
@@ -320,17 +328,19 @@ def program(grid, q_per_req=6, fused=True, row_bytes=144, qs_row_major=True):
                     for s in T.unroll(c64_slots):
                         T.ascend_set_flag('FIX_M', 4 + s)
 
-                for r_idx in T.serial(r_first, r_last + 1):
+                for r_idx in T.serial(reqs):
                     row = r_idx * q_per_req
-                    first = T.max(0, t_start - r_idx * tiles)
-                    stop = T.min(tiles, t_end - r_idx * tiles)
-                    request = Requests[row]
                     end_v = Visible[row]
                     for qi in T.unroll(1, q_per_req):
                         end_v = T.max(end_v, Visible[row + qi])
                     end = end_v
-                    count = T.max(0, T.min(stop, T.ceildiv(end, 256)) - first)
+                    rt = T.min(tiles, T.ceildiv(T.max(0, end), 256))
+                    first = T.max(0, t_start - prefix)
+                    stop = T.min(rt, t_end - prefix)
+                    prefix = prefix + rt
+                    count = stop - first
                     if count > 0:
+                        request = Requests[row]
                         T.ascend_wait_flag('MTE1_MTE2', 4)
                         if n4 > 0:
                             for g in T.unroll(n4):
@@ -571,6 +581,16 @@ def program(grid, q_per_req=6, fused=True, row_bytes=144, qs_row_major=True):
                     sf_prod = T.alloc_var('int32', init=0)
                 pstep = T.alloc_var('int32', init=0)
                 end_v = T.alloc_var('int32', init=0)
+                total_active = T.alloc_var('int32', init=0)
+                prefix = T.alloc_var('int32', init=0)
+                for r_scan in T.serial(reqs):
+                    row_s = r_scan * q_per_req
+                    end_v = Visible[row_s]
+                    for qi in T.unroll(1, q_per_req):
+                        end_v = T.max(end_v, Visible[row_s + qi])
+                    total_active = total_active + T.min(tiles, T.ceildiv(T.max(0, end_v), 256))
+                t_start = T.truncdiv(core * total_active, grid)
+                t_end = T.truncdiv((core + 1) * total_active, grid)
                 T.ascend_set_flag('V_MTE2', 2)
                 if offload_sf:
                     T.ascend_set_flag('V_MTE2', 3)
@@ -579,17 +599,19 @@ def program(grid, q_per_req=6, fused=True, row_bytes=144, qs_row_major=True):
                     T.ascend_cross_core_set_flag(4, 'PIPE_V', 4 + s)
                     T.ascend_set_flag('MTE3_V', s)
 
-                for r_idx in T.serial(r_first, r_last + 1):
+                for r_idx in T.serial(reqs):
                     row = r_idx * q_per_req
-                    first = T.max(0, t_start - r_idx * tiles)
-                    stop = T.min(tiles, t_end - r_idx * tiles)
-                    request = Requests[row]
                     end_v = Visible[row]
                     for qi in T.unroll(1, q_per_req):
                         end_v = T.max(end_v, Visible[row + qi])
                     end = end_v
-                    count = T.max(0, T.min(stop, T.ceildiv(end, 256)) - first)
+                    rt = T.min(tiles, T.ceildiv(T.max(0, end), 256))
+                    first = T.max(0, t_start - prefix)
+                    stop = T.min(rt, t_end - prefix)
+                    prefix = prefix + rt
+                    count = stop - first
                     if count > 0:
+                        request = Requests[row]
                         if n4 >= 1:
                             l0_0 = Visible[row + 2 * sid + 0]
                             l1_0 = Visible[row + 2 * sid + 1]
