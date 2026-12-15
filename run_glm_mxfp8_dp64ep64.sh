@@ -21,7 +21,9 @@ NODE_IPS=(
     '141.61.141.62'
 )
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang-dev/python:$PYTHONPATH
+export PYTHONPATH=/mnt/share/l00890003/codes/y/sglang/python:$PYTHONPATH
+
+#export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang-dev/python:$PYTHONPATH
 MODEL_PATH=/mnt/share/t00882532/weight/glmx-w4a8
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
 #export HCCL_OP_EXPANSION_MODE="AIV"
@@ -58,7 +60,7 @@ export SGLANG_GLM_CSA_SFA_PREFILL=1
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8=1
 export ASCEND_FAKE_TOPK=1
-export AVOID_NAN=1
+#export AVOID_NAN=1
 
 export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang
 export SGLANG_GLM_CSA_INDEXER_P128=1

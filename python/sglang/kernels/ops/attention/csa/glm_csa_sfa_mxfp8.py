@@ -35,7 +35,9 @@ DIM = 512
 MX_BLOCK = 32
 PACKED_WIDTH = DIM + DIM // MX_BLOCK  # 528
 HEADS = (16, 64, 128)
+# Total key budget (raw_idx + comp_idx widths) and the comp-only budget.
 MAX_KEYS = 1056
+MAX_COMP_IDX = 1024
 DYN_UB_BYTES = 245760
 FIXED_BLOCKS = 32
 _ARG_NAMES = (
@@ -268,9 +270,9 @@ def run_prefill(
     *,
     cache: Optional[dict] = None,
 ) -> torch.Tensor:
-    """Run packed-MX prefill SFA for one CSA layer.
+    """Run bf16-raw SFA prefill for one CSA layer.
 
-    ``raw_window`` must be the flat 2-D packed window ``[T_kv, 528]`` and
+    ``raw_window`` must be the flat 2-D bf16 window ``[T_kv, D]`` and
     ``raw_idx`` must already hold global row ids into it (the framework's
     ``sfa_raw_idx_flat``).  ``cache`` is the forward's ``sfa_bufs`` dict: the
     first layer builds :class:`SfaMxfp8State`, the rest reuse it.

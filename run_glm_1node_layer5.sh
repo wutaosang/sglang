@@ -25,7 +25,7 @@ export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=262144
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_GLM_CSA_SFA_DIR=/mnt/share/z00890001/codeagent/opentile
 
-export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce.so
+export SGLANG_GLM_MHC_IHC_SO=/mnt/share/fy/mhc_post_ihc_pre/libmhc_ihc_cce_1214_quant.so
 export SGLANG_GLM_IHC_SO=/mnt/share/fy/ihc/csrc/cce/ihc_post_pre/build/libihc_post_pre_cce.so
 
 DP_SIZE=8
@@ -61,8 +61,9 @@ export SGLANG_GLM_CSA_INDEXER_P128=1
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 
 export SGLANG_NPU_ENABLE_MEGA_GATE=1
-export SGLANG_DEEPGEMM_PATH=/mnt/share/z00890001/megagate/site
 export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/share/fy/pre_compress_unit_norm/libsgl_kernel_npu_rmsnorm_quant.so
+export SGLANG_DEEPGEMM_PATH=/mnt/share/chenxu/codes/hangzhou/DeepGEMM-Ascend
+export DG_JIT_CACHE_DIR="${SGLANG_DEEPGEMM_PATH}/.jit"
 
 python3 -m sglang.launch_server \
     --model-path ${MODEL_PATH} \
@@ -78,17 +79,17 @@ python3 -m sglang.launch_server \
     --chunked-prefill-size $((1024 * DP_SIZE)) \
     --max-prefill-tokens 160000 \
     --trust-remote-code \
-    --mem-fraction-static 0.7 \
+    --mem-fraction-static 0.6 \
     --disable-prefill-cuda-graph \
     --max-running-requests $((PER_RANK_BS * DP_SIZE)) \
-    --cuda-graph-bs-decode 2 4 \
+    --cuda-graph-bs-decode 2 \
     --speculative-algorithm NEXTN \
     --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
     --weight-loader-prefetch-checkpoints \
     --weight-loader-prefetch-num-threads 8 \
     --skip-server-warmup \
     --kv-cache-dtype mxfp8 \
-    --mamba-full-memory-ratio 20 \
+    --mamba-full-memory-ratio 1 \
     --page-size 256 \
     --mamba-ssm-dtype bfloat16
 
