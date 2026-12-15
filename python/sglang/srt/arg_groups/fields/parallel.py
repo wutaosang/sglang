@@ -188,6 +188,13 @@ class Parallel(msgspec.Struct):
         bool,
         "Split DSA (DeepSeek Sparse Attention) GPU KV/indexer cache layers across context-parallel ranks to reduce per-rank KV memory. Currently only supported with the mooncake transfer backend (mooncake / mooncake_tcp); mori/nixl support will be added later by the community.",
     ] = False
+    enable_csa_cache_layer_split: A[
+        bool,
+        Arg(
+            help="Shard GLM-CSA compressed KV and indexer cache layers across prefill "
+            "context-parallel ranks. Requires eager execution.",
+        ),
+    ] = False
     enable_cp_decode_attn_tp: A[
         bool,
         "Enable attention tensor-parallel weight slicing during decode under context parallel (cp_size>1). Slices the replicated attention linears to the local CP partition, eliminating redundant decode GEMMs.",

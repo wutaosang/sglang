@@ -1085,6 +1085,7 @@ class GlmCsaMetadata:
                 )
         self.req_comp_slots = req_comp_slots
         self.req_block_ids = req_block_ids
+        self.csa_broadcast_rows = pool.compressed_broadcast_rows(req_block_ids)
         self.req_pages = req_pages
         self.req_nblk = req_nblk
 
@@ -1534,6 +1535,7 @@ class _EagerIndexMeta:
     key_view: Optional[torch.Tensor]
     batched: bool
     batched_opentile: bool
+    csa_broadcast_rows: Optional[int] = None
     indexer_buckets: Optional[list] = None
     # MXFP8 MQA operator inputs: a request-level page table ``[B_real, P]``
     # (ghost-dropped, padded) and the per-query-row request index that selects
@@ -3509,6 +3511,8 @@ class GlmCsaAttnBackend:
         meta = GlmCsaAttnBackend._eager_index_meta(
             layer, pool, req_to_token, batch
         )
+        pool.broadcast_compressed_layer(layer.layer_id, meta.csa_broadcast_rows)
+
         comp_idx_all, idx_is_local = GlmCsaAttnBackend._eager_batched_indexer(
             layer, x, q_lora, positions, batch, meta
         )
@@ -4007,6 +4011,18 @@ class GlmCsaAttnBackend:
                         ),
                     )[: offset]
 
+        if batch.is_cp:
+            # ensure_prefill_metadata planned against the whole CP batch.
+            # Local queries can omit a request on this rank, but all peers
+            # must broadcast the same physical cache range for the layer.
+            assert glm_meta is not None and glm_meta.pool_id == id(pool)
+            broadcast_rows = glm_meta.csa_broadcast_rows
+        else:
+            broadcast_rows = (
+                glm_meta.csa_broadcast_rows
+                if use_meta
+                else pool.compressed_broadcast_rows(block_ids)
+            )
         return _EagerIndexMeta(
             comp_slots=comp_slots,
             block_ids=block_ids,
@@ -4018,6 +4034,7 @@ class GlmCsaAttnBackend:
             key_view=key_view,
             batched=batched,
             batched_opentile=batched_opentile,
+            csa_broadcast_rows=broadcast_rows,
             indexer_buckets=(
                 glm_meta.indexer_buckets if use_meta else None
             ),
