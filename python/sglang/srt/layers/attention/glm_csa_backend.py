@@ -68,6 +68,14 @@ from sglang.kernels.ops.attention.csa import glm_csa_compressor_tilelang as _til
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
+from types import SimpleNamespace
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.utils.device import (
+    create_device_stream,
+    create_device_event,
+    current_device_stream,
+    device_stream_context,
+)
 
 # Bucket width shared by ``_build_indexer_buckets`` (metadata) and the
 # ``forward_npu_batched`` fallback, so the two cannot drift apart.
@@ -155,6 +163,9 @@ def _compressor_impl() -> str:
         )
         return fallback
     return impl
+
+
+_VERIFY_META_GLUE_WARMUP = 2
 
 
 def _csa_state_slots(req_rows: torch.Tensor, table=None) -> torch.Tensor:
@@ -646,27 +657,47 @@ class GlmCsaMetadata:
             ]
         )
         # block_table: pool maps comp_slots to page indices [B, P].
-        # Always assign: the tensor's memory is managed by the graph pool, so
-        # the graph-recorded ops write to the same address during replay. A
-        # ``copy_`` into a stale buffer would be a use-after-free after a graph
-        # rebuild, so we never reuse the old tensor.
-        self.block_table = pool.indexer_page_table(self.comp_slots)
+        # Address stability: when the verification metadata is built outside
+        # the captured graph (builds_verify_metadata_out_graph), these tables
+        # are rebuilt eagerly on every replay, but the verify graph already
+        # captured the buffers it reads. Reassigning would hand the graph a
+        # stale address, so keep the first allocation and refresh it in place;
+        # the shape is fixed by the (bs, dn) metadata key.
+        page_table = pool.indexer_page_table(self.comp_slots)
+        if self.block_table is None or self.block_table.shape != page_table.shape:
+            self.block_table = page_table
+        else:
+            self.block_table.copy_(page_table)
         # expand to [T, P] (each request's pages repeated for its dn query rows)
         num_pages = self.block_table.shape[1]
-        self.block_table_q = (
+        block_table_q = (
             self.block_table[:, None, :]
             .expand(bs, dn, num_pages)
             .reshape(T, num_pages)
+            .contiguous()
         )
+        if self.block_table_q is None or self.block_table_q.shape != block_table_q.shape:
+            self.block_table_q = block_table_q
+        else:
+            self.block_table_q.copy_(block_table_q)
         # SFA reads ``comp_cache[blk_table[comp_idx]]``: the table must hold
         # physical block ids (page_size is 1), not the indexer's page indices.
-        self.csa_block_table = pool.csa_block_table(self.comp_slots)
+        csa_block_table = pool.csa_block_table(self.comp_slots)
+        if self.csa_block_table is None or self.csa_block_table.shape != csa_block_table.shape:
+            self.csa_block_table = csa_block_table
+        else:
+            self.csa_block_table.copy_(csa_block_table)
         num_blocks = self.csa_block_table.shape[1]
-        self.csa_block_table_q = (
+        csa_block_table_q = (
             self.csa_block_table[:, None, :]
             .expand(bs, dn, num_blocks)
             .reshape(T, num_blocks)
+            .contiguous()
         )
+        if self.csa_block_table_q is None or self.csa_block_table_q.shape != csa_block_table_q.shape:
+            self.csa_block_table_q = csa_block_table_q
+        else:
+            self.csa_block_table_q.copy_(csa_block_table_q)
         # ghost mask (per query row)
         self.ghost.copy_(
             (self.seq_lens == 0)[:, None].expand(bs, dn).reshape(T, 1)
@@ -761,9 +792,18 @@ class GlmCsaMetadata:
         # path runs this same ``where`` per layer today (``_Geometry``'s
         # graph branch rebuilds it), so hoisting it here removes ~40 identical
         # elementwise ops.  No host read: capture forbids it.
-        self.compress_start_pos_t = torch.where(
+        # Kept in place for the same address-stability reason as the block
+        # tables above.
+        compress_start_pos_t = torch.where(
             self.start_pos < 0, torch.zeros_like(self.start_pos), self.start_pos
         ).to(torch.int32).contiguous()
+        if (
+            self.compress_start_pos_t is None
+            or self.compress_start_pos_t.shape != compress_start_pos_t.shape
+        ):
+            self.compress_start_pos_t = compress_start_pos_t
+        else:
+            self.compress_start_pos_t.copy_(compress_start_pos_t)
         # Graph replay keeps the same capture buffer; empty rows need no verdict
         # here either -- they are ghosted to ``seqused = 0`` above and the
         # kernels only count rows with ``n > 0`` as live.
@@ -1611,6 +1651,11 @@ class GlmCsaAttnBackend:
     """
     _prefill_metadata = None
 
+    # Target-verify metadata is built in ``init_forward_metadata_out_graph``
+    # (once at capture to allocate the buffers the graph reads, then refreshed
+    # in place per replay) instead of inside the captured verify graph.
+    builds_verify_metadata_out_graph = False
+
     # ---- graph-metadata cache (shared by all CSA layers in this process) ----
     _graph_metadata_cache: Dict[Tuple[int, int, bool], GlmCsaMetadata] = {}
     _csa_ratio: int = 2
@@ -1732,6 +1777,26 @@ class GlmCsaAttnBackend:
             inner.init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
             )
+        if (
+            self.builds_verify_metadata_out_graph
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            # Build/refresh CSA's verification metadata outside the verify
+            # graph. ``in_capture`` creates the buffers the captured graph
+            # reads; every replay then refreshes them in place. When the worker
+            # staged this step's metadata on the side stream beside the draft,
+            # take it (the main stream waits on the side stream's event) and
+            # skip the prep here. The replay view carries the runtime batch's
+            # ``can_run_decode_cuda_graph``, which can be false on an
+            # idle/unsupported batch even though this replay is a captured
+            # verify graph; force the graph-path gate so the eager fallback
+            # runs exactly as it did at capture.
+            if not in_capture and self._take_staged_verify_metadata(forward_batch):
+                pass
+            else:
+                if not getattr(forward_batch, "can_run_decode_cuda_graph", False):
+                    forward_batch.can_run_decode_cuda_graph = True
+                self._prepare_csa_metadata(forward_batch)
         if not in_capture and forward_batch.forward_mode.is_target_verify():
             # The pool comes from the runner, not from the global forward
             # context: this runs while a replay's metadata is prepared, before
@@ -1757,6 +1822,14 @@ class GlmCsaAttnBackend:
         inner = self._inner
         if inner is not None:
             inner.init_forward_metadata_in_graph(forward_batch)
+        if (
+            self.builds_verify_metadata_out_graph
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            # Verification metadata is built in
+            # ``init_forward_metadata_out_graph`` instead, so the captured
+            # verify graph reads its buffers without re-running the prep.
+            return
         self._prepare_csa_metadata(forward_batch)
 
     def _prepare_csa_metadata(self, forward_batch) -> None:
@@ -1785,7 +1858,16 @@ class GlmCsaAttnBackend:
         if mode.is_extend() and not mode.is_target_verify():
             self._prepare_prefill_metadata(forward_batch, positions)
             return
-        type(self).prepare_graph_metadata(forward_batch, positions)
+        # Pass the runner's pools explicitly: the out-of-graph replay prep runs
+        # without a forward context, where the context getters assert.
+        pool_kwargs = {}
+        req_pool = getattr(self._runner, "req_to_token_pool", None)
+        kv_pool = getattr(self._runner, "token_to_kv_pool", None)
+        if req_pool is not None:
+            pool_kwargs["req_to_token"] = req_pool.req_to_token
+        if kv_pool is not None:
+            pool_kwargs["pool"] = kv_pool
+        type(self).prepare_graph_metadata(forward_batch, positions, **pool_kwargs)
 
     @classmethod
     def configure(
@@ -1803,7 +1885,9 @@ class GlmCsaAttnBackend:
             cls._csa_max_nblk_cap = max_nblk_cap
 
     @classmethod
-    def prepare_graph_metadata(cls, forward_batch, positions) -> None:
+    def prepare_graph_metadata(
+        cls, forward_batch, positions, *, req_to_token=None, pool=None
+    ) -> None:
         """Build/refresh the per-forward CSA metadata shared by all CSA layers.
 
         Called from :meth:`init_forward_metadata_in_graph` (the framework's
@@ -1848,11 +1932,16 @@ class GlmCsaAttnBackend:
         device = forward_batch.seq_lens.device
         ratio = cls._csa_ratio
         raw_width = cls._csa_raw_width
-        req_to_token = get_req_to_token_pool().req_to_token
+        # The replay-side out-of-graph prep runs before any forward context
+        # exists, so the caller passes the runner's pools; the in-graph / eager
+        # paths fall back to the context globals.
+        if req_to_token is None:
+            req_to_token = get_req_to_token_pool().req_to_token
         max_nblk = min(
             req_to_token.shape[1] // ratio, cls._csa_max_nblk_cap
         )
-        pool = get_token_to_kv_pool()
+        if pool is None:
+            pool = get_token_to_kv_pool()
 
         bs = forward_batch.batch_size
         if mode.is_target_verify():
@@ -1895,6 +1984,191 @@ class GlmCsaAttnBackend:
             is_verify,
             is_extend=is_extend,
         )
+
+    def enable_verify_metadata_out_graph(self) -> None:
+        """Build target-verify metadata outside the captured verify graph.
+
+        Called by the target verify runner; the capture pass allocates the
+        buffers and each replay refreshes them in place.
+        """
+        self.builds_verify_metadata_out_graph = True
+        device = torch.device(getattr(self._runner, "device", "npu"))
+        self._verify_meta_stream = create_device_stream(device)
+        self._verify_meta_done = create_device_event(device)
+        self._staged_verify_meta = None
+        self._staged_verify_temps = None
+        # Per-(bs, dn) NPU glue graph: the device half of
+        # ``_prepare_csa_metadata`` is captured once and replayed on the side
+        # stream, so a stage costs one graph launch instead of ~98 eager
+        # kernels. Mirrors dsv4.1's MetadataGlueGraph, adapted to torch.npu.
+        self._verify_meta_glue = {}
+        self._verify_meta_glue_disabled = False
+        logger.info("Target verify metadata built outside the verify graph.")
+
+    def stage_verify_metadata_early(
+        self, *, seq_lens, req_pool_indices, num_padding, dn, after
+    ) -> bool:
+        """Prepare this step's verify metadata on a side stream beside the draft.
+
+        Runs after the worker's head event (the last main-stream work before the
+        draft launch), so it only depends on the draft-independent scheduler
+        outputs. The verify positions are ``seq_lens + column``, exactly what
+        ``build_chain_tree`` produces later, so this does not read draft output.
+
+        The device work is captured once per ``(bs, dn)`` into an NPU graph and
+        replayed here (dsv4.1's metadata glue graph): only two staging copies and
+        one graph launch hit the host, instead of the ~98 eager kernels the
+        metadata update would otherwise dispatch.
+        """
+        stream = getattr(self, "_verify_meta_stream", None)
+        if stream is None or dn <= 0:
+            return False
+        bs = int(seq_lens.shape[0])
+        if bs == 0:
+            return False
+        self._discard_staged_verify_metadata()
+        key = (bs, int(dn))
+        st = self._verify_meta_glue.get(key)
+        if st is None:
+            st = self._make_stage_state(seq_lens, req_pool_indices, bs, int(dn))
+            self._verify_meta_glue[key] = st
+        stream.wait_event(after)
+        with device_stream_context(stream):
+            # The scheduler outputs this step's metadata reads. Copy them into
+            # the capture-time source buffers; the graph (or the eager fallback)
+            # reads only these, so their addresses stay stable.
+            st["src_seq_lens"].copy_(seq_lens)
+            st["src_req"].copy_(req_pool_indices)
+            if self._verify_meta_glue_disabled:
+                self._prepare_csa_metadata(st["fb"])
+            elif st["graph"] is not None:
+                st["graph"].replay()
+            elif st["warmups"] < _VERIFY_META_GLUE_WARMUP:
+                # Let lazy buffer allocation / kernel selection settle outside
+                # capture; the buffers the graph will touch now exist.
+                st["warmups"] += 1
+                self._prepare_csa_metadata(st["fb"])
+            else:
+                graph = self._capture_stage_graph(st, stream, bs, int(dn))
+                if graph is None:
+                    self._prepare_csa_metadata(st["fb"])
+                else:
+                    st["graph"] = graph
+                    # Capture records without executing; replay once so this
+                    # step's metadata is actually written.
+                    graph.replay()
+            self._verify_meta_done.record()
+        # The staging copies are async: keep the source tensors alive until the
+        # side stream is done, otherwise the caching allocator may hand their
+        # memory to the main stream's draft/verify allocations.
+        self._staged_verify_temps = (seq_lens, req_pool_indices)
+        self._staged_verify_meta = (bs, dn)
+        return True
+
+    def _make_stage_state(self, seq_lens, req_pool_indices, bs, dn):
+        """Per-``(bs, dn)`` staging buffers and the fake verify batch the glue
+        graph's captured ``_prepare_csa_metadata`` reads."""
+        dev = seq_lens.device
+        state = {
+            "warmups": 0,
+            "graph": None,
+            "src_seq_lens": torch.empty(bs, dtype=seq_lens.dtype, device=dev),
+            "src_req": torch.empty(bs, dtype=req_pool_indices.dtype, device=dev),
+            "verify_seq_lens": torch.empty(bs, dtype=seq_lens.dtype, device=dev),
+            "positions": torch.empty(bs * dn, dtype=torch.int64, device=dev),
+            "cols": torch.arange(
+                dn, dtype=torch.int64, device=dev
+            ).reshape(1, -1),
+        }
+        state["fb"] = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=bs,
+            seq_lens=state["verify_seq_lens"],
+            req_pool_indices=state["src_req"],
+            num_padding=0,
+            positions=state["positions"],
+            can_run_decode_cuda_graph=True,
+            spec_info=SimpleNamespace(draft_token_num=dn),
+        )
+        return state
+
+    def _capture_stage_graph(self, st, stream, bs, dn):
+        """Capture the verify-metadata device prep into an NPU graph.
+
+        ``prepare_graph_metadata`` receives the verify's real ``seq_lens``
+        (``batch.seq_lens + dn``; ``run_eagle_verify`` sets
+        ``forward_batch.seq_lens = seq_lens + num_draft_tokens``) while
+        ``build_chain_tree`` positions stay relative to the prefix
+        (``seq_lens + column``). Both derivations are device ops and part of the
+        capture, so the graph reads only ``st['src_seq_lens']``.
+
+        Returns ``None`` (and permanently disables the glue graph) if capture
+        fails; the caller then runs the eager prep for this step.
+        """
+        dev = st["src_seq_lens"].device
+        dev_mod = torch.get_device_module(dev)
+        graph_cls = getattr(dev_mod, "NPUGraph", None) or getattr(
+            dev_mod, "CUDAGraph"
+        )
+        # Capture records what runs while it is active; other streams must be
+        # idle first. This happens once per (bs, dn).
+        dev_mod.synchronize()
+        graph = graph_cls()
+        src = st["src_seq_lens"]
+        try:
+            with dev_mod.graph(graph, stream=stream):
+                torch.add(src, dn, out=st["verify_seq_lens"])
+                torch.add(
+                    src.reshape(-1, 1).to(torch.int64),
+                    st["cols"],
+                    out=st["positions"].view(bs, dn),
+                )
+                self._prepare_csa_metadata(st["fb"])
+        except Exception:
+            logger.warning(
+                "GLM-CSA verify metadata glue-graph capture failed for "
+                "(bs=%s, dn=%s); falling back to eager metadata prep.",
+                bs,
+                dn,
+                exc_info=True,
+            )
+            self._verify_meta_glue_disabled = True
+            return None
+        logger.info(
+            "GLM-CSA verify metadata glue graph captured for (bs=%s, dn=%s).",
+            bs,
+            dn,
+        )
+        return graph
+
+    def _take_staged_verify_metadata(self, forward_batch) -> bool:
+        """True when this replay's batch matches the staged one; the main stream
+        always waits on the side stream's done event first."""
+        staged = getattr(self, "_staged_verify_meta", None)
+        if staged is None:
+            return False
+        self._staged_verify_meta = None
+        current_device_stream(
+            torch.device(getattr(self._runner, "device", "npu"))
+        ).wait_event(self._verify_meta_done)
+        bs, dn = staged
+        spec_info = getattr(forward_batch, "spec_info", None)
+        if spec_info is None:
+            return False
+        try:
+            return int(forward_batch.batch_size) == bs and int(
+                spec_info.draft_token_num
+            ) == dn
+        except Exception:
+            return False
+
+    def _discard_staged_verify_metadata(self) -> None:
+        if getattr(self, "_staged_verify_meta", None) is not None:
+            current_device_stream(
+                torch.device(getattr(self._runner, "device", "npu"))
+            ).wait_event(self._verify_meta_done)
+            self._staged_verify_meta = None
+            self._staged_verify_temps = None
 
     @classmethod
     def _snapshot_rings_for_verify_fb(cls, forward_batch, pool, table=None) -> None:

@@ -128,6 +128,7 @@ from sglang.srt.utils.async_probe import (
 )
 from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.device import (
+    create_device_event,
     get_available_gpu_memory,
     is_cpu,
     is_cuda,
@@ -749,7 +750,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"avail mem={after_mem:.2f} GB.",
             )
 
-    def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
+    def draft(
+        self,
+        batch: ScheduleBatch,
+        *,
+        with_topology: bool = False,
+        on_launched=None,
+    ):
         draft_input: EagleDraftInput = batch.spec_info
         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
             draft_input,
@@ -819,6 +826,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         greedy=forward_batch.sampling_info.facts.all_greedy,
                     )
                 )
+
+        if on_launched is not None:
+            on_launched()
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -1699,6 +1709,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+        self._verify_meta_head_event = None
 
     @property
     def last_shared_read_runner(self):
@@ -1779,6 +1790,21 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 ),
             )
 
+    def _glm_csa_verify_meta_backend(self):
+        """The CSA backend that builds target-verify metadata outside the
+        captured graph, or None when the feature is off."""
+        if not envs.SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH.get():
+            return None
+        attn_backend = self.target_worker.model_runner.attn_backend
+        backends = [attn_backend]
+        leaves = getattr(attn_backend, "attn_backend_list", None)
+        if leaves:
+            backends.extend(leaves)
+        for backend in backends:
+            if getattr(backend, "builds_verify_metadata_out_graph", False):
+                return backend
+        return None
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -1837,12 +1863,42 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 # runs, keeping draft KV warm for when the batch shrinks.
                 verify_input = self._build_trivial_verify_input(batch)
             else:
+                meta_backend = self._glm_csa_verify_meta_backend()
+                meta_head = None
+                on_draft_launched = None
+                if meta_backend is not None and not batch.forward_mode.is_idle():
+                    if self._verify_meta_head_event is None:
+                        self._verify_meta_head_event = create_device_event(
+                            torch.device(self.device)
+                        )
+                    self._verify_meta_head_event.record()
+                    meta_head = self._verify_meta_head_event
+                    staged_seq_lens = batch.seq_lens
+                    staged_req_pool_indices = batch.req_pool_indices
+                    staged_dn = self.speculative_num_draft_tokens
+
+                    def on_draft_launched():
+                        # Stage this round's verify metadata on the side stream as
+                        # soon as the draft graph is launched, so it runs beside
+                        # the draft instead of after it. These sources are final
+                        # once the decode head has run; nothing here reads draft
+                        # output.
+                        meta_backend.stage_verify_metadata_early(
+                            seq_lens=staged_seq_lens,
+                            req_pool_indices=staged_req_pool_indices,
+                            num_padding=0,
+                            dn=staged_dn,
+                            after=meta_head,
+                        )
+
                 with (
                     draft_tp_context(self.draft_worker.parallel_layout),
                     draft_model_scope(),
                     spec_stage_span("draft"),
                 ):
-                    verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
+                    verify_input: EagleVerifyInput = self.draft_worker.draft(
+                        batch, on_launched=on_draft_launched
+                    )
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
             batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)

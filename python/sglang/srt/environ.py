@@ -1927,6 +1927,10 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # GLM-CSA: build the target-verify attention metadata outside the captured
+    # verify graph (allocated at capture, refreshed in place per replay) so the
+    # prep can be staged on a side stream beside the draft.
+    SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
