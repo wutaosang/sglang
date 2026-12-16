@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
@@ -1382,6 +1384,105 @@ def _prefill_raw_lane_rows(
     return (raw_start_b[:, None] + j[None, :]).clamp(min=0), b_min
 
 
+@triton.jit
+def _prefill_build_raw_slab_kernel(
+    ring_ptr,           # [B, R, D] bf16 — one ring per request
+    chunk_ptr,          # [T, D]    bf16 — concatenated chunk projections
+    out_ptr,            # [B, M, D] bf16 — padded output slabs
+    prefix_len_ptr,     # [B]       int32
+    cu_ptr,             # [B + 1]   int64 — cumulative row offsets into chunk
+    ring_stride_b,      # R * D
+    out_stride_b,       # M * D
+    R,                  # ring_size (runtime)
+    M,                  # max_slab  (runtime)
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Build one ``[history ; chunk]`` slab row per (request, slab_row).
+
+    For request ``req_i`` with prefix length ``s``:
+      * ``h = clamp(s, 0, 2)`` history rows come from ``ring[req_i, (s-h+r) % R]``
+      * ``num_q`` chunk rows come from ``chunk[cu[req_i] + (r - h)]``
+    Rows beyond ``h + num_q`` are skipped (padding stays zero).
+    """
+    req_i = tl.program_id(0).to(tl.int64)
+    row_i = tl.program_id(1).to(tl.int64)
+
+    s = tl.load(prefix_len_ptr + req_i).to(tl.int64)
+    h = tl.maximum(tl.minimum(s, 2), 0)
+    cu_start = tl.load(cu_ptr + req_i)
+    nq = tl.load(cu_ptr + req_i + 1) - cu_start
+    slab_h = h + nq
+
+    if row_i < slab_h:
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+
+        if row_i < h:
+            # History row: ring[req_i, (s - h + row_i) % R, :]
+            hist_abs = s - h + row_i
+            ring_row = hist_abs % R
+            src = ring_ptr + req_i * ring_stride_b + ring_row * D
+        else:
+            # Chunk row: chunk[cu_start + (row_i - h), :]
+            chunk_row = cu_start + (row_i - h)
+            src = chunk_ptr + chunk_row * D
+
+        dst = out_ptr + req_i * out_stride_b + row_i * D
+        data = tl.load(src + offs_d, mask=mask_d, other=0.0)
+        tl.store(dst + offs_d, data, mask=mask_d)
+
+def _prefill_build_raw_slab(
+        layer,
+        pool,
+        raw_chunk,
+        reqs,
+        prefix_len: torch.Tensor,
+        num_q: torch.Tensor,
+) -> torch.Tensor:
+    batch = reqs.numel()
+    # [batch, ring_size, D] bf16 -- one ring per request.
+    ring = pool.get_csa_raw_kv_ring(layer.layer_id)[reqs]
+    ring = ring.contiguous()
+    ring_size = ring.shape[1]
+    D = ring.shape[2]
+
+    # Both the ring and the raw window are bf16; the raw projection is never
+    # MXFP8-packed (only the compressed *cache* is).
+    chunk2d = (
+        raw_chunk if raw_chunk.dim() == 2
+        else raw_chunk.reshape(-1, raw_chunk.shape[-1])
+    ).to(ring.dtype).contiguous()
+
+    # Per-request row offsets within the concatenated ``raw_chunk``.
+    cu = torch.zeros(batch + 1, device=ring.device, dtype=torch.long)
+    cu[1:] = num_q.to(torch.long).cumsum(0)
+
+    # Per-request slab heights and the padded output buffer.
+    h_t = torch.clamp(prefix_len.to(torch.long), max=2, min=0)
+    slab_h = h_t + (cu[1:] - cu[:-1])
+    max_slab = int(slab_h.max().item()) if batch else 1
+
+    out = torch.zeros(
+        batch, max_slab, D, dtype=ring.dtype, device=ring.device
+    )
+
+    _prefill_build_raw_slab_kernel[(batch, max_slab)](
+        ring,
+        chunk2d,
+        out,
+        prefix_len,
+        cu,
+        ring.stride(0),
+        out.stride(0),
+        ring_size,
+        max_slab,
+        D=D,
+        BLOCK_D=triton.next_power_of_2(D),
+    )
+
+    return out
+
 def _prefill_raw_slab(
     layer,
     pool,
@@ -2181,7 +2282,7 @@ class GlmCsaAttnBackend:
         start_pos_clean: torch.Tensor = None,
         comp_meta: "GlmCsaMetadata" = None,
         is_decode: bool = False,
-    ) -> None:
+    ) -> Optional[torch.Tensor]:
         """Run the fused compressor for main + indexer and scatter the rows.
 
         ``state_cache`` is the per-request ring buffer (``cache_mode=2``): the
@@ -2400,20 +2501,6 @@ class GlmCsaAttnBackend:
         the prefill path (the kernel emits it), else ``None``.  The delivered
         kernels always refresh the per-request ``raw_kv_ring`` as a side effect.
         """
-        if start_pos_clean is None or seqused_clean is None:
-            # Eager / standalone callers do not pass the ghost-cleaned pair;
-            # derive it exactly like the fused branch so ghost requests close no
-            # block and write no cache row.
-            ghost = start_pos < 0
-            seqused_clean = torch.where(
-                ghost, torch.zeros_like(seqused), seqused
-            )
-            start_pos_clean = torch.where(
-                ghost, torch.zeros_like(start_pos), start_pos
-            )
-        ratio = layer.compress_ratio
-        device = x.device
-        bs = int(start_pos_clean.numel())
 
         # ---- drop TP / DP padding rows -------------------------------------
         # A DP-attention (or CP) prefill pads ``x`` up to the attention-TP
@@ -2447,49 +2534,6 @@ class GlmCsaAttnBackend:
             )
             x = x[:real_tokens]
 
-        if comp_meta is not None:
-            # Graph path: the row grid is already resolved.  ``comp_slots_new``
-            # is the block-end slot of every closed block ``[B, max_new]`` and
-            # ``comp_valid_g`` marks the valid prefix; the delivered kernels only
-            # read ``slot[b, :comp_offsets[b]]`` so the invalid tail is ignored.
-            slots_2d = comp_meta.comp_slots_new
-            valid = comp_meta.comp_valid_g
-        else:
-            # Eager path: gather the block-end slots directly on device, exactly
-            # like ``_row_to_slot`` but kept as a ``[B, max_new]`` tensor.
-            #
-            # ``nblk`` is the kernel's ``comp_offsets``: it counts the *tail*
-            # half-closed block too (``floor((s+u)/2) - floor(s/2)``), so that
-            # block still occupies a ``slot`` column.  That tail block has no
-            # committed token, so its ``slot`` is ``-1`` (the kernel skips the
-            # store but keeps the count), matching the spec's "尾部残块不产 comp".
-            nblk = (start_pos_clean + seqused_clean) // ratio - start_pos_clean // ratio
-            max_new = 0
-            if nblk.numel():
-                if _is_npu_stream_capturing():
-                    # A graph capture cannot read ``nblk.max()`` back to the host
-                    # (D2H is forbidden while capturing, ACL 107027). The
-                    # host-side ``max_new_blocks`` is already a tight upper bound
-                    # and keeps the static shape the captured kernel expects.
-                    max_new = max_new_blocks
-                else:
-                    max_new = min(int(nblk.max()), max_new_blocks)
-            i_new = torch.arange(max_new, device=device)
-            b_start = start_pos_clean // ratio
-            block_end = (b_start[:, None] + i_new[None, :] + 1) * ratio - 1
-            # A block is closed only when its end token is inside the accepted
-            # prefix; otherwise it is the tail half-block and gets no slot.
-            closed = (
-                i_new[None, :] < nblk[:, None]
-            ) & (block_end <= start_pos_clean[:, None] + seqused_clean[:, None] - 1)
-            slots_2d = req_to_token[
-                rp[:, None].expand(bs, max_new),
-                block_end.clamp(min=0, max=req_to_token.shape[1] - 1),
-            ]
-            slots_2d = torch.where(
-                closed, slots_2d, torch.full_like(slots_2d, -1)
-            )
-            valid = i_new[None, :] < nblk[:, None]
 
         # Closed-block ids (``slot // ratio``) and the per-request closed-block
         # count, both on device -- no host round trip.  Invalid tail columns keep
@@ -2499,13 +2543,8 @@ class GlmCsaAttnBackend:
         # Both are layer independent and already resolved once per forward in
         # ``GlmCsaMetadata`` (``update`` / ``update_prefill``), so the ~40 CSA
         # layers of a forward reuse one pair instead of rebuilding them each.
-        if comp_meta is not None:
-            block_ids_2d = comp_meta.comp_block_ids
-            comp_offsets_int = comp_meta.comp_offsets_i32
-        else:
-            # Eager single-shot call: derive them inline.
-            block_ids_2d = (slots_2d // ratio).to(torch.int32)
-            comp_offsets_int = valid.to(torch.int32).sum(dim=1).to(torch.int32)
+        block_ids_2d = comp_meta.comp_block_ids
+        comp_offsets_int = comp_meta.comp_offsets_i32
 
         # Route decode *and* target-verify through the single-launch decode
         # kernel: it is the q<=6 kernel (``full_segments`` specialises on the
@@ -3299,6 +3338,115 @@ class GlmCsaAttnBackend:
         pool.clear_verify_snapshot()
 
     @staticmethod
+    def _prefill_forward(
+        layer,
+        q: torch.Tensor,           # [T, H, D]
+        x: torch.Tensor,           # [T, hidden]
+        q_lora: torch.Tensor,      # [T, lora]
+        positions: torch.Tensor,   # [T]
+        forward_batch,
+        pool: "GlmCsaTokenToKVPool",
+    ) -> torch.Tensor:
+        meta = GlmCsaAttnBackend._prefill_metadata
+        total = meta.total_real
+
+        # ---- 1. compressor ------------------------------------------------
+        # Update the fp32 state / compressed cache and refresh the raw ring.
+        raw_chunk = GlmCsaAttnBackend.compress_and_scatter(
+            layer,
+            x,
+            pool,
+            get_req_to_token_pool().req_to_token,
+            meta.reqs,
+            meta.cu_seqlens,
+            meta.lens,
+            meta.start_pos,
+            meta.max_new,
+            cycle_table=meta.cycle_table[: forward_batch.batch_size],
+            seqused_clean=meta.seqused_clean,
+            start_pos_clean=meta.start_pos_clean,
+            comp_meta=meta,
+        )
+
+        # ---- 2. indexer: one fused forward_npu_mxfp8 for the whole batch ----
+        # ``block_table_real`` / ``row_request`` / ``total_real`` are
+        # layer-independent (built once per forward by ``update_prefill``);
+        # only ``fused_cache`` (the indexer key view) varies by layer.
+        ratio = layer.compress_ratio
+        visible = ((positions[:total] + 1) // ratio).to(torch.int32)
+        # Trim the page table to the pages actually reachable.
+        seq_lens_l = meta.seq_lens_list or []
+        lens_l = meta.lens_list or []
+        max_visible = max(
+            (
+                int(sl) // ratio
+                for sl, ln in zip(seq_lens_l, lens_l)
+                if ln > 0 and sl > 0
+            ),
+            default=0,
+        )
+        page_width = max(1, (max_visible + 127) // 128)
+        block_table = meta.block_table_real[:, :page_width]
+        logits_out = GlmCsaAttnBackend._mxfp8_logits_out(
+            meta, block_table, total
+        )
+        comp_idx = layer.indexer.forward_npu_mxfp8(
+            x=x[:total],
+            qr=q_lora[:total],
+            positions=positions[:total],
+            fused_cache=pool.indexer_key_view(layer.layer_id),
+            block_table=block_table,
+            row_request=meta.row_request[:total],
+            ratio=ratio,
+            visible=visible,
+            logits_out=logits_out,
+            mode="prefill",
+        ).to(torch.int32)
+
+        # ---- 3. raw window: [B, max_slab, D] bf16 ---------------------------
+        sfa_raw_windows = _prefill_build_raw_slab(
+            layer,
+            pool,
+            raw_chunk,
+            meta.reqs,
+            meta.start_pos,
+            meta.lens,
+        )
+
+        # ---- 4. dispatch run_sfa --------------------------------------------
+        sfa_out = run_sfa(
+            q=q[:total],
+            raw_windows=sfa_raw_windows,
+            comp_cache=layer._comp_cache_view(pool),
+            block_tables=meta.req_block_ids or [],
+            raw_indices=meta.sfa_raw_idx_flat,
+            comp_indices=comp_idx,
+            lens=lens_l,
+            softmax_scale=layer.softmax_scale,
+            attn_sink=_local_attn_sink(layer),
+            decode=False,
+            lens_t=meta.sfa_lens_t,
+            cu_seqlens=meta.sfa_cu_seqlens,
+            req_indices=meta.sfa_req_indices,
+            raw_idx_t=meta.sfa_raw_idx_flat,
+            blk_table_t=meta.sfa_block_table,
+            raw_idx_global=True,
+            bufs=meta.sfa_bufs,
+        )
+
+        # DP attention pads the batch with ghost rows (seq_len == 0) at the
+        # tail.  SFA only writes the real rows [0, total), but the ghost rows
+        # still flow into wo_b's TP all-reduce and the MoE a2a, where garbage
+        # from ``empty_like`` could turn into NaN/Inf and poison the
+        # collectives.  Zero-init only when such rows exist; otherwise return
+        # the SFA output directly.
+        if meta.has_ghost:
+            out = torch.empty_like(q)
+            out[:total] = sfa_out
+            return out
+        return sfa_out
+
+    @staticmethod
     def forward_eager(
         layer,
         q: torch.Tensor,           # [T, H, D]
@@ -3329,6 +3477,9 @@ class GlmCsaAttnBackend:
         Returns ``[T, n_local_heads, head_dim]`` (before the output
         projection, which the model layer runs).
         """
+        if forward_batch.forward_mode.is_prefill() and not get_parallel().dcp_enabled :
+            GlmCsaAttnBackend._prefill_forward(layer, q, x, q_lora, positions, forward_batch, pool)
+
         # The eager path assumes a live prefill metadata object (built once per
         # forward before the layer loop).  A batch that arrives already marked
         # ``forward_metadata_ready`` skips that prep; rebuild here so the
@@ -4747,7 +4898,6 @@ class GlmCsaAttnBackend:
                 layer_id, forward_batch, pool
             )
 
-    @staticmethod
     @staticmethod
     def track_csa_ring_for_layer_id(
         layer_id: int, forward_batch, pool: "GlmCsaTokenToKVPool"
