@@ -1365,6 +1365,9 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
         padded = real.new_zeros((num_dense_tokens + 1, hidden_size))
         padded[:num_dense_tokens].copy_(real)
         real = padded.index_select(0, dense_token_indices.long())
+
+    if dense:
+        return real.reshape(raw_hidden.shape)
     result = raw_hidden.new_zeros(raw_hidden.shape)
     result[:tokens].copy_(real)
     return result

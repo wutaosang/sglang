@@ -46,6 +46,7 @@ from sglang.kernels.ops.attention.csa import (
     mxfp8_logits_pitch,
 )
 from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
+from sglang.srt.models.glm_csa_norm_quant import project_query
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
@@ -1234,9 +1235,10 @@ class GlmCsaAttention(nn.Module):
                 )
         else:
             q_prolog_debug_stats("eager.x", x, _q_layer_id, _q_mode)
-            q_lora, _ = self.wq_a(x)
-            q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
+            q_lora, _ = self.wq_a(kwargs.get("csa_input", x))
+            q, q_lora = project_query(
+                q_lora, self.q_norm, self.wq_b, forward_batch.forward_mode
+            )
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # Keep the fp32 reduction used by the reference model; a bf16 fused
             # rms_norm shifts the attention logits enough to change greedy output.

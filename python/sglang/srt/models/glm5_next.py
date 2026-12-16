@@ -934,7 +934,13 @@ class Glm5NextDecoderLayer(nn.Module):
                 allow_fused_down=False,
             )
 
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self._csa_norm_cast = is_npu() and self.is_csa and not self.is_linear_attn
+        norm_cls = RMSNorm
+        if self._csa_norm_cast:
+            from sglang.srt.models.glm_csa_norm_quant import CsaInputNorm
+
+            norm_cls = CsaInputNorm
+        self.input_layernorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
@@ -1475,9 +1481,19 @@ class Glm5NextDecoderLayer(nn.Module):
         self._mhc_forward_batch = forward_batch
         hidden_states_orig = residual_access.buffer(hidden_states)
 
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
-        )
+        csa_input = None
+        if self._csa_norm_cast:
+            hidden_states, csa_input = self.input_layernorm.prepare_input(
+                self.attn_boundary,
+                hidden_states,
+                forward_batch,
+                capture_output,
+                self.self_attn.wq_a,
+            )
+        else:
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states, forward_batch, capture=capture_output
+            )
         # LayerNorm SP keeps the residual and mHC on this rank's rows; attention
         # and the FFN run on the gathered rows and hand back this rank's rows.
         sp_active = get_forward().sp_active
@@ -1492,6 +1508,7 @@ class Glm5NextDecoderLayer(nn.Module):
             )
         else:
             hidden_states, topk_indices = self._run_attn(
+                **({"csa_input": csa_input} if csa_input is not None else {}),
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
