@@ -562,7 +562,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 )
 
                 text_config = model_config.hf_config.get_text_config()
-                cell_size += GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
+
+                cell_size = GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
                     head_dim=model_config.head_dim,
                     index_head_dim=int(text_config.index_head_dim),
                     num_layers=num_layers,

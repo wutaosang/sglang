@@ -204,6 +204,77 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if getattr(self.quant_config, "is_checkpoint_fp8_serialized", False):
+            from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+            if input_size_per_partition != input_size and input_size_per_partition % 32:
+                raise ValueError("MXFP8 row-parallel shards must align to 32 inputs")
+
+            loader = extra_weight_attrs.get("weight_loader")
+
+            def load_mxfp8(param, loaded_weight, *args, **kwargs):
+                # The legacy NPU linear loaders use copy_ directly. Preserve
+                # exponent codes rather than converting E8M0 values to integers.
+                if param.dtype == torch.uint8:
+                    if loaded_weight.dtype == _get_float8_e8m0fnu_dtype():
+                        loaded_weight = loaded_weight.view(torch.uint8)
+
+                    if loaded_weight.ndim == 3 and loaded_weight.shape[-1] == 2:
+                        loaded_weight = loaded_weight.flatten(1)
+
+                if (
+                    param.dtype == torch.float8_e4m3fn
+                    and loaded_weight.dtype in (torch.bfloat16, torch.float16)
+                ):
+
+                    staging = getattr(layer, "_mxfp8_staging_bf16", None)
+                    if staging is None:
+                        from sglang.srt.layers.parameter import (
+                            ModelWeightParameter,
+                        )
+
+                        staging = ModelWeightParameter(
+                            data=torch.empty_like(
+                                param.data, dtype=torch.bfloat16
+                            ),
+                            input_dim=param.input_dim,
+                            output_dim=param.output_dim,
+                            weight_loader=None,
+                        )
+                        # A Parameter assigned through nn.Module.__setattr__
+                        # would be registered in the layer's parameters;
+                        # keep the stand-in out of state_dict instead.
+                        object.__setattr__(layer, "_mxfp8_staging_bf16", staging)
+
+                    return loader(staging, loaded_weight, *args, **kwargs)
+
+                if loaded_weight.dtype != param.dtype:
+                    raise ValueError(
+                        f"Serialized MXFP8 expected {param.dtype}, got "
+                        f"{loaded_weight.dtype}. Check ignored_layers and checkpoint format."
+                    )
+
+                return loader(param, loaded_weight, *args, **kwargs)
+
+            Fp8LinearMethod.create_fp8_weight_(
+                layer,
+                block_quant=True,
+                quant_config=self.quant_config,
+                use_mxfp8=True,
+                output_size_per_partition=sum(output_partition_sizes),
+                input_size_per_partition=input_size_per_partition,
+                output_partition_sizes=output_partition_sizes,
+                input_size=input_size,
+                output_size=output_size,
+                params_dtype=params_dtype,
+                weight_loader=load_mxfp8 if loader is not None else None,
+                is_checkpoint_fp8_serialized=True,
+                skip_block_quant_check=extra_weight_attrs.get(
+                    "skip_block_quant_check", False
+                ),
+            )
+            return
+
         create_unquantized_linear_weight(
             layer,
             input_size_per_partition,

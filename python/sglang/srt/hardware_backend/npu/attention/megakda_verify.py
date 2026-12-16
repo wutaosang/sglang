@@ -356,6 +356,21 @@ def _linear_scale(module) -> Optional[torch.Tensor]:
     return None
 
 
+def _second_level_weight(module) -> torch.Tensor:
+    """A b-projection (``f_b_proj`` / ``g_b_proj``) as BF16 ``[out, in]``.
+
+    The kernel runs the two second-level projections in BF16 with no scales.
+    An unquantized module already stores ``[out, in]`` BF16; a ModelSlim MXFP8
+    one keeps a transposed ``[in, out]`` float8 payload after
+    ``process_weights_after_loading``, so decode it back to the BF16 values
+    its MXFP8 matmul uses.
+    """
+    weight = module.weight.detach()
+    if weight.dtype == torch.bfloat16:
+        return weight
+    return _linear_weight_bf16(module)
+
+
 def _split_fg_b_weight(module, projection_size: int, head_dim: int):
     """Recover (Wfb [P, D], Wgb [P, D]) from ``fused_fg_b_proj``.
 
@@ -460,7 +475,8 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
     # The projections are handed over as stored: BF16 on an unquantized
     # checkpoint, float8 with its own scales on an MXFP8 one. Slicing a fused
     # MXFP8 weight is still just a row view, and the scales are sliced the same
-    # way so the two stay aligned.
+    # way so the two stay aligned. The b-projections are the exception: the
+    # kernel takes them in BF16 only, so an MXFP8 one is dequantized.
     if hasattr(model_layer, "qkv_proj"):
         wqkv = _linear_weight_any(model_layer.qkv_proj)  # [3P, H], rows Q|K|V
         qkv_scale = _linear_scale(model_layer.qkv_proj)
@@ -483,9 +499,9 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
             # one carries its own payload and scale.
             beta = _linear_weight_any(model_layer.b_proj)  # [N, H]
             decay_a = _linear_weight_any(model_layer.f_a_proj)  # [D, H]
-            decay_b = model_layer.f_b_proj.weight.detach()  # [P, D]
+            decay_b = _second_level_weight(model_layer.f_b_proj)  # [P, D]
             gate_a = _linear_weight_any(model_layer.g_a_proj)  # [D, H]
-            gate_b = model_layer.g_b_proj.weight.detach()  # [P, D]
+            gate_b = _second_level_weight(model_layer.g_b_proj)  # [P, D]
             beta_scale = _linear_scale(model_layer.b_proj)
             decay_a_scale = _linear_scale(model_layer.f_a_proj)
             gate_a_scale = _linear_scale(model_layer.g_a_proj)
