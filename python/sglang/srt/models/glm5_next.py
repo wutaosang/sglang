@@ -2531,9 +2531,27 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     is_expert_weight = True
                     name = name.replace(weight_name, param_name)
                     name = maybe_map_fp8_block_scale_name(name)
+                    if name.endswith("_weight_scale_inv") and name not in params_dict:
+                        name = name.removesuffix("_inv")
                     if name not in params_dict:
                         continue
                     param = params_dict[name]
+                    if is_npu() and getattr(qc, "use_mxfp8", False):
+                        if param.dtype == torch.uint8 and name.endswith(
+                            "_weight_scale"
+                        ):
+                            if loaded_weight.element_size() != 1:
+                                raise ValueError(
+                                    f"Expected byte-encoded MXFP8 scale for {name}"
+                                )
+                            loaded_weight = loaded_weight.view(torch.uint8).flatten(1)
+                        elif name.endswith("_weight") and (
+                            (loaded_weight.dtype == torch.float8_e4m3fn)
+                            != (param.dtype == torch.float8_e4m3fn)
+                        ):
+                            raise ValueError(
+                                f"MXFP8 expert layout mismatch for {name}, expert {expert_id}"
+                            )
                     weight_loader = param.weight_loader
                     weight_loader(
                         param,

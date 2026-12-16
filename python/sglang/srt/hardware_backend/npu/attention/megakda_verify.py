@@ -477,13 +477,33 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
     # MXFP8 weight is still just a row view, and the scales are sliced the same
     # way so the two stay aligned. The b-projections are the exception: the
     # kernel takes them in BF16 only, so an MXFP8 one is dequantized.
+    projections = [model_layer.o_proj]
     if hasattr(model_layer, "qkv_proj"):
-        wqkv = _linear_weight_any(model_layer.qkv_proj)  # [3P, H], rows Q|K|V
-        qkv_scale = _linear_scale(model_layer.qkv_proj)
+        projections.append(model_layer.qkv_proj)
+        if model_layer.fuse_bfg:
+            projections.append(model_layer.fused_bfg_a_proj)
+        else:
+            projections.extend(
+                [model_layer.b_proj, model_layer.f_a_proj, model_layer.g_a_proj]
+            )
+    elif model_layer.do_fuse_qkvbfg:
+        projections.append(model_layer.fused_qkvbfg_a_proj)
+    else:
+        return None
+    # Mixed cube projections share the BF16 kernel. Decode FP8 weights once.
+    use_fp8 = all(_linear_is_mxfp8(proj) for proj in projections)
+    read_weight = _linear_weight_any if use_fp8 else _linear_weight_bf16
+
+    def read_scale(proj):
+        return _linear_scale(proj) if use_fp8 else None
+
+    if hasattr(model_layer, "qkv_proj"):
+        wqkv = read_weight(model_layer.qkv_proj)  # [3P, H], rows Q|K|V
+        qkv_scale = read_scale(model_layer.qkv_proj)
         if model_layer.fuse_bfg:
             bfg_mod = model_layer.fused_bfg_a_proj
-            wbfg = _linear_weight_any(bfg_mod)  # [N+2D, H]
-            bfg_scale = _linear_scale(bfg_mod)
+            wbfg = read_weight(bfg_mod)  # [N+2D, H]
+            bfg_scale = read_scale(bfg_mod)
             beta, decay_a, gate_a = wbfg[:n], wbfg[n : n + d], wbfg[n + d :]
             if bfg_scale is None:
                 beta_scale = decay_a_scale = gate_a_scale = None
@@ -497,18 +517,18 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
         else:
             # The MXFP8 layout does not fuse the two-level projections, so each
             # one carries its own payload and scale.
-            beta = _linear_weight_any(model_layer.b_proj)  # [N, H]
-            decay_a = _linear_weight_any(model_layer.f_a_proj)  # [D, H]
+            beta = read_weight(model_layer.b_proj)  # [N, H]
+            decay_a = read_weight(model_layer.f_a_proj)  # [D, H]
             decay_b = _second_level_weight(model_layer.f_b_proj)  # [P, D]
-            gate_a = _linear_weight_any(model_layer.g_a_proj)  # [D, H]
+            gate_a = read_weight(model_layer.g_a_proj)  # [D, H]
             gate_b = _second_level_weight(model_layer.g_b_proj)  # [P, D]
-            beta_scale = _linear_scale(model_layer.b_proj)
-            decay_a_scale = _linear_scale(model_layer.f_a_proj)
-            gate_a_scale = _linear_scale(model_layer.g_a_proj)
+            beta_scale = read_scale(model_layer.b_proj)
+            decay_a_scale = read_scale(model_layer.f_a_proj)
+            gate_a_scale = read_scale(model_layer.g_a_proj)
     elif model_layer.do_fuse_qkvbfg:
         fused_mod = model_layer.fused_qkvbfg_a_proj
-        fused = _linear_weight_any(fused_mod)
-        fused_scale = _linear_scale(fused_mod)
+        fused = read_weight(fused_mod)
+        fused_scale = read_scale(fused_mod)
         # Rows: [Q|K|V (3P) | beta (N) | f_a (D) | g_a (D)] per rank.
         wqkv = fused[: 3 * p]
         beta = fused[3 * p : 3 * p + n]
@@ -554,6 +574,7 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
             for name, sc in (
                 ("qkv", qkv_scale),
                 ("decay_a", decay_a_scale),
+                ("gate_a", gate_a_scale),
                 ("beta", beta_scale),
                 ("output", _linear_scale(model_layer.o_proj)),
             )
@@ -576,7 +597,7 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
     norm_weight = model_layer.o_norm.weight.detach()  # BF16 [D]
     if norm_weight.numel() != d:
         raise ValueError("MegaKDA o_norm weight must be per-channel [D]")
-    output_weight = _linear_weight_any(model_layer.o_proj)  # [H, P]
+    output_weight = read_weight(model_layer.o_proj)  # [H, P]
     output_scale = _linear_scale(model_layer.o_proj) if cube_dtype == torch.float8_e4m3fn else None
     if tuple(output_weight.shape) != (h, p):
         raise ValueError(
