@@ -3478,7 +3478,7 @@ class GlmCsaAttnBackend:
         projection, which the model layer runs).
         """
         if forward_batch.forward_mode.is_prefill() and not get_parallel().dcp_enabled :
-            GlmCsaAttnBackend._prefill_forward(layer, q, x, q_lora, positions, forward_batch, pool)
+            return GlmCsaAttnBackend._prefill_forward(layer, q, x, q_lora, positions, forward_batch, pool)
 
         # The eager path assumes a live prefill metadata object (built once per
         # forward before the layer loop).  A batch that arrives already marked
