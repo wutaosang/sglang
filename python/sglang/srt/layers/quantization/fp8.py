@@ -339,6 +339,35 @@ class Fp8Config(QuantizationConfig):
 
         return 100 if self.use_mxfp8 else 80
 
+    @property
+    def uses_checkpoint_tensor_manifest(self):
+        return _is_npu and self.use_mxfp8 and self.is_checkpoint_fp8_serialized
+
+    def set_checkpoint_tensor_names(self, names):
+        # Native MXFP8 checkpoints may leave entire expert layers in BF16.
+        weights = set()
+        scales = set()
+        for name in names:
+            if ".experts." not in name:
+                continue
+            base, _, suffix = (
+                name.replace("language_model.", "")
+                .removeprefix("model.")
+                .rpartition(".")
+            )
+            if suffix == "weight" and base.endswith(
+                (".gate_proj", ".up_proj", ".down_proj")
+            ):
+                weights.add(base)
+            elif suffix in ("weight_scale", "weight_scale_inv"):
+                scales.add(base)
+        self._offline_expert_prefixes = {key.split(".experts.", 1)[0] for key in scales}
+        for key in weights - scales:
+            if key.split(".experts.", 1)[0] in self._offline_expert_prefixes:
+                raise ValueError(
+                    f"Missing MXFP8 expert scale or mixed expert formats at {key}"
+                )
+
     @classmethod
     def get_config_filenames(cls) -> List[str]:
         return []
@@ -348,7 +377,11 @@ class Fp8Config(QuantizationConfig):
         quant_method = cls.get_from_keys(config, ["quant_method"])
         use_mxfp8 = "mxfp8" in quant_method
         is_checkpoint_fp8_serialized = ("fp8" in quant_method) or use_mxfp8
-        activation_scheme = cls.get_from_keys(config, ["activation_scheme"])
+        activation_scheme = (
+            config.get("activation_scheme", "dynamic")
+            if use_mxfp8
+            else cls.get_from_keys(config, ["activation_scheme"])
+        )
         packed_modules_mapping = (
             cls.get_from_keys_or(config, ["packed_modules_mapping"], {}) or {}
         )
@@ -417,6 +450,18 @@ class Fp8Config(QuantizationConfig):
                     NPUMXFP8OnlineMoEMethod,
                 )
 
+                expert_prefix = prefix.removesuffix(".experts").removeprefix("model.")
+                if expert_prefix in getattr(self, "_offline_expert_prefixes", ()):
+                    from sglang.srt.layers.quantization.modelslim.modelslim import (
+                        ModelSlimFusedMoEMethod,
+                        ModelSlimMXFP8MoEScheme,
+                    )
+
+                    layer.w13_scheme = ModelSlimMXFP8MoEScheme({}, "w13")
+                    layer.w2_scheme = ModelSlimMXFP8MoEScheme({}, "w2")
+                    layer.w13_kernel = layer.w13_scheme.kernel
+                    layer.w2_kernel = layer.w2_scheme.kernel
+                    return ModelSlimFusedMoEMethod(self)
                 return NPUMXFP8OnlineMoEMethod(self)
 
             if (

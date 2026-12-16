@@ -3959,6 +3959,17 @@ class KVCacheConfigurator:
         extra_per_slot = replayssm_ring_per_slot + int(
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
         )
+        # Ascend expands the KDA convolution history for all verify candidates.
+        if _is_npu and config.mamba2_cache_params.is_kda:
+            params = config.mamba2_cache_params
+            extra_rows = max(0, (max_speculative_num_draft_tokens() or 1) - 1)
+            channels = sum(shape[1] for shape in params.shape.conv)
+            extra_per_slot += (
+                extra_rows
+                * channels
+                * params.dtype.conv.itemsize
+                * max_stage_mamba_layers
+            )
         fixed_state_bytes = replayssm_fixed_bytes
         if self.extra_mamba_cache_bytes_per_request_row:
             # live requests, the padding row and a PD decode's pre-allocated rows

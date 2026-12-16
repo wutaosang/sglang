@@ -82,6 +82,14 @@ def megakda_backend() -> str:
     return "cce" if _cce_env_enabled() else "obj"
 
 
+def supports_verify_tokens(verify_tokens: int) -> bool:
+    # The object runtime takes S at launch. The legacy shared library does
+    # not advertise its supported widths, so retain its existing allowlist.
+    if megakda_backend() == "obj":
+        return verify_tokens > 0
+    return verify_tokens in (4, 6, 8)
+
+
 def _cce_env_enabled() -> bool:
     raw = os.environ.get("SGLANG_NPU_MEGAKDA_CCE", "1").strip().lower()
     return raw in ("1", "true", "yes", "on")

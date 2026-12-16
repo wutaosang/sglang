@@ -477,13 +477,33 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
     # MXFP8 weight is still just a row view, and the scales are sliced the same
     # way so the two stay aligned. The b-projections are the exception: the
     # kernel takes them in BF16 only, so an MXFP8 one is dequantized.
+    projections = [model_layer.o_proj]
     if hasattr(model_layer, "qkv_proj"):
-        wqkv = _linear_weight_any(model_layer.qkv_proj)  # [3P, H], rows Q|K|V
-        qkv_scale = _linear_scale(model_layer.qkv_proj)
+        projections.append(model_layer.qkv_proj)
+        if model_layer.fuse_bfg:
+            projections.append(model_layer.fused_bfg_a_proj)
+        else:
+            projections.extend(
+                [model_layer.b_proj, model_layer.f_a_proj, model_layer.g_a_proj]
+            )
+    elif model_layer.do_fuse_qkvbfg:
+        projections.append(model_layer.fused_qkvbfg_a_proj)
+    else:
+        return None
+    # Mixed cube projections share the BF16 kernel. Decode FP8 weights once.
+    use_fp8 = all(_linear_is_mxfp8(proj) for proj in projections)
+    read_weight = _linear_weight_any if use_fp8 else _linear_weight_bf16
+
+    def read_scale(proj):
+        return _linear_scale(proj) if use_fp8 else None
+
+    if hasattr(model_layer, "qkv_proj"):
+        wqkv = read_weight(model_layer.qkv_proj)  # [3P, H], rows Q|K|V
+        qkv_scale = read_scale(model_layer.qkv_proj)
         if model_layer.fuse_bfg:
             bfg_mod = model_layer.fused_bfg_a_proj
-            wbfg = _linear_weight_any(bfg_mod)  # [N+2D, H]
-            bfg_scale = _linear_scale(bfg_mod)
+            wbfg = read_weight(bfg_mod)  # [N+2D, H]
+            bfg_scale = read_scale(bfg_mod)
             beta, decay_a, gate_a = wbfg[:n], wbfg[n : n + d], wbfg[n + d :]
             if bfg_scale is None:
                 beta_scale = decay_a_scale = gate_a_scale = None
@@ -497,18 +517,18 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
         else:
             # The MXFP8 layout does not fuse the two-level projections, so each
             # one carries its own payload and scale.
-            beta = _linear_weight_any(model_layer.b_proj)  # [N, H]
-            decay_a = _linear_weight_any(model_layer.f_a_proj)  # [D, H]
+            beta = read_weight(model_layer.b_proj)  # [N, H]
+            decay_a = read_weight(model_layer.f_a_proj)  # [D, H]
             decay_b = _second_level_weight(model_layer.f_b_proj)  # [P, D]
-            gate_a = _linear_weight_any(model_layer.g_a_proj)  # [D, H]
+            gate_a = read_weight(model_layer.g_a_proj)  # [D, H]
             gate_b = _second_level_weight(model_layer.g_b_proj)  # [P, D]
-            beta_scale = _linear_scale(model_layer.b_proj)
-            decay_a_scale = _linear_scale(model_layer.f_a_proj)
-            gate_a_scale = _linear_scale(model_layer.g_a_proj)
+            beta_scale = read_scale(model_layer.b_proj)
+            decay_a_scale = read_scale(model_layer.f_a_proj)
+            gate_a_scale = read_scale(model_layer.g_a_proj)
     elif model_layer.do_fuse_qkvbfg:
         fused_mod = model_layer.fused_qkvbfg_a_proj
-        fused = _linear_weight_any(fused_mod)
-        fused_scale = _linear_scale(fused_mod)
+        fused = read_weight(fused_mod)
+        fused_scale = read_scale(fused_mod)
         # Rows: [Q|K|V (3P) | beta (N) | f_a (D) | g_a (D)] per rank.
         wqkv = fused[: 3 * p]
         beta = fused[3 * p : 3 * p + n]
@@ -554,6 +574,7 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
             for name, sc in (
                 ("qkv", qkv_scale),
                 ("decay_a", decay_a_scale),
+                ("gate_a", gate_a_scale),
                 ("beta", beta_scale),
                 ("output", _linear_scale(model_layer.o_proj)),
             )
@@ -576,7 +597,7 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
     norm_weight = model_layer.o_norm.weight.detach()  # BF16 [D]
     if norm_weight.numel() != d:
         raise ValueError("MegaKDA o_norm weight must be per-channel [D]")
-    output_weight = _linear_weight_any(model_layer.o_proj)  # [H, P]
+    output_weight = read_weight(model_layer.o_proj)  # [H, P]
     output_scale = _linear_scale(model_layer.o_proj) if cube_dtype == torch.float8_e4m3fn else None
     if tuple(output_weight.shape) != (h, p):
         raise ValueError(
@@ -708,8 +729,6 @@ def megakda_verify_eligible(model_layer, forward_batch, hidden_states) -> bool:
             or model_layer.attn.lower_bound is None
             or hidden_states.dtype != torch.bfloat16):
         return False
-    if int(forward_batch.spec_info.draft_token_num) not in (4, 6, 8):
-        return False
     batch_size = int(forward_batch.batch_size)
     if not 1 <= batch_size <= 256:
         return False
@@ -726,7 +745,11 @@ def megakda_verify_eligible(model_layer, forward_batch, hidden_states) -> bool:
     if getattr(backend.forward_metadata, "retrieve_next_sibling", None) is not None:
         # The recurrence processes a linear candidate chain, not a branch tree.
         return False
-    if _load_mega_backend() is None:        return False
+    module = _load_mega_backend()
+    if module is None or not module.supports_verify_tokens(
+        int(forward_batch.spec_info.draft_token_num)
+    ):
+        return False
     if not getattr(model_layer.attn, "_megakda_prepared", False):
         model_layer.attn._megakda_prepared = True
         prepare_megakda_weights(model_layer)
@@ -1003,8 +1026,10 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     query_start_loc = metadata.query_start_loc
     seq_len = int(forward_batch.spec_info.draft_token_num)
     batch_size = int(query_start_loc.numel() - 1)
-    if seq_len not in (4, 6, 8):
-        raise ValueError("MegaKDA verify supports S4/S6/S8")
+    if not module.supports_verify_tokens(seq_len):
+        raise ValueError(
+            f"MegaKDA {module.megakda_backend()} does not support {seq_len} verify tokens"
+        )
     if raw_hidden.dtype != torch.bfloat16 or raw_hidden.shape[-1] != 7168:
         raise ValueError("MegaKDA verify requires BF16 hidden [T,7168]")
     # Graph-safe: never read token/slot values back to the host. Target-verify
@@ -1133,15 +1158,22 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     if pending is not None:
         from .megakda_lazy import prepare_verify
 
-        if replayssm is None or len(weights) != 1 or seq_len != 6 or conv_states.shape[1] != 8:
-            raise RuntimeError("Lazy MegaKDA requires single-group ReplaySSM and S=6")
+        if (
+            replayssm is None
+            or len(weights) != 1
+            or conv_len != seq_len + 2
+        ):
+            raise RuntimeError(
+                "Lazy MegaKDA requires single-group ReplaySSM and a fixed "
+                "verify length matching the convolution window"
+            )
         conv_accepted = seq_lens
         # State-scoped rings use the same physical index for SSM and Conv.
         ssm_indices = conv_indices
         if backend.state_layer_indices[layer.layer_id] == 0:
             prepare_verify(
                 pending, cache_indices, query_start_loc, conv_indices,
-                accepted, conv_accepted,
+                accepted, conv_accepted, seq_len,
             )
     elif replayssm is not None:
         hooks = active_replayssm_hooks()
