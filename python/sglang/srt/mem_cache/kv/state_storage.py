@@ -163,12 +163,17 @@ class StateStorage:
             for req, mid in zip(needing, mids):
                 req.kv.mamba_pool_idx = mid
                 req.kv.mamba_needs_clear = True
-            # A zero write_pos empties the ReplaySSM ring;
-            # decode then reads only the checkpoint written by prefill.
-            if needing and self.pool.replayssm_write_pos is not None:
-                self.pool.replayssm_write_pos.index_fill_(
-                    0, self.slots.translate(mids).to(torch.int64), 0
-                )
+            # PD decode can verify directly after receiving the prefill
+            # checkpoint. Clear replay cursors before any reused slot is read.
+            if needing:
+                write_pos = self.pool.replayssm_write_pos
+                pending = getattr(self.pool, "megakda_lazy_pending", None)
+                if write_pos is not None or pending is not None:
+                    physical_slots = self.slots.translate(mids).to(torch.int64)
+                    if write_pos is not None:
+                        write_pos.index_fill_(0, physical_slots, 0)
+                    if pending is not None:
+                        pending.index_fill_(0, physical_slots, 0)
             # A PD decode slot runs no extend before its first verify.
             if needing and self.own_state is not None:
                 self.own_state.reset_state_slots(

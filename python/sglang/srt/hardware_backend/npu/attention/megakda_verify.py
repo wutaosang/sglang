@@ -708,8 +708,6 @@ def megakda_verify_eligible(model_layer, forward_batch, hidden_states) -> bool:
             or model_layer.attn.lower_bound is None
             or hidden_states.dtype != torch.bfloat16):
         return False
-    if int(forward_batch.spec_info.draft_token_num) not in (4, 6, 8):
-        return False
     batch_size = int(forward_batch.batch_size)
     if not 1 <= batch_size <= 256:
         return False
@@ -726,7 +724,11 @@ def megakda_verify_eligible(model_layer, forward_batch, hidden_states) -> bool:
     if getattr(backend.forward_metadata, "retrieve_next_sibling", None) is not None:
         # The recurrence processes a linear candidate chain, not a branch tree.
         return False
-    if _load_mega_backend() is None:        return False
+    module = _load_mega_backend()
+    if module is None or not module.supports_verify_tokens(
+        int(forward_batch.spec_info.draft_token_num)
+    ):
+        return False
     if not getattr(model_layer.attn, "_megakda_prepared", False):
         model_layer.attn._megakda_prepared = True
         prepare_megakda_weights(model_layer)
@@ -1003,8 +1005,10 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     query_start_loc = metadata.query_start_loc
     seq_len = int(forward_batch.spec_info.draft_token_num)
     batch_size = int(query_start_loc.numel() - 1)
-    if seq_len not in (4, 6, 8):
-        raise ValueError("MegaKDA verify supports S4/S6/S8")
+    if not module.supports_verify_tokens(seq_len):
+        raise ValueError(
+            f"MegaKDA {module.megakda_backend()} does not support {seq_len} verify tokens"
+        )
     if raw_hidden.dtype != torch.bfloat16 or raw_hidden.shape[-1] != 7168:
         raise ValueError("MegaKDA verify requires BF16 hidden [T,7168]")
     # Graph-safe: never read token/slot values back to the host. Target-verify
@@ -1133,15 +1137,22 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     if pending is not None:
         from .megakda_lazy import prepare_verify
 
-        if replayssm is None or len(weights) != 1 or seq_len != 6 or conv_states.shape[1] != 8:
-            raise RuntimeError("Lazy MegaKDA requires single-group ReplaySSM and S=6")
+        if (
+            replayssm is None
+            or len(weights) != 1
+            or conv_len != seq_len + 2
+        ):
+            raise RuntimeError(
+                "Lazy MegaKDA requires single-group ReplaySSM and a fixed "
+                "verify length matching the convolution window"
+            )
         conv_accepted = seq_lens
         # State-scoped rings use the same physical index for SSM and Conv.
         ssm_indices = conv_indices
         if backend.state_layer_indices[layer.layer_id] == 0:
             prepare_verify(
                 pending, cache_indices, query_start_loc, conv_indices,
-                accepted, conv_accepted,
+                accepted, conv_accepted, seq_len,
             )
     elif replayssm is not None:
         hooks = active_replayssm_hooks()
