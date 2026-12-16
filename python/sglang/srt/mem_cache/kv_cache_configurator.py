@@ -3030,10 +3030,15 @@ class KVCacheConfigurator:
         if qsa_profile is None and is_glm_csa:
             from sglang.srt.mem_cache.glm_csa_memory_pool import (
                 GlmCsaTokenToKVPool,
+                LayerSplitGlmCsaTokenToKVPool,
             )
 
             text_config = self.model_config.hf_config.get_text_config()
+            parallel = get_parallel()
             pool_class = GlmCsaTokenToKVPool
+            if parallel.enable_csa_cache_layer_split and not self.is_draft_worker:
+                pool_class = LayerSplitGlmCsaTokenToKVPool
+                extra_args["layer_shard_group"] = parallel.attn_cp_group
             extra_args["use_mla"] = self.use_mla_backend
             extra_args.update(
                 glm_csa_index_head_dim=int(text_config.index_head_dim),

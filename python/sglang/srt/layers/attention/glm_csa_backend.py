@@ -37,7 +37,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-from sglang.srt.mem_cache.glm_csa_memory_pool import GlmCsaTokenToKVPool
+from sglang.srt.mem_cache.glm_csa_memory_pool import (
+    GlmCsaTokenToKVPool,
+    LayerSplitGlmCsaTokenToKVPool,
+)
 from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     indexer_p128_enabled,
     mx_quant_rows,
@@ -649,7 +652,12 @@ class GlmCsaMetadata:
         # ``copy_`` into a stale buffer would be a use-after-free after a graph
         # rebuild, so we never reuse the old tensor.
         self.block_table = pool.indexer_page_table(self.comp_slots)
-        # expand to [T, P] (each request's pages repeated for its dn query rows)
+        self.layer_split_page_ids = None
+        if isinstance(pool, LayerSplitGlmCsaTokenToKVPool):
+            self._plan_layer_split_graph_pages(pool)
+        if self.layer_split_page_ids is None:
+            self.csa_block_table = pool.csa_block_table(self.comp_slots)
+        # Expand each request's tables to all of its query rows.
         num_pages = self.block_table.shape[1]
         self.block_table_q = (
             self.block_table[:, None, :]
@@ -658,7 +666,6 @@ class GlmCsaMetadata:
         )
         # SFA reads ``comp_cache[blk_table[comp_idx]]``: the table must hold
         # physical block ids (page_size is 1), not the indexer's page indices.
-        self.csa_block_table = pool.csa_block_table(self.comp_slots)
         num_blocks = self.csa_block_table.shape[1]
         self.csa_block_table_q = (
             self.csa_block_table[:, None, :]
@@ -804,6 +811,32 @@ class GlmCsaMetadata:
         local_kv = pool.csa_block_to_local(blk)
         self.comp_block_kv.copy_(local_kv)
         self.comp_block_kv.masked_fill_(~owned, dummy_kv)
+
+    def _plan_layer_split_graph_pages(
+        self, pool: LayerSplitGlmCsaTokenToKVPool
+    ) -> None:
+        """Resolve a fixed-size owner broadcast and its request-local tables."""
+        page_rows = pool.indexer_block_size()
+        pool_pages = pool.csa_idx_comp_kv[0].shape[0] // page_rows
+        batch, pages_per_req = self.block_table.shape
+        num_pages = batch * pages_per_req
+        if num_pages >= pool_pages:
+            return
+
+        # The true page IDs may change at replay. Padding entries can point
+        # at page zero; neither scorer reads past the per-query key length.
+        self.layer_split_page_ids = (
+            self.block_table.flatten().to(torch.long).clamp(0, pool_pages - 1)
+        )
+        device = self.block_table.device
+        self.block_table = torch.arange(
+            num_pages, dtype=torch.int32, device=device
+        ).reshape(batch, pages_per_req)
+        self.csa_block_table = (
+            torch.arange(num_pages * page_rows, dtype=torch.int32, device=device)
+            .reshape(batch, pages_per_req * page_rows)[:, : self.max_nblk]
+            .contiguous()
+        )
 
     def update_dynamic(
         self,
@@ -1085,6 +1118,21 @@ class GlmCsaMetadata:
                 )
         self.req_comp_slots = req_comp_slots
         self.req_block_ids = req_block_ids
+        self.csa_broadcast_rows = pool.compressed_broadcast_rows(req_block_ids)
+        prefix_prefetch_rows = 0
+        if self.csa_broadcast_rows:
+            from sglang.srt.layers.cp.utils import is_cp_active
+            from sglang.srt.layers.moe.utils import is_tbo_enabled
+
+            # TBO can interleave batches on this pool's single remote scratch.
+            if is_cp_active(forward_batch) and not is_tbo_enabled():
+                prefix_blocks = [
+                    ids[: (total_len - length) // ratio]
+                    for ids, total_len, length in zip(req_block_ids, seq_lens, lens)
+                    if ids is not None and total_len - length >= ratio
+                ]
+                prefix_prefetch_rows = pool.compressed_broadcast_rows(prefix_blocks)
+        forward_batch._csa_prefix_prefetch_rows = prefix_prefetch_rows
         self.req_pages = req_pages
         self.req_nblk = req_nblk
 
@@ -1472,6 +1520,7 @@ class _EagerIndexMeta:
     key_view: Optional[torch.Tensor]
     batched: bool
     batched_opentile: bool
+    csa_broadcast_rows: Optional[int] = None
     indexer_buckets: Optional[list] = None
     # MXFP8 MQA operator inputs: a request-level page table ``[B_real, P]``
     # (ghost-dropped, padded) and the per-query-row request index that selects
@@ -3053,6 +3102,14 @@ class GlmCsaAttnBackend:
             comp_meta=meta,
         )
 
+        if isinstance(pool, LayerSplitGlmCsaTokenToKVPool):
+            key_view, comp_cache = pool.broadcast_graph_compressed_layer(
+                layer.layer_id, meta.layer_split_page_ids
+            )
+        else:
+            key_view = pool.indexer_key_view(layer.layer_id)
+            comp_cache = None
+
         # ------------------------------------------------------------------
         # 2. Raw window (layer-dependent: this layer's ``raw_kv_ring``).  The
         #    compressor already wrote this forward's window into the ring, and
@@ -3083,7 +3140,7 @@ class GlmCsaAttnBackend:
                 x=x,
                 qr=q_lora,
                 positions=positions,
-                fused_cache=pool.indexer_key_view(layer.layer_id),
+                fused_cache=key_view,
                 block_table=meta.block_table,
                 row_request=meta.row_request,
                 ratio=ratio,
@@ -3102,7 +3159,7 @@ class GlmCsaAttnBackend:
                 x=x,
                 qr=q_lora,
                 positions=positions,
-                key_view=pool.indexer_key_view(layer.layer_id),
+                key_view=key_view,
                 block_table=meta.block_table_q,
                 num_blocks=meta.max_nblk,
                 ratio=ratio,
@@ -3136,12 +3193,14 @@ class GlmCsaAttnBackend:
                     "SFA decode op unavailable on the graph path "
                     "(sfa_available() should have gated entry)"
                 )
+            if comp_cache is None:
+                comp_cache = pool.comp_cache_view(layer.layer_id)
             out = op(
                 q.contiguous(),                                    # [T,H,D]
                 meta.cu_seqlens_q,                                 # [T+1]
                 meta.req_indices,                                  # [T]
                 raw_kv.contiguous(),                               # [slots*ring, D]
-                pool.comp_cache_view(layer.layer_id).contiguous(), # [M,1,1,D]
+                comp_cache.contiguous(),                           # [M,1,1,D]
                 meta.csa_block_table_q,                            # [T,P]
                 meta.raw_idx,                                      # [T,W] ring rows
                 comp_idx,                                          # [T,K]
@@ -3299,6 +3358,21 @@ class GlmCsaAttnBackend:
         pool.clear_verify_snapshot()
 
     @staticmethod
+    def prefetch_first_compressed_layer(forward_batch) -> None:
+        """Start prefetching the first local CSA layer after leading KDA attention."""
+        used_rows = getattr(forward_batch, "_csa_prefix_prefetch_rows", 0)
+        if not used_rows:
+            return
+
+        from sglang.srt.layers.cp.utils import is_cp_active
+
+        if not is_cp_active(forward_batch):
+            return
+        pool = get_token_to_kv_pool()
+        if isinstance(pool, LayerSplitGlmCsaTokenToKVPool):
+            pool.prefetch_first_compressed_layer(used_rows, forward_batch)
+
+    @staticmethod
     def forward_eager(
         layer,
         q: torch.Tensor,           # [T, H, D]
@@ -3343,6 +3417,8 @@ class GlmCsaAttnBackend:
         # ring does not hold, so the prefill SFA gets ``[raw_chunk ; ring]``; the
         # chunk projection comes from the tilelang launch (``kv_raw``) or is
         # projected here for ``compressor_v2`` / ``eager``.
+        prefetched = pool.consume_compressed_prefetch(layer.layer_id, forward_batch)
+        is_cp = getattr(batch, "is_cp", False)
         _dbg = os.environ.get("SGLANG_GLM_CSA_DEBUG_FORWARD")
         if _dbg:
             import datetime
@@ -3424,6 +3500,9 @@ class GlmCsaAttnBackend:
         meta = GlmCsaAttnBackend._eager_index_meta(
             layer, pool, req_to_token, batch
         )
+        if not (prefetched and is_cp):
+            pool.broadcast_compressed_layer(layer.layer_id, meta.csa_broadcast_rows)
+
         comp_idx_all, idx_is_local = GlmCsaAttnBackend._eager_batched_indexer(
             layer, x, q_lora, positions, batch, meta
         )
@@ -3439,7 +3518,7 @@ class GlmCsaAttnBackend:
                     f"total_real={meta.total_real} "
                     f"pos=[{', '.join(str(int(p)) for p in positions[:12])}]\n"
                 )
-        return GlmCsaAttnBackend._eager_attention(
+        out = GlmCsaAttnBackend._eager_attention(
             layer,
             q,
             x,
@@ -3455,6 +3534,14 @@ class GlmCsaAttnBackend:
             has_ghost,
             dcp_decode,
         )
+        prefix_rows = getattr(forward_batch, "_csa_prefix_prefetch_rows", 0)
+        if is_cp and prefix_rows:
+            # With the full input and replicated compressors, each CP rank can
+            # append this chunk to the next layer's prefetched prefix locally.
+            pool.prefetch_next_compressed_layer(
+                layer.layer_id, prefix_rows, forward_batch
+            )
+        return out
 
     # ------------------------------------------------------------------
     # eager path phases (called by forward_eager)
@@ -3891,6 +3978,17 @@ class GlmCsaAttnBackend:
                         ),
                     )[: offset]
 
+        if getattr(batch, "is_cp", False):
+            # Use the global batch's bound even if the local query shard omits
+            # an active request; the CP peers must issue identical broadcasts.
+            assert glm_meta is not None and glm_meta.pool_id == id(pool)
+            broadcast_rows = glm_meta.csa_broadcast_rows
+        else:
+            broadcast_rows = (
+                glm_meta.csa_broadcast_rows
+                if use_meta
+                else pool.compressed_broadcast_rows(block_ids)
+            )
         return _EagerIndexMeta(
             comp_slots=comp_slots,
             block_ids=block_ids,
@@ -3902,6 +4000,7 @@ class GlmCsaAttnBackend:
             key_view=key_view,
             batched=batched,
             batched_opentile=batched_opentile,
+            csa_broadcast_rows=broadcast_rows,
             indexer_buckets=(
                 glm_meta.indexer_buckets if use_meta else None
             ),

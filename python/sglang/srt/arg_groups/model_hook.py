@@ -200,6 +200,34 @@ def handle_model_specific_adjustments(server_args: Any):
                 "Intern-S2-Mobius does not support: " + "; ".join(unsupported) + "."
             )
 
+    if cfg.enable_csa_cache_layer_split:
+        if model_arch != "GlmCsaForConditionalGeneration" or not get_platform().is_npu:
+            raise ValueError(
+                "--enable-csa-cache-layer-split requires GLM-CSA on Ascend."
+            )
+        if not cfg.enable_prefill_cp or cfg.cp_strategy != "interleave":
+            raise ValueError(
+                "--enable-csa-cache-layer-split requires --enable-prefill-cp "
+                "and --cp-strategy interleave."
+            )
+        if cfg.dcp_size > 1:
+            raise ValueError("CSA cache layer split cannot be combined with DCP.")
+        if cfg.enable_hierarchical_cache:
+            raise ValueError("CSA layer split does not support HiCache.")
+        if cfg.disaggregation_mode == "decode":
+            raise ValueError(
+                "Set --enable-csa-cache-layer-split on PD prefill workers only. "
+                "Decode receives the full CSA cache from the prefill owners."
+            )
+        if (
+            cfg.disaggregation_mode == "prefill"
+            and cfg.disaggregation_transfer_backend not in ("mooncake", "ascend")
+        ):
+            raise ValueError(
+                "CSA layer-split PD requires --disaggregation-transfer-backend "
+                "ascend or mooncake."
+            )
+
     if cfg.enable_dsa_cache_layer_split and not is_deepseek_dsa(hf_config):
         raise ValueError(
             "--enable-dsa-cache-layer-split is only supported for DSA "

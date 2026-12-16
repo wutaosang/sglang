@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import nullcontext
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import torch
 
@@ -48,14 +48,18 @@ from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     mx_quant_rows,
     mx_row_width,
 )
-from sglang.srt.mem_cache.ple_state_pool import CsaRingPool
+from sglang.srt.layers.cp.utils import get_layer_shard_range
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     MambaPool,
     NoOpMHATokenToKVPool,
     NoOpMLATokenToKVPool,
 )
+from sglang.srt.mem_cache.ple_state_pool import CsaRingPool
 from sglang.srt.runtime_context import get_parallel, get_server_args, get_spec
+
+if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -547,50 +551,82 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             else:
                 comp_rows = size // self.csa_ratio + 2
                 comp_rows = -(-comp_rows // block) * block
-                if self.csa_kv_mxfp8:
-                    # Packed rows are bytes; the pool dtype is the compute
-                    # dtype, so allocate uint8 explicitly.  Zero-init so
-                    # unwritten rows (partially-filled pages) dequantize to
-                    # 0.0 instead of NaN from random bytes.
-                    self.csa_comp_kv = [
-                        torch.zeros(
-                            (comp_rows, self.csa_comp_row_width),
-                            dtype=torch.uint8,
-                            device=device,
-                        )
-                        for _ in range(num_layers)
-                    ]
-                else:
-                    self.csa_comp_kv = [
-                        alloc(comp_rows, self.csa_head_dim)
-                        for _ in range(num_layers)
-                    ]
-                # The indexer key cache has its own format.  Under the MXFP8
-                # 132B-row layout it stores uint8 ``[rows, D + D/mx_block]`` rows
-                # (one packed block per row) that ``mxfp8_mqa`` reads; otherwise
-                # it keeps bf16 (never fp8 -- NPU ``index_put_`` rejects an fp8
-                # destination, and the ``lightning_indexer`` operator consumes
-                # bf16).
+                # Packed rows must start at zero so partially filled pages
+                # cannot dequantize uninitialized bytes into NaNs.
+                self.csa_comp_kv = self._alloc_compressed_layer_buffers(
+                    comp_rows,
+                    self.csa_comp_row_width,
+                    torch.uint8 if self.csa_kv_mxfp8 else dtype,
+                    device,
+                    zero_init=self.csa_kv_mxfp8,
+                )
                 if self.csa_indexer_p128:
-                    self.csa_idx_comp_kv = [
-                        torch.zeros(
-                            (comp_rows, self.csa_index_row_width),
-                            dtype=torch.uint8,
-                            device=device,
-                        )
-                        for _ in range(num_layers)
-                    ]
+                    index_dtype = torch.uint8
                 else:
-                    idx_comp_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
-                    self.csa_idx_comp_kv = [
-                        torch.zeros(
-                            (comp_rows, self.csa_index_head_dim),
-                            dtype=idx_comp_dtype,
-                            device=device,
-                        )
-                        for _ in range(num_layers)
-                    ]
+                    index_dtype = torch.bfloat16 if self.csa_kv_mxfp8 else dtype
+                self.csa_idx_comp_kv = self._alloc_compressed_layer_buffers(
+                    comp_rows,
+                    self.csa_index_row_width,
+                    index_dtype,
+                    device,
+                    zero_init=True,
+                )
         self.mem_usage = self.get_kv_size_bytes() / (1024**3)
+        _num_all_layers = len(self.full_attention_layer_id_mapping)
+        _base_bytes = HybridLinearKVPool.get_kv_size_bytes(self)
+        if isinstance(_base_bytes, tuple):
+            _base_bytes = _base_bytes[0] + _base_bytes[1]
+        _csa_gb = self.mem_usage - _base_bytes / (1024**3)
+        logger.info(
+            "GLM-CSA cache pool %s: owned_layers=%d cache_layers=%d/%d "
+            "mem_usage=%.3f GB (csa=%.3f GB, base=%.3f GB)",
+            type(self).__name__,
+            getattr(self, "_num_owned_layers", _num_all_layers),
+            self.csa_num_cache_layers,
+            _num_all_layers,
+            self.mem_usage,
+            _csa_gb,
+            _base_bytes / (1024**3),
+        )
+
+    @property
+    def csa_num_cache_layers(self) -> int:
+        return len(self.full_attention_layer_id_mapping)
+
+    def _alloc_compressed_layer_buffers(
+        self,
+        rows: int,
+        width: int,
+        dtype: torch.dtype,
+        device: str,
+        *,
+        zero_init: bool,
+    ) -> list[torch.Tensor]:
+        alloc = torch.zeros if zero_init else torch.empty
+        return [
+            alloc((rows, width), dtype=dtype, device=device)
+            for _ in self.full_attention_layer_id_mapping
+        ]
+
+    def compressed_broadcast_rows(
+        self, block_ids: Sequence[torch.Tensor | None]
+    ) -> int | None:
+        """The physical row bound for non-local compressed-cache reads."""
+        return None
+
+    def broadcast_compressed_layer(
+        self, layer_id: int, used_rows: int | None
+    ) -> None:
+        """Make this layer's compressed rows available before attention."""
+
+    def consume_compressed_prefetch(self, layer_id: int, forward_batch) -> bool:
+        """Wait before a compressor can write to the shared remote scratch."""
+        return False
+
+    def prefetch_next_compressed_layer(
+        self, layer_id: int, used_rows: int, forward_batch
+    ) -> None:
+        """Start the next layer's historical cache broadcast after attention."""
 
     def csa_index(self, layer_id: int) -> int:
         return self.full_attention_layer_id_mapping[layer_id]
@@ -843,6 +879,9 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     # ------------------------------------------------------------------
     # PD disaggregation: what a decode peer needs besides the ring
     # ------------------------------------------------------------------
+    def _csa_transfer_layer_ids(self) -> tuple[int, ...]:
+        return self.csa_layer_ids()
+
     def get_contiguous_buf_infos(self):
         """The PD owner entries: ``csa_comp_kv`` then ``csa_idx_comp_kv`` per CSA layer.
 
@@ -879,8 +918,10 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             )
         blocks_per_page = self.page_size // self.csa_ratio
         ptrs, lens, item_lens = [], [], []
+        layer_ids = self._csa_transfer_layer_ids()
         for cache in (self.csa_comp_kv, self.csa_idx_comp_kv):
-            for buf in cache:
+            for layer_id in layer_ids:
+                buf = cache[self.csa_index(layer_id)]
                 ptrs.append(buf.data_ptr())
                 lens.append(buf.nbytes)
                 item_lens.append(buf[0].nbytes * blocks_per_page)
@@ -891,8 +932,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         ``get_contiguous_buf_infos``: every CSA layer's compressed-KV entry,
         then every layer's indexer-key entry (ids repeat across the two
         groups, and the peers pair occurrences in order)."""
-        layer_ids = list(self.csa_layer_ids())
-        return layer_ids + layer_ids
+        return list(self._csa_transfer_layer_ids()) * 2
 
     def build_ring_pool(self, *, device: str) -> "CsaRingPool":
         """Build the ring as a sibling of the state pool, and register it.
@@ -1308,7 +1348,6 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     def get_kv_size_bytes(self):
         base = super().get_kv_size_bytes()
         element_size = torch._utils._element_size(self.dtype)
-        num_layers = len(self.full_attention_layer_id_mapping)
         # Compressed blocks: block-indexed, charged per token.  The main cache
         # is packed under MXFP8 (one uint8 row per block); the indexer key
         # cache keeps the compute dtype (bf16 under MXFP8, else the pool
@@ -1328,7 +1367,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         comp_per_token = (
             (main_row_bytes + self.csa_ratio - 1) // self.csa_ratio
             + (idx_row_bytes + self.csa_ratio - 1) // self.csa_ratio
-        ) * num_layers
+        ) * self.csa_num_cache_layers
         comp_total = comp_per_token * self.size
         ring_total = self._csa_ring_bytes()
         if not isinstance(base, tuple):
@@ -1336,3 +1375,187 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # MHA-style (k, v) tuple: charge everything on the k side.
         k_size, v_size = base
         return k_size + comp_total + ring_total, v_size
+
+
+class LayerSplitGlmCsaTokenToKVPool(GlmCsaTokenToKVPool):
+    """Keep owned compressed-cache layers and one scratch buffer per cache."""
+
+    def __init__(
+        self,
+        *,
+        full_attention_layer_ids: Sequence[int],
+        layer_shard_group: GroupCoordinator,
+        **kwargs,
+    ):
+        parallel = get_parallel()
+        if not parallel.enable_cp_tp_group_sharing:
+            raise ValueError("CSA cache layer split requires GLM-CSA prefill CP support.")
+        if (
+            layer_shard_group is None
+            or layer_shard_group.world_size <= 1
+            or (parallel.dcp_enabled and parallel.dcp_size > 1)
+        ):
+            raise ValueError(
+                "CSA cache layer split requires an attention CP group "
+                "with at least two ranks and DCP disabled."
+            )
+        self._layer_shard_group = layer_shard_group
+        num_layers = len(full_attention_layer_ids)
+        cp_size = layer_shard_group.world_size
+        self._layer_owner_ranks = [0] * num_layers
+        for rank in range(cp_size):
+            start, end = get_layer_shard_range(rank, cp_size, num_layers)
+            self._layer_owner_ranks[start:end] = [rank] * (end - start)
+        self._num_owned_layers = self._layer_owner_ranks.count(
+            layer_shard_group.rank_in_group
+        )
+        super().__init__(full_attention_layer_ids=full_attention_layer_ids, **kwargs)
+        self._csa_layers = self.csa_layer_ids()
+        self._pending_csa_prefetch = None
+
+    def _csa_transfer_layer_ids(self) -> tuple[int, ...]:
+        # Scratch may hold another layer. Register only durable owner buffers.
+        rank = self._layer_shard_group.rank_in_group
+        return tuple(
+            layer_id
+            for layer_id, owner in zip(self._csa_layers, self._layer_owner_ranks)
+            if owner == rank
+        )
+
+    @staticmethod
+    def max_csa_cache_layers(num_layers: int, cp_size: int) -> int:
+        """Count the largest shard plus any remote scratch for a shared budget."""
+        _, largest_shard = get_layer_shard_range(0, cp_size, num_layers)
+        return min(num_layers, largest_shard + 1)
+
+    @property
+    def csa_num_cache_layers(self) -> int:
+        has_remote_layers = self._num_owned_layers < len(self._layer_owner_ranks)
+        return self._num_owned_layers + int(has_remote_layers)
+
+    def _alloc_compressed_layer_buffers(
+        self,
+        rows: int,
+        width: int,
+        dtype: torch.dtype,
+        device: str,
+        *,
+        zero_init: bool,
+    ) -> list[torch.Tensor]:
+        alloc = torch.zeros if zero_init else torch.empty
+        # Retain compact layer indices for the compressor and attention kernels.
+        # The first buffer beyond the owned range is shared by all remote layers.
+        buffers = [
+            alloc((rows, width), dtype=dtype, device=device)
+            for _ in range(self.csa_num_cache_layers)
+        ]
+        local_rank = self._layer_shard_group.rank_in_group
+        owned = iter(buffers)
+        return [
+            next(owned) if owner == local_rank else buffers[self._num_owned_layers]
+            for owner in self._layer_owner_ranks
+        ]
+
+    def compressed_broadcast_rows(
+        self, block_ids: Sequence[torch.Tensor | None]
+    ) -> int:
+        """Exclusive physical bound, rounded for paged indexer reads."""
+        maxima = [ids.amax() for ids in block_ids if ids is not None and ids.numel()]
+        if not maxima:
+            return 0
+        used_rows = int(torch.stack(maxima).amax()) + 1
+        try:
+            page_rows = self.indexer_block_size()
+        except ValueError:
+            page_rows = 1
+        return (used_rows + page_rows - 1) // page_rows * page_rows
+
+    def broadcast_compressed_layer(
+        self, layer_id: int, used_rows: int | None
+    ) -> None:
+        if not used_rows:
+            return
+
+        i = self.csa_index(layer_id)
+        owner = self._layer_owner_ranks[i]
+        # The owner broadcasts its history after this forward's compressor writes.
+        self._layer_shard_group.broadcast(self.csa_comp_kv[i][:used_rows], src=owner)
+        self._layer_shard_group.broadcast(self.csa_idx_comp_kv[i][:used_rows], src=owner)
+
+    def broadcast_graph_compressed_layer(
+        self, layer_id: int, page_ids: Optional[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Provide graph-shaped indexer/attention views from the layer owner."""
+        i = self.csa_index(layer_id)
+        owner = self._layer_owner_ranks[i]
+        group = self._layer_shard_group
+        keys = self.indexer_key_view(layer_id)
+        blocks = self.comp_cache_view(layer_id)
+        if page_ids is None:
+            # No packing benefit when the capture bucket covers the whole pool.
+            group.broadcast(keys, src=owner)
+            group.broadcast(blocks, src=owner)
+            return keys, blocks
+
+        page_rows = self.indexer_block_size()
+        pages = blocks.view(-1, page_rows, 1, blocks.shape[-1])
+        is_owner = group.rank_in_group == owner
+        if is_owner:
+            keys = keys.index_select(0, page_ids)
+            pages = pages.index_select(0, page_ids)
+        else:
+            keys = keys.new_empty((page_ids.numel(), *keys.shape[1:]))
+            pages = pages.new_empty((page_ids.numel(), *pages.shape[1:]))
+        group.broadcast(keys, src=owner)
+        group.broadcast(pages, src=owner)
+        return keys, pages.view(-1, 1, 1, blocks.shape[-1])
+
+    def consume_compressed_prefetch(self, layer_id: int, forward_batch) -> bool:
+        pending = self._pending_csa_prefetch
+        if pending is None:
+            return False
+
+        prefetched_layer, batch, works = pending
+        for work in works:
+            work.wait()
+        self._pending_csa_prefetch = None
+        return prefetched_layer == layer_id and batch is forward_batch
+
+    def prefetch_next_compressed_layer(
+        self, layer_id: int, used_rows: int, forward_batch
+    ) -> None:
+        self._prefetch_compressed_layer(
+            self.csa_index(layer_id) + 1, used_rows, forward_batch
+        )
+
+    def prefetch_first_compressed_layer(self, used_rows: int, forward_batch) -> None:
+        self._prefetch_compressed_layer(0, used_rows, forward_batch)
+
+    def _prefetch_compressed_layer(
+        self, index: int, used_rows: int, forward_batch
+    ) -> None:
+        if not used_rows or index >= len(self._csa_layers):
+            return
+
+        layer_id = self._csa_layers[index]
+        pending = self._pending_csa_prefetch
+        if pending is not None:
+            pending_layer, pending_batch, _ = pending
+            if pending_layer == layer_id and pending_batch is forward_batch:
+                return
+            self.consume_compressed_prefetch(layer_id, forward_batch)
+
+        # HCCL orders the writes to shared scratch after prior reads on the
+        # current stream. The target layer waits before writing its new rows.
+        group = self._layer_shard_group
+        owner = self._layer_owner_ranks[index]
+        works = [
+            torch.distributed.broadcast(
+                cache[index][:used_rows],
+                src=group.ranks[owner],
+                group=group.device_group,
+                async_op=True,
+            )
+            for cache in (self.csa_comp_kv, self.csa_idx_comp_kv)
+        ]
+        self._pending_csa_prefetch = layer_id, forward_batch, works

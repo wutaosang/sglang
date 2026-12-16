@@ -557,6 +557,15 @@ def validate_cuda_graph_config(server_args: Any):
         return
     for phase in Phase.ALL:
         backend = getattr(cfg.cuda_graph_config, phase).backend
+        if (
+            cfg.enable_csa_cache_layer_split
+            and phase == Phase.PREFILL
+            and backend != Backend.DISABLED
+        ):
+            raise ValueError(
+                "CSA cache layer split uses eager prefill broadcasts. "
+                "Set --disable-prefill-cuda-graph."
+            )
         if backend not in ALLOWED_BACKENDS_PER_PHASE[phase]:
             raise ValueError(
                 f"--cuda-graph-config[{phase}].backend={backend!r} not allowed; "

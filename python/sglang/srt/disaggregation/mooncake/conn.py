@@ -1086,10 +1086,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _reject_decode_without_fan_in(
         self, mooncake_session_id: str, required_dst_info_num: int
     ) -> None:
-        """Reject a decode that does not pull from every KV-sharded prefill
-        rank, as for a layout mismatch: every request from it fails instead of
-        finishing with only some of its KV pages."""
-        mismatch = self._kv_shard_fan_in_mismatch(required_dst_info_num)
+        """Reject a decode that registers for only part of a sharded cache."""
+        if self.enable_csa_cache_layer_split:
+            mismatch = (
+                None
+                if required_dst_info_num == self.attn_cp_size
+                else "CSA layer-split PD requires every decode rank to pull "
+                f"from all {self.attn_cp_size} prefill owners"
+            )
+        else:
+            mismatch = self._kv_shard_fan_in_mismatch(required_dst_info_num)
         if mismatch is None:
             return
         with self.session_lock:
@@ -1132,6 +1138,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
         """
+        if self.enable_csa_cache_layer_split and self.kv_args.kv_data_ptrs:
+            if (
+                len(self.kv_args.kv_layer_ids) != len(self.kv_args.kv_data_ptrs)
+                or len(info.dst_kv_layer_ids) != len(info.dst_kv_ptrs)
+                or len(self.kv_args.kv_item_lens) != len(self.kv_args.kv_data_ptrs)
+                or len(info.dst_kv_item_lens) != len(info.dst_kv_ptrs)
+            ):
+                return "CSA layer-split PD requires layer IDs and page strides for every KV buffer."
+            try:
+                return self._state_stride_mismatch(
+                    num_src_entries=len(self.kv_args.kv_data_ptrs),
+                    num_dst_entries=len(info.dst_kv_ptrs),
+                    item_lens=self.kv_args.kv_item_lens,
+                    dst_item_lens=info.dst_kv_item_lens,
+                    force_flat=True,
+                    src_layer_ids=self.kv_args.kv_layer_ids,
+                    dst_layer_ids=info.dst_kv_layer_ids,
+                )
+            except RuntimeError as exc:
+                return f"CSA layer-split PD cannot pair the KV pages: {exc}"
         if (
             not self.kv_args.kv_item_lens
             or not info.dst_kv_item_lens
@@ -1223,6 +1249,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         a reason rejects the peer, ``fully_checked`` retires the per-transfer
         check.
         """
+        if (
+            self.enable_csa_cache_layer_split
+            and registration_info.dst_attn_tp_size != self.state_tp_size
+        ):
+            return False, (
+                "CSA layer-split PD requires matching request-state shard counts: "
+                f"prefill={self.state_tp_size}, "
+                f"decode={registration_info.dst_attn_tp_size}"
+            )
         if self.kv_shard_state_peer_only:
             mismatch = self._kv_shard_peer_mismatch(registration_info.dst_attn_tp_size)
             if mismatch is not None:
@@ -1728,6 +1763,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_entries=dst_device_entries,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
+        )
+
+    def _send_csa_layer_split_kv(
+        self,
+        req: TransferInfo,
+        info: KVArgsRegisterInfo,
+        src_pages: npt.NDArray[np.int32],
+        dst_pages: npt.NDArray[np.int32],
+        executor: concurrent.futures.ThreadPoolExecutor,
+        *,
+        is_request_peer: bool,
+    ) -> int:
+        # Every CP source sends the CSA layers it owns. Draft entries are
+        # appended and must come only from the rank-matched source.
+        num_entries = len(self._local_keys.kv)
+        if not is_request_peer:
+            num_entries -= self.kv_args.num_draft_entries
+        if num_entries == 0:
+            return 0
+        return self._send_kvcache_generic(
+            mooncake_session_id=req.mooncake_session_id,
+            item_lens=self.kv_args.kv_item_lens[:num_entries],
+            prefill_data_indices=src_pages,
+            dst_data_indices=dst_pages,
+            executor=executor,
+            force_flat=True,
+            src_layer_ids=self.kv_args.kv_layer_ids[:num_entries],
+            dst_layer_ids=info.dst_kv_layer_ids,
+            dst_item_lens=info.dst_kv_item_lens,
+            bootstrap_room=req.room,
+            src_keys=self._local_keys.kv[:num_entries],
+            dst_keys=self._peers[req.mooncake_session_id].keys.kv,
         )
 
     def _dsa_index_k_dcp_copies(
@@ -3510,12 +3577,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        is_request_peer = (
+                            not (
+                                self.kv_shard_state_peer_only
+                                or self.enable_csa_cache_layer_split
+                            )
+                            or self._is_request_peer(
+                                target_rank_registration_info.dst_tp_rank
+                            )
+                        )
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv
                         ):
                             ret = 0
+                        elif self.enable_csa_cache_layer_split:
+                            ret = self._send_csa_layer_split_kv(
+                                req,
+                                target_rank_registration_info,
+                                kv_chunk.prefill_kv_indices,
+                                chunked_dst_kv_indice,
+                                executor,
+                                is_request_peer=is_request_peer,
+                            )
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
                                 target_rank_registration_info.dcp_token_item_lens
@@ -3663,12 +3748,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
-                            is_request_peer = (
-                                not self.kv_shard_state_peer_only
-                                or self._is_request_peer(
-                                    target_rank_registration_info.dst_tp_rank
-                                )
-                            )
                             if (
                                 kv_chunk.state_indices
                                 and not skip_state
@@ -3709,8 +3788,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     )
                                     break
 
-                            # Only the last chunk we need to send the aux data;
-                            # a non-peer sends KV pages only.
+                            # The rank-matched sender publishes request metadata.
                             ret = (
                                 self.send_aux(
                                     req,
@@ -3946,7 +4024,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     continue
                 else:
                     required_dst_info_num = int(waiting_req_bytes[7].decode("ascii"))
-                    if self.kv_shard_state_peer_only:
+                    if (
+                        self.kv_shard_state_peer_only or self.enable_csa_cache_layer_split
+                    ):
                         self._reject_decode_without_fan_in(
                             mooncake_session_id, required_dst_info_num
                         )

@@ -92,6 +92,10 @@ logger = logging.getLogger(__name__)
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
 
+# Both compressed tables use the main PD KV page layout, with layer ownership
+# advertised through the existing bootstrap topology.
+_CSA_LAYER_SPLIT_KV_LAYOUT = "glm_csa_layer_split"
+
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
 # so we don't open a fresh TCP connection per query (that churns short-lived
@@ -374,6 +378,7 @@ class CommonKVManager(BaseKVManager):
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
     kv_shard_state_peer_only: bool = False
+    enable_csa_cache_layer_split: bool = False
 
     # Used by decode when the prefill reported Failed without a reason frame.
     DEFAULT_PREFILL_FAILURE_REASON = (
@@ -465,6 +470,9 @@ class CommonKVManager(BaseKVManager):
         # state and linear-attention head shard r. It transfers as TP rank r of
         # a CP-1 prefill (see register_to_bootstrap), not as a CP replica.
         cp_tp_group_sharing = parallel.enable_cp_tp_group_sharing
+        self.enable_csa_cache_layer_split = parallel.enable_csa_cache_layer_split
+        if self.enable_csa_cache_layer_split and not cp_tp_group_sharing:
+            raise ValueError("CSA layer-split PD requires prefill CP-TP group sharing.")
         self.enable_all_cp_ranks_for_transfer = not cp_tp_group_sharing and (
             envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
             or cp_sharded_prefill
@@ -1910,7 +1918,11 @@ class CommonKVManager(BaseKVManager):
                     "--enable-kv-cache-sharding."
                 )
 
-        self._resolve_rank_mapping(info)
+        try:
+            self._resolve_rank_mapping(info)
+        except ValueError as exc:
+            logger.error("Incompatible PD topology at %s: %s", bootstrap_addr, exc)
+            return False
         self.prefill_info_table[bootstrap_addr] = info
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
@@ -1919,7 +1931,22 @@ class CommonKVManager(BaseKVManager):
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
         # TP rank mapping
-        if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
+        if info.kv_layout == _CSA_LAYER_SPLIT_KV_LAYOUT:
+            # The prefill advertises CP-TP peers as TP ranks. Every decode
+            # rank pulls compressed layers from all owners; state shards, draft
+            # KV and aux still come from the matching prefill TP rank.
+            if info.attn_cp_size != 1 or self.attn_tp_size != info.attn_tp_size:
+                raise ValueError(
+                    "CSA layer-split PD requires decode attention TP to match "
+                    "prefill CP-TP width: "
+                    f"prefill TP={info.attn_tp_size}, CP={info.attn_cp_size}, "
+                    f"decode TP={self.attn_tp_size}."
+                )
+            target_tp_rank = None
+            target_tp_ranks = list(range(info.attn_tp_size))
+            required_dst_info_num = self.attn_tp_size
+            required_prefill_response_num = info.attn_tp_size
+        elif info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
             # group sharing's CP ranks): pull from all (None marks every real sender).
             assert self.attn_tp_size == info.attn_tp_size, (
@@ -2078,7 +2105,11 @@ class CommonKVManager(BaseKVManager):
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.kv_cache_dtype_str,
             "transfer_backend": self.transfer_backend,
-            "kv_layout": self.kv_layout,
+            "kv_layout": (
+                _CSA_LAYER_SPLIT_KV_LAYOUT
+                if self.enable_csa_cache_layer_split
+                else self.kv_layout
+            ),
             "dsv41_spec_layout": self.dsv41_spec_layout,
             "spec_kv_layout": self.spec_kv_layout or None,
             "load_balance_method": get_parallel().load_balance_method,

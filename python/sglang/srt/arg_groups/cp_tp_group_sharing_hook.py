@@ -115,8 +115,13 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             # speculation or one of the algorithms the check above admits.
             unsupported |= {
                 "disaggregation-mode decode": cfg.disaggregation_mode == "decode",
-                "disaggregation-transfer-backend != mooncake": (
+                "disaggregation-transfer-backend": (
                     cfg.disaggregation_transfer_backend != "mooncake"
+                    and not (
+                        cfg.disaggregation_transfer_backend == "ascend"
+                        and arch == "GlmCsaForConditionalGeneration"
+                        and get_platform().is_npu
+                    )
                 ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,

@@ -852,6 +852,7 @@ class Glm5NextDecoderLayer(nn.Module):
         )
         self.layer_id = layer_id
         self.is_nextn = is_nextn
+        self.prefetch_first_csa_layer = False
         # The MTP/NextN slot reuses the draft-local index 0, which is a KDA
         # layer in the target config. The checkpoint's MTP block is CSA, so the
         # draft must skip the KDA branch and take the CSA attention.
@@ -1493,6 +1494,10 @@ class Glm5NextDecoderLayer(nn.Module):
                 prev_topk_indices=prev_topk_indices,
             )
         get_attn_tp_context().clear_attn_inputs()
+        if self.prefetch_first_csa_layer:
+            from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
+
+            GlmCsaAttnBackend.prefetch_first_compressed_layer(forward_batch)
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
@@ -1629,6 +1634,17 @@ class Glm5NextModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
+        if (
+            getattr(config, "is_csa", False)
+            and get_parallel().enable_csa_cache_layer_split
+            and self.start_layer < self.end_layer
+            and self.layers[self.start_layer].is_linear_attn
+            and any(
+                self.start_layer <= layer_id < self.end_layer
+                for layer_id in config.full_attention_layer_ids
+            )
+        ):
+            self.layers[self.start_layer].prefetch_first_csa_layer = True
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
