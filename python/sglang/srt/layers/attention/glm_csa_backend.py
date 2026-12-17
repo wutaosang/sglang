@@ -3470,7 +3470,7 @@ class GlmCsaAttnBackend:
         # SFA operator's fresh output (no aliasing), so the in-place fill is
         # safe, and NaN-safe: masked positions are overwritten with 0
         # regardless of what the operator left there.
-        out.masked_fill_(meta.ghost.unsqueeze(-1), 0)
+        # out.masked_fill_(meta.ghost.unsqueeze(-1), 0)
         return out                                                 # [T,H,D]
 
     @staticmethod

@@ -1221,30 +1221,14 @@ class GlmCsaAttention(nn.Module):
         prolog_out = glm_csa_q_prolog(self, x, forward_batch)
         if prolog_out is not None:
             q, q_lora = prolog_out
-            if q_prolog_debug_ab_enabled(_q_layer_id, _q_mode):
-                # Debug: run the eager 12-op chain next to the fused kernel and
-                # log the difference.  Never reached on a capturing stream.
-                _q_lora_ref, _ = self.wq_a(x)
-                _q_lora_ref = self.q_norm(_q_lora_ref)
-                _q_ref, _ = self.wq_b(_q_lora_ref)
-                _q_ref = _q_ref.view(-1, self.n_local_heads, self.head_dim)
-                _q_ref = _rms_unit_norm(_q_ref, self.eps)
-                q_prolog_debug_compare("q", q, _q_ref, _q_layer_id, _q_mode)
-                q_prolog_debug_compare(
-                    "q_lora", q_lora, _q_lora_ref, _q_layer_id, _q_mode
-                )
         else:
-            q_prolog_debug_stats("eager.x", x, _q_layer_id, _q_mode)
-            q_lora, _ = self.wq_a(kwargs.get("csa_input", x))
-            q, q_lora = project_query(
-                q_lora, self.q_norm, self.wq_b, forward_batch.forward_mode
-            )
+            q_lora, _ = self.wq_a(x)
+            q_lora = self.q_norm(q_lora)
+            q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # Keep the fp32 reduction used by the reference model; a bf16 fused
             # rms_norm shifts the attention logits enough to change greedy output.
             q = _rms_unit_norm(q, self.eps)
-            q_prolog_debug_stats("eager.q", q, _q_layer_id, _q_mode)
-            q_prolog_debug_stats("eager.q_lora", q_lora, _q_layer_id, _q_mode)
 
         pool = get_token_to_kv_pool()
         assert isinstance(pool, GlmCsaTokenToKVPool), (

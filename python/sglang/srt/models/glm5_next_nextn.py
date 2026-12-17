@@ -158,6 +158,12 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             prefix=prefix,
         )
 
+    @property
+    def uses_csa_draft_metadata(self) -> bool:
+        # The MTP decoder can differ from the target's attention layers.
+        decoder = self.model.decoder
+        return decoder.is_csa and not decoder.is_linear_attn
+
     def precompile_kernels_after_loading(self) -> None:
         # Reuse the target-side MegaMoE shared-expert fusion for the draft so
         # its MTP layer also feeds shared experts into the in-kernel path.
