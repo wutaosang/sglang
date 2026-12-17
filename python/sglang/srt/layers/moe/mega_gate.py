@@ -132,12 +132,12 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     if forward_batch is None:
         return False
     if _is_npu:
-        # Ascend: opt-in through SGLANG_NPU_ENABLE_MEGA_GATE. The fused gate serves the batches
-        # of the MC2 dispatch path (decode and target-verify); prefill keeps the regular router.
+        # Ascend: opt-in through SGLANG_NPU_ENABLE_MEGA_GATE. Prefill, decode and target-verify
+        # (the same batches as below); draft extend keeps the regular router.
         if not envs.SGLANG_NPU_ENABLE_MEGA_GATE.get():
             return False
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
+        if not (mode.is_decode() or mode.is_extend()):
             return False
         # Once asked for, the gate has to run: a MoE it does not serve, or a DeepGEMM build
         # that does not import, is an error rather than a silent regular router.

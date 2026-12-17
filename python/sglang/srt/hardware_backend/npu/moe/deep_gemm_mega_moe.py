@@ -1020,8 +1020,9 @@ def forward_deep_gemm_mega_moe(
     topk_in_buffer = False
     if num_tokens > 0:
         # Ascend: prefer the fused mega_gate (gate GEMM + scoring + top-k in one
-        # kernel) when should_use_mega_gate serves this batch (decode / target_verify).
-        # Prefill / extend and unsupported MoEs fall back to the regular gate + topk.
+        # kernel) when should_use_mega_gate serves this batch (prefill, decode and
+        # target-verify). The batches it does not serve (DRAFT_EXTEND_V2, idle)
+        # fall back to the regular gate + topk.
         mega_gate_output = moe._mega_gate_topk_output(
             hidden_states, forward_batch, input_ids_global, buffer
         )

@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from unittest import mock
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -21,21 +22,23 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestNpuMegaGateSwitch(CustomTestCase):
+    ROUTED = (
+        ForwardMode.EXTEND,
+        ForwardMode.MIXED,
+        ForwardMode.DECODE,
+        ForwardMode.TARGET_VERIFY,
+    )
+
     def setUp(self):
         super().setUp()
         self.field = envs.SGLANG_NPU_ENABLE_MEGA_GATE
         self.field.clear()
         self.addCleanup(self.field.clear)
 
-    def use_mega_gate(self, on, mode="decode", supported=True, rows=2):
+    def use_mega_gate(self, on, mode=ForwardMode.DECODE, supported=True, rows=2):
         """should_use_mega_gate() on Ascend: a bf16 batch of `rows` tokens in forward mode
         `mode`, through a MoE layer the fused gate serves or not."""
-        forward_batch = types.SimpleNamespace(
-            forward_mode=types.SimpleNamespace(
-                is_decode=lambda: mode == "decode",
-                is_target_verify=lambda: mode == "target_verify",
-            )
-        )
+        forward_batch = types.SimpleNamespace(forward_mode=mode)
         moe = types.SimpleNamespace(mega_gate_supported=supported)
         hidden_states = torch.zeros(rows, 8, dtype=torch.bfloat16)
         with ExitStack() as stack:
@@ -56,17 +59,17 @@ class TestNpuMegaGateSwitch(CustomTestCase):
     def test_registered_and_off_by_default(self):
         self.assertIs(self.field.get(), False)
 
-    def test_switch_decides_for_decode_and_target_verify(self):
-        self.assertFalse(self.use_mega_gate(False))
-        self.assertTrue(self.use_mega_gate(True))
-        self.assertTrue(self.use_mega_gate(True, mode="target_verify"))
+    def test_switch_decides_for_prefill_decode_and_target_verify(self):
+        for mode in self.ROUTED:
+            self.assertFalse(self.use_mega_gate(False, mode=mode), mode)
+            self.assertTrue(self.use_mega_gate(True, mode=mode), mode)
 
     def test_empty_batch_keeps_the_regular_router(self):
         self.assertFalse(self.use_mega_gate(True, rows=0))
 
-    def test_prefill_keeps_the_regular_router_whatever_the_switch(self):
-        # Not an error that the gate does not serve the MoE: prefill never asks for it.
-        for mode in ("extend", "draft_extend", "idle"):
+    def test_draft_extend_and_idle_keep_the_regular_router_whatever_the_switch(self):
+        # Not an error that the gate does not serve the MoE: these batches never ask for it.
+        for mode in (ForwardMode.DRAFT_EXTEND_V2, ForwardMode.IDLE):
             self.assertFalse(self.use_mega_gate(True, mode=mode, supported=False))
 
     def test_on_for_an_unserved_moe_is_an_error(self):

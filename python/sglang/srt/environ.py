@@ -1808,8 +1808,8 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
-    # Ascend: route the decode and target-verify batches through DeepGEMM-Ascend's fused gate
-    # (the GLM model types) instead of the regular router. Off while the kernel is developed.
+    # Ascend: route the prefill, decode and target-verify batches through DeepGEMM-Ascend's
+    # fused gate (the GLM model types) instead of the regular router. Off while it is developed.
     SGLANG_NPU_ENABLE_MEGA_GATE = EnvBool(False)
     # Ascend: opt-in POD/URMA Combine for Decode. The JSON carries the EP rank
     # topology and the per-EP row-count policy; see
