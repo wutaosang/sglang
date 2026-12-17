@@ -857,7 +857,17 @@ class Glm5NextDecoderLayer(nn.Module):
         # layer in the target config. The checkpoint's MTP block is CSA, so the
         # draft must skip the KDA branch and take the CSA attention.
         self.is_linear_attn = (not is_nextn) and config.is_kda_layer(layer_id)
-        self.is_csa = bool(getattr(config, "is_csa", False))
+        # Layer-level for the target: in a hybrid stack only the non-KDA layers
+        # are CSA.  The NextN slot is the checkpoint's CSA block, so it takes
+        # the model-level answer.
+        self.is_csa = (
+            bool(getattr(config, "is_csa", False))
+            if is_nextn
+            else (
+                bool(getattr(config, "is_csa", False))
+                and not config.is_kda_layer(layer_id)
+            )
+        )
 
         if self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
@@ -1049,14 +1059,22 @@ class Glm5NextDecoderLayer(nn.Module):
         else:
             residual = PLAIN_RESIDUAL_OPS
         sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
+        # KDA heads follow the linear-attention parallel group.  Under CP-TP
+        # group sharing with attention DP that group is the per-replica CP
+        # group: the layer reads this replica's whole sequence (the stage
+        # boundary gathers the CP shards) and owes its sum over that group.
+        attn_group = SumGroup.ATTN_TP
+        if config.is_kda_layer(layer_id):
+            head_group = linear_attn_parallel_group()
+            if head_group == "tp":
+                attn_group = SumGroup.TP
+            elif head_group == "attn_cp":
+                attn_group = SumGroup.ATTN_CP
         return (
             declare_attn(
                 read=residual.attn_readout,
                 update=residual.attn_update,
-                tp_group=SumGroup.TP
-                if config.is_kda_layer(layer_id)
-                and linear_attn_parallel_group() == "tp"
-                else SumGroup.ATTN_TP,
+                tp_group=attn_group,
             ),
             declare_ffn(
                 sparse=sparse,

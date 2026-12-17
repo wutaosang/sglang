@@ -131,6 +131,18 @@ def glm5_next_config(model_config: ModelConfig):
     return None
 
 
+def glm_csa_config(model_config: ModelConfig):
+    """The GLM-5.5 (GLM-CSA) text config, whose full-attention layers are CSA
+    instead of DSA; None for GLM-5.3-Flash and every other model."""
+    hf_config = model_config.hf_config
+    if getattr(hf_config, "model_type", None) == "glm_csa":
+        return hf_config.get_text_config()
+    text_config = getattr(hf_config, "text_config", None)
+    if getattr(text_config, "model_type", None) == "glm_csa_text":
+        return text_config
+    return None
+
+
 def hybrid_kda_config(model_config: ModelConfig):
     return kimi_linear_config(model_config) or glm5_next_config(model_config)
 

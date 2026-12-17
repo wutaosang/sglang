@@ -459,7 +459,7 @@ def ascend_allgather_row_sizes_for_batch(
     """
     parallel = get_parallel()
     if use_cp:
-        if parallel.attn_cp_size == parallel.tp_size:
+        if parallel.attn_tp_size == 1 and parallel.attn_cp_size > 1:
             metadata = forward_batch.attn_cp_metadata
             return getattr(metadata, "per_rank_actual_token", None)
         return None
