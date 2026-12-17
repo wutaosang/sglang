@@ -215,7 +215,11 @@ class GlmCsaCompressor(nn.Module):
         must not be touched.
         """
         impl = os.environ.get("SGLANG_GLM_CSA_COMPRESSOR_IMPL", "compressor_v2")
-        if impl == "compressor_v2":
+        if impl in ("compressor_v2", "eager"):
+            # ``eager`` (``project`` -> ``F.linear``) needs BF16 weights just like
+            # ``compressor_v2``: ``aclnnMatmul`` rejects E4M3 ``matA``
+            # (reproduced on Ascend950DT: "Tensor matA not implemented for
+            # DT_FLOAT8_E4M3FN"). Only the tilelang path consumes fp8 directly.
             self._ensure_bf16_weights()
         return self.wkv.weight, self.wgate.weight
 
@@ -1199,13 +1203,46 @@ class GlmCsaAttention(nn.Module):
                 )
 
         x = hidden_states
-        q_lora, _ = self.wq_a(x)
-        q_lora = self.q_norm(q_lora)
-        q, _ = self.wq_b(q_lora)
-        q = q.view(-1, self.n_local_heads, self.head_dim)
-        # Keep the fp32 reduction used by the reference model; a bf16 fused
-        # rms_norm shifts the attention logits enough to change greedy output.
-        q = _rms_unit_norm(q, self.eps)
+        # SGLANG_GLM_USE_GLM_CSA_Q_PROLOG=1 (default on) replaces the whole 12-op Q path
+        # below with one Ascend C fused kernel: DynamicMxQuant -> wq_a MXFP8 GEMM ->
+        # q_norm -> DynamicMxQuant -> wq_b MXFP8 GEMM -> unit RMSNorm over head_dim.
+        # glm_csa_q_prolog() returns None whenever the kernel is unavailable, keeping this
+        # chain as the fallback (see sglang/srt/models/glm_csa_q_prolog_ops.py).
+        from sglang.srt.models.glm_csa_q_prolog_ops import (
+            glm_csa_q_prolog,
+            q_prolog_debug_ab_enabled,
+            q_prolog_debug_compare,
+            q_prolog_debug_stats,
+        )
+
+        _q_layer_id = getattr(self, "layer_id", None)
+        _q_mode = getattr(forward_batch, "forward_mode", None)
+        prolog_out = glm_csa_q_prolog(self, x, forward_batch)
+        if prolog_out is not None:
+            q, q_lora = prolog_out
+            if q_prolog_debug_ab_enabled(_q_layer_id, _q_mode):
+                # Debug: run the eager 12-op chain next to the fused kernel and
+                # log the difference.  Never reached on a capturing stream.
+                _q_lora_ref, _ = self.wq_a(x)
+                _q_lora_ref = self.q_norm(_q_lora_ref)
+                _q_ref, _ = self.wq_b(_q_lora_ref)
+                _q_ref = _q_ref.view(-1, self.n_local_heads, self.head_dim)
+                _q_ref = _rms_unit_norm(_q_ref, self.eps)
+                q_prolog_debug_compare("q", q, _q_ref, _q_layer_id, _q_mode)
+                q_prolog_debug_compare(
+                    "q_lora", q_lora, _q_lora_ref, _q_layer_id, _q_mode
+                )
+        else:
+            q_prolog_debug_stats("eager.x", x, _q_layer_id, _q_mode)
+            q_lora, _ = self.wq_a(x)
+            q_lora = self.q_norm(q_lora)
+            q, _ = self.wq_b(q_lora)
+            q = q.view(-1, self.n_local_heads, self.head_dim)
+            # Keep the fp32 reduction used by the reference model; a bf16 fused
+            # rms_norm shifts the attention logits enough to change greedy output.
+            q = _rms_unit_norm(q, self.eps)
+            q_prolog_debug_stats("eager.q", q, _q_layer_id, _q_mode)
+            q_prolog_debug_stats("eager.q_lora", q_lora, _q_layer_id, _q_mode)
 
         pool = get_token_to_kv_pool()
         assert isinstance(pool, GlmCsaTokenToKVPool), (
