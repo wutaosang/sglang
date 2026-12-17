@@ -1183,6 +1183,12 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
+        # Optional model hook: runs once the quantization methods have finished
+        # repacking/processing every weight (e.g. after MXFP8 repack). Models
+        # that do not define it are unaffected.
+        post_quant = getattr(model, "post_quant_load_weights", None)
+        if callable(post_quant):
+            post_quant()
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):
