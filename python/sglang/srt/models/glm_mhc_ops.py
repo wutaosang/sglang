@@ -40,6 +40,17 @@ def fused_boundary_enabled() -> bool:
     return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", False)
 
 
+def dense_boundary_enabled() -> bool:
+    """Whether dense layers may also defer their FFN write-back.
+
+    Off by default (dense layers keep the per-layer path); set
+    ``SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE=1`` to let a dense layer defer into
+    the next dense layer's attention read. The dense -> sparse edge keeps its
+    own restriction because it derives TBO exit rows.
+    """
+    return _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE", False)
+
+
 def boundary_max_tokens() -> int:
     raw = os.environ.get("SGLANG_GLM_MHC_FUSED_MAX_TOKENS", "16384")
     try:
