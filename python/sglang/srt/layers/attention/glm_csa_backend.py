@@ -1119,10 +1119,10 @@ class GlmCsaMetadata:
         self.req_comp_slots = req_comp_slots
         self.req_block_ids = req_block_ids
         self.csa_broadcast_rows = pool.compressed_broadcast_rows(req_block_ids)
-        # None means no CP prefix plan. A planned zero means every visible
-        # compressed block will be written locally by this chunk's compressor.
-        prefix_prefetch_rows = None
-        if self.csa_broadcast_rows:
+        # None means no CP prefix plan. An empty page list means the current
+        # chunk writes every visible compressed block locally.
+        prefix_prefetch_pages = None
+        if self.csa_broadcast_rows and isinstance(pool, LayerSplitGlmCsaTokenToKVPool):
             from sglang.srt.layers.cp.utils import is_cp_active
             from sglang.srt.layers.moe.utils import is_tbo_enabled
 
@@ -1133,8 +1133,8 @@ class GlmCsaMetadata:
                     for ids, total_len, length in zip(req_block_ids, seq_lens, lens)
                     if ids is not None and total_len - length >= ratio
                 ]
-                prefix_prefetch_rows = pool.compressed_broadcast_rows(prefix_blocks)
-        forward_batch._csa_prefix_prefetch_rows = prefix_prefetch_rows
+                prefix_prefetch_pages = pool.compressed_prefetch_pages(prefix_blocks)
+        forward_batch._csa_prefix_prefetch_pages = prefix_prefetch_pages
         self.req_pages = req_pages
         self.req_nblk = req_nblk
 
@@ -3362,8 +3362,8 @@ class GlmCsaAttnBackend:
     @staticmethod
     def prefetch_first_compressed_layer(forward_batch) -> None:
         """Start prefetching the first local CSA layer after leading KDA attention."""
-        used_rows = getattr(forward_batch, "_csa_prefix_prefetch_rows", 0)
-        if not used_rows:
+        page_ids = getattr(forward_batch, "_csa_prefix_prefetch_pages", None)
+        if page_ids is None or page_ids.numel() == 0:
             return
 
         from sglang.srt.layers.cp.utils import is_cp_active
@@ -3372,7 +3372,7 @@ class GlmCsaAttnBackend:
             return
         pool = get_token_to_kv_pool()
         if isinstance(pool, LayerSplitGlmCsaTokenToKVPool):
-            pool.prefetch_first_compressed_layer(used_rows, forward_batch)
+            pool.prefetch_first_compressed_layer(page_ids, forward_batch)
 
     @staticmethod
     def forward_eager(
@@ -3502,8 +3502,9 @@ class GlmCsaAttnBackend:
         meta = GlmCsaAttnBackend._eager_index_meta(
             layer, pool, req_to_token, batch
         )
-        prefix_rows = getattr(forward_batch, "_csa_prefix_prefetch_rows", None)
-        if not (is_cp and (prefetched or prefix_rows == 0)):
+        prefix_pages = getattr(forward_batch, "_csa_prefix_prefetch_pages", None)
+        no_history = prefix_pages is not None and prefix_pages.numel() == 0
+        if not (is_cp and (prefetched or no_history)):
             pool.broadcast_compressed_layer(layer.layer_id, meta.csa_broadcast_rows)
 
         comp_idx_all, idx_is_local = GlmCsaAttnBackend._eager_batched_indexer(
@@ -3537,11 +3538,11 @@ class GlmCsaAttnBackend:
             has_ghost,
             dcp_decode,
         )
-        if is_cp and prefix_rows:
+        if is_cp and prefix_pages is not None and prefix_pages.numel():
             # With the full input and replicated compressors, each CP rank can
             # append this chunk to the next layer's prefetched prefix locally.
             pool.prefetch_next_compressed_layer(
-                layer.layer_id, prefix_rows, forward_batch
+                layer.layer_id, prefix_pages, forward_batch
             )
         return out
 

@@ -624,7 +624,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         return False
 
     def prefetch_next_compressed_layer(
-        self, layer_id: int, used_rows: int, forward_batch
+        self, layer_id: int, page_ids: torch.Tensor, forward_batch
     ) -> None:
         """Start the next layer's historical cache broadcast after attention."""
 
@@ -1464,11 +1464,27 @@ class LayerSplitGlmCsaTokenToKVPool(GlmCsaTokenToKVPool):
         if not maxima:
             return 0
         used_rows = int(torch.stack(maxima).amax()) + 1
-        try:
-            page_rows = self.indexer_block_size()
-        except ValueError:
-            page_rows = 1
+        page_rows = self._compressed_cache_page_rows()
         return (used_rows + page_rows - 1) // page_rows * page_rows
+
+    def _compressed_cache_page_rows(self) -> int:
+        try:
+            return self.indexer_block_size()
+        except ValueError:
+            # Pools with an eager-only indexer have unpadded, block-addressed rows.
+            return 1
+
+    def compressed_prefetch_pages(
+        self, prefix_blocks: Sequence[torch.Tensor | None]
+    ) -> torch.Tensor:
+        page_rows = self._compressed_cache_page_rows()
+        pages = [
+            ids // page_rows for ids in prefix_blocks if ids is not None and ids.numel()
+        ]
+        if not pages:
+            return torch.empty(0, dtype=torch.long, device=self.device)
+        # Every CP rank plans from the global request table in the same order.
+        return torch.unique(torch.cat(pages).to(torch.long), sorted=True)
 
     def broadcast_compressed_layer(
         self, layer_id: int, used_rows: int | None
@@ -1515,47 +1531,62 @@ class LayerSplitGlmCsaTokenToKVPool(GlmCsaTokenToKVPool):
         if pending is None:
             return False
 
-        prefetched_layer, batch, works = pending
-        for work in works:
+        prefetched_layer, batch, page_ids, transfers = pending
+        matches = prefetched_layer == layer_id and batch is forward_batch
+        for work, _, _ in transfers:
             work.wait()
+        if matches:
+            # Restore the original physical page IDs before the local compressor
+            # appends this chunk. The indexer and SFA still use their old tables.
+            for _, destination, packed in transfers:
+                if destination is not None:
+                    destination.index_put_((page_ids,), packed)
         self._pending_csa_prefetch = None
-        return prefetched_layer == layer_id and batch is forward_batch
+        return matches
 
     def prefetch_next_compressed_layer(
-        self, layer_id: int, used_rows: int, forward_batch
+        self, layer_id: int, page_ids: torch.Tensor, forward_batch
     ) -> None:
         self._prefetch_compressed_layer(
-            self.csa_index(layer_id) + 1, used_rows, forward_batch
+            self.csa_index(layer_id) + 1, page_ids, forward_batch
         )
 
-    def prefetch_first_compressed_layer(self, used_rows: int, forward_batch) -> None:
-        self._prefetch_compressed_layer(0, used_rows, forward_batch)
+    def prefetch_first_compressed_layer(
+        self, page_ids: torch.Tensor, forward_batch
+    ) -> None:
+        self._prefetch_compressed_layer(0, page_ids, forward_batch)
 
     def _prefetch_compressed_layer(
-        self, index: int, used_rows: int, forward_batch
+        self, index: int, page_ids: torch.Tensor, forward_batch
     ) -> None:
-        if not used_rows or index >= len(self._csa_layers):
+        if page_ids.numel() == 0 or index >= len(self._csa_layers):
             return
 
         layer_id = self._csa_layers[index]
         pending = self._pending_csa_prefetch
         if pending is not None:
-            pending_layer, pending_batch, _ = pending
+            pending_layer, pending_batch, _, _ = pending
             if pending_layer == layer_id and pending_batch is forward_batch:
                 return
             self.consume_compressed_prefetch(layer_id, forward_batch)
 
-        # HCCL orders the writes to shared scratch after prior reads on the
-        # current stream. The target layer waits before writing its new rows.
         group = self._layer_shard_group
         owner = self._layer_owner_ranks[index]
-        works = [
-            torch.distributed.broadcast(
-                cache[index][:used_rows],
+        is_owner = group.rank_in_group == owner
+        page_rows = self._compressed_cache_page_rows()
+        transfers = []
+        for cache in (self.csa_comp_kv, self.csa_idx_comp_kv):
+            table = cache[index]
+            pages = table.view(-1, page_rows * table.shape[-1])
+            if is_owner:
+                packed = pages.index_select(0, page_ids)
+            else:
+                packed = pages.new_empty((page_ids.numel(), pages.shape[1]))
+            work = torch.distributed.broadcast(
+                packed,
                 src=group.ranks[owner],
                 group=group.device_group,
                 async_op=True,
             )
-            for cache in (self.csa_comp_kv, self.csa_idx_comp_kv)
-        ]
-        self._pending_csa_prefetch = layer_id, forward_batch, works
+            transfers.append((work, None if is_owner else pages, packed))
+        self._pending_csa_prefetch = layer_id, forward_batch, page_ids, transfers

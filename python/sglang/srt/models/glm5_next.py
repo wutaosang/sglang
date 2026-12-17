@@ -1494,13 +1494,14 @@ class Glm5NextDecoderLayer(nn.Module):
                 prev_topk_indices=prev_topk_indices,
             )
         get_attn_tp_context().clear_attn_inputs()
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
         if self.prefetch_first_csa_layer:
             from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
 
+            # Let the FFN input collectives enter the CP group before prefetch.
             GlmCsaAttnBackend.prefetch_first_compressed_layer(forward_batch)
-
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
