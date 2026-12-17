@@ -1119,7 +1119,9 @@ class GlmCsaMetadata:
         self.req_comp_slots = req_comp_slots
         self.req_block_ids = req_block_ids
         self.csa_broadcast_rows = pool.compressed_broadcast_rows(req_block_ids)
-        prefix_prefetch_rows = 0
+        # None means no CP prefix plan. A planned zero means every visible
+        # compressed block will be written locally by this chunk's compressor.
+        prefix_prefetch_rows = None
         if self.csa_broadcast_rows:
             from sglang.srt.layers.cp.utils import is_cp_active
             from sglang.srt.layers.moe.utils import is_tbo_enabled
@@ -3500,7 +3502,8 @@ class GlmCsaAttnBackend:
         meta = GlmCsaAttnBackend._eager_index_meta(
             layer, pool, req_to_token, batch
         )
-        if not (prefetched and is_cp):
+        prefix_rows = getattr(forward_batch, "_csa_prefix_prefetch_rows", None)
+        if not (is_cp and (prefetched or prefix_rows == 0)):
             pool.broadcast_compressed_layer(layer.layer_id, meta.csa_broadcast_rows)
 
         comp_idx_all, idx_is_local = GlmCsaAttnBackend._eager_batched_indexer(
@@ -3534,7 +3537,6 @@ class GlmCsaAttnBackend:
             has_ghost,
             dcp_decode,
         )
-        prefix_rows = getattr(forward_batch, "_csa_prefix_prefetch_rows", 0)
         if is_cp and prefix_rows:
             # With the full input and replicated compressors, each CP rank can
             # append this chunk to the next layer's prefetched prefix locally.
