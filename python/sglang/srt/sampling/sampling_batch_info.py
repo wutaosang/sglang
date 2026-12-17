@@ -142,6 +142,9 @@ class SamplingBatchInfo:
     rids_int: Optional[torch.Tensor] = None
     bootstrap_room_ids_int: Optional[torch.Tensor] = None
 
+    # Only populated on a temporary EAGLE verify copy, never on the batch.
+    verify_greedy_ids: Optional[torch.Tensor] = None
+
     @classmethod
     def greedy(cls, bs: int, *, vocab_size: int, device) -> SamplingBatchInfo:
         """`bs` argmax rows at temperature 1 with no stage, built rather than gathered

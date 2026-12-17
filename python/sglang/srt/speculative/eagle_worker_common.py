@@ -771,7 +771,16 @@ def run_eagle_verify(
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
 
     logits, sampling_info = verify.adjust(
-        logits_output, host_tree=host_tree, barrier=sampling_barrier
+        logits_output,
+        host_tree=host_tree,
+        barrier=sampling_barrier,
+        fuse_npu_argmax=(
+            _is_npu
+            and host_tree is not None
+            and not sparse_bonus_argmax
+            and target_worker.model_runner.canary_manager is None
+            and envs.SGLANG_NPU_FUSED_MASKED_ARGMAX.get()
+        ),
     )
     # The post-verify graphs skip the c128 cleanup below. They replay only rounds
     # no stage edits, so commit never cuts their accept.

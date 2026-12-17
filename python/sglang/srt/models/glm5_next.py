@@ -115,9 +115,8 @@ from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
 from sglang.srt.models.glm_mhc_ops import (
     dense_boundary_enabled,
     fused_boundary_enabled,
-    mhc_post_pre_full,
-    mhc_post_pre_full_available,
 )
+from sglang.kernels.ops.attention.csa.mhc_pre.mhc_pre import mhc_post_pre_full, mhc_post_pre_full_available
 from sglang.srt.models.glm_ihc_ops import ihc_post_pre, ihc_unavailable_reason
 from sglang.srt.models.glm_ocr import (
     GlmOcrRMSNorm,
@@ -1315,6 +1314,11 @@ class Glm5NextDecoderLayer(nn.Module):
             mix_a_unavailable_reason,
             quant_output_available,
         )
+        # from sglang.kernels.ops.attention.csa.fused_mhc_post_ihc_pre_norm.fused_mhc_post_ihc_pre_norm import (
+        #     mix_a_boundary,
+        #     mix_a_unavailable_reason,
+        #     quant_output_available,
+        # )
         from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
             _PENDING_ROUTE_ATTR,
             _UNSET_PENDING_ROUTE,

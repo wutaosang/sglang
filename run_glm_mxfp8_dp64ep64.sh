@@ -24,7 +24,8 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export PYTHONPATH=/mnt/share/l00890003/codes/y/sglang/python:$PYTHONPATH
 
 #export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang-dev/python:$PYTHONPATH
-MODEL_PATH=/mnt/share/t00882532/weight/glmx-w4a8
+MODEL_PATH=/mnt/share/l00890003/weights
+
 #MODEL_PATH=/mnt/jfs/g123_mxfp8
 #export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
@@ -73,6 +74,11 @@ export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/share/fy/pre_compress_unit_norm
 source /usr/local/Ascend/ascend-toolkit/latest/vendors/glmcsa_transformer/bin/set_env.bash
 export SGLANG_LM_HEAD_TP=8
 export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
+
+# 12/17 envs
+export SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE=1
+export SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH=1
+export SGLANG_GLM_CSA_Q_PROLOG_SO=/mnt/share/lws/glm5_x/Q_prolog/exp_nz_best/operators/glm_csa_q_prolog/build_torch/libglm_csa_q_prolog_cce.so
 
 export SGLANG_NPU_MEGAKDA_VERIFY=1
 # MegaKDA backend: cce = libmega_kda_cce.so, obj = megakda.o (strict, no CCE fallback)

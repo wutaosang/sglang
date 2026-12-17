@@ -209,6 +209,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         *,
         host_tree: Optional[HostVerifyTree],
         barrier: Optional[Callable[[], Dict[Req, List[int]]]],
+        fuse_npu_argmax: bool = False,
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The logits and sampling info for the worker's accept: the stages'
         output when a stage edits the logits, else the model's logits (possibly
@@ -237,8 +238,34 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
+            logits = logits_output.gather_vocab_shard()
+            if (
+                fuse_npu_argmax
+                and grammar_mask is not None
+                and facts.all_greedy
+                and not batch.return_logprob
+                and self.watermark is None
+                and not facts.watermark
+                and not facts.penalties
+                and not facts.logit_bias
+                and not facts.custom_logit_processor
+                and not facts.sanitize
+                and sampling_info.sampling_mask_batch_indices is None
+            ):
+                from sglang.kernels.ops.speculative.npu_masked_argmax import (
+                    can_fuse,
+                    masked_argmax,
+                )
+
+                if can_fuse(logits, grammar_mask):
+                    # The only remaining consumer is EAGLE's greedy reduction.
+                    # Keep the result local to this step, including under overlap.
+                    ids = masked_argmax(logits, grammar_mask.vocab_mask)
+                    return logits, dataclasses.replace(
+                        sampling_info, verify_greedy_ids=ids
+                    )
             logits, sampling_info = self._run_stages(
-                logits_output.gather_vocab_shard(),
+                logits,
                 grammar_mask=grammar_mask,
                 uncommitted_output_ids=uncommitted_output_ids,
             )
