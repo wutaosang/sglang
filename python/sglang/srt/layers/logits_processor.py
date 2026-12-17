@@ -577,6 +577,27 @@ class LogitsProcessor(nn.Module):
         self.use_fp32_lm_head_output = getattr(
             config, "enable_lm_head_output_fp32", False
         )
+        self._npu_bf16_lm_head_gemm = None
+        if (
+            _is_npu
+            and envs.SGLANG_NPU_GLM_BF16_LM_HEAD.get()
+            and getattr(config, "model_type", None)
+            in ("glm5_next_text", "glm_csa_text", "glm5_next", "glm_csa")
+        ):
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if is_npu_arch35():
+                try:
+                    import deep_gemm
+                except ImportError:
+                    logger.warning("DeepGEMM-Ascend unavailable for GLM lm_head")
+                else:
+                    gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
+                    if callable(gemm):
+                        self._npu_bf16_lm_head_gemm = gemm
+                        logger.info("DeepGEMM-Ascend enabled for compatible GLM lm_head")
+                    else:
+                        logger.warning("DeepGEMM-Ascend has no bf16_gemm_nt for GLM lm_head")
         if self.use_attn_tp_group:
             self.attn_tp_size = get_parallel().attn_tp_size
             self.do_tensor_parallel_all_gather = (
@@ -1564,11 +1585,29 @@ class LogitsProcessor(nn.Module):
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
-                lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
-                    logits = torch.matmul(lhs, lm_head.weight.T, out=out)
+                use_npu_gemm = False
+                if self._npu_bf16_lm_head_gemm is not None:
+                    from sglang.kernels.ops.gemm.npu_deep_gemm import (
+                        can_use_npu_bf16_lm_head,
+                        npu_bf16_lm_head,
+                    )
+
+                    use_npu_gemm = can_use_npu_bf16_lm_head(
+                        hidden_states, lm_head.weight
+                    )
+                if use_npu_gemm:
+                    logits = npu_bf16_lm_head(
+                        hidden_states,
+                        lm_head.weight,
+                        self._npu_bf16_lm_head_gemm,
+                        out=out,
+                    )
                 else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
+                    lhs = hidden_states.to(lm_head.weight.dtype)
+                    if out is not None and out.dtype == lm_head.weight.dtype:
+                        logits = torch.matmul(lhs, lm_head.weight.T, out=out)
+                    else:
+                        logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models

@@ -1380,6 +1380,7 @@ class Envs:
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
+    SGLANG_GLM_CSA_INDEXER_DUAL_STREAM = EnvBool(True)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps
     # supported 128x128 FP32-scale checkpoints on native block-FP8 GEMMs.
@@ -1398,6 +1399,11 @@ class Envs:
     # Give the LM head its own TP communication group of this width instead of
     # reusing the model TP group. 1 disables it (the LM head follows tp_group).
     SGLANG_LM_HEAD_TP = EnvInt(1)
+    # Use DeepGEMM-Ascend for compatible GLM BF16 vocabulary projections.
+    # Set to 0 to restore the original matmul.
+    SGLANG_NPU_GLM_BF16_LM_HEAD = EnvBool(True)
+    # Route compatible GLM-CSA indexer projections through DeepGEMM-Ascend.
+    SGLANG_NPU_GLM_BF16_INDEXER = EnvBool(True)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
