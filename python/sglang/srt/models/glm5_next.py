@@ -1214,7 +1214,13 @@ class Glm5NextDecoderLayer(nn.Module):
         if out_norm is None:
             return None
         hc_mult = self.config.hc_mult
-        norm_weight = out_norm.weight.data
+        # The kernel reads the FFN-input norm gamma as fp32; the module stores it
+        # in the checkpoint dtype. ``_prepare_mhc_norm_weight_fp32`` caches the
+        # cast copy at load so the boundary does not convert the 7168-element
+        # weight on every launch.
+        norm_weight = getattr(out_norm, "_mhc_norm_weight_fp32", None)
+        if norm_weight is None:
+            norm_weight = out_norm.weight.data.float()
         norm_eps = out_norm.variance_epsilon
         limit = getattr(self.config, "layer_soft_clamp_limit", None)
         try:
@@ -2635,6 +2641,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
             self._prepare_ffn_fn_bf16_split()
+            self._prepare_mhc_norm_weight_fp32()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2659,6 +2666,38 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if not is_nextn:
             self._prepare_fused_decode_layers()
             self._prepare_ffn_fn_bf16_split()
+            self._prepare_mhc_norm_weight_fp32()
+
+    def _prepare_mhc_norm_weight_fp32(self) -> None:
+        """Cache each deferred-boundary layer's attention-input norm gamma in fp32.
+
+        ``mhc_post_pre_full`` reads ``rmsnorm_weight`` as fp32, but the norm
+        module holds it in the checkpoint dtype, so the boundary used to cast
+        the 7168-element weight on every launch. Weights are static across
+        decode steps, so one cast at load (after which the boundary passes the
+        cache) removes a Cast per layer per step. The cache is invalidated here
+        too, so a weight reload rebuilds it.
+        """
+        if self.model is None:
+            return
+        for layer in self.model.layers:
+            # ``hc_attn_post_pre`` is the attention stage's read, so the norm it
+            # applies is the layer's input norm (``CsaInputNorm`` on CSA layers).
+            norm = getattr(layer, "input_layernorm", None)
+            if norm is None or isinstance(layer, PPMissingLayer):
+                continue
+            norm._mhc_norm_weight_fp32 = None
+            if not getattr(layer, "_mhc_attn_read_fused", False):
+                continue
+            weight = norm.weight
+            if weight is None or weight.dtype == torch.float32:
+                norm._mhc_norm_weight_fp32 = weight.detach()
+                continue
+            # Match the boundary's fallback: cache a plain fp32 copy, and skip a
+            # non-finite weight so the per-call cast path stays the safe default.
+            if not torch.isfinite(weight).all():
+                continue
+            norm._mhc_norm_weight_fp32 = weight.detach().float().contiguous()
 
     def _prepare_ffn_fn_bf16_split(self) -> None:
         """Pre-split each mixed mHC/iHC layer's ``hc_ffn_fn`` for the mix_a boundary.

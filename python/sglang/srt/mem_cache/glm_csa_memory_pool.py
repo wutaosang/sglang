@@ -490,19 +490,19 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # past the rows.
             raw_row_width = self.csa_head_dim
             raw_dtype = torch.bfloat16
-            # Per layer: each CSA layer has its own ``wkv`` raw projection.
-            # ``empty`` (not ``zeros``): under graph capture a memset would be
-            # recorded and wipe the compressor's ring output on every replay.
-            # The compressor writes every row the SFA can reach; unreachable
-            # lanes (an invalid ``raw_idx``) are skipped by the operator.
-            self.csa_raw_kv_ring = [
-                torch.zeros(
-                    (self.csa_num_request_slots, self.csa_ring_size, raw_row_width),
-                    dtype=raw_dtype,
-                    device=device,
-                )
-                for _ in range(num_layers)
-            ]
+            # Keep the compressor's per-layer views but gather all layers in
+            # one operation when taking a speculative verify snapshot.
+            self._raw_batch_rings = torch.zeros(
+                (
+                    num_layers,
+                    self.csa_num_request_slots,
+                    self.csa_ring_size,
+                    raw_row_width,
+                ),
+                dtype=raw_dtype,
+                device=device,
+            )
+            self.csa_raw_kv_ring = list(self._raw_batch_rings.unbind(0))
             # Compressed rows are addressed by the block index
             # ``block_end_slot // ratio``; one row per ``ratio`` tokens.  One
             # extra row is the dummy target for masked scatter writes, and the
@@ -1109,79 +1109,51 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     # target-verify ring snapshots
     # ------------------------------------------------------------------
 
+    def _verify_ring_views(self):
+        # Flatten only the bank and ring axes. The two raw copies have
+        # different bank orders and both must survive a rejected draft.
+        pool = self.csa_ring_pool
+        return (
+            pool.state.flatten(1, 2),
+            pool.idx_state.flatten(1, 2),
+            self._raw_batch_rings.flatten(1, 2),
+            pool.raw_state.flatten(1, 2),
+        )
+
     def snapshot_verify_rings(
         self, state_loc: torch.Tensor, raw_loc: torch.Tensor
     ) -> None:
-        """Save the ring rows a verify forward is about to overwrite.
-
-        ``state_loc`` addresses the per-request ``csa_state`` ring and
-        ``raw_loc`` the batch-indexed ``raw_kv_ring``; both are flat ``[N]``.
-        The rows are kept per layer (each layer owns its own rings) together
-        with the addresses, so a commit can restore exactly the rows the
-        accepted draft tokens leave behind.
-
-        The raw window is snapshotted twice: the batch view (what the next
-        decode reads) and the slot copy the compressor scatters back into after
-        the forward.  Restoring only the former would be undone by that scatter,
-        leaving a rejected draft token in the request's window.
-        """
-        state_loc = state_loc.to(torch.long)
+        """Gather all layers at once, in physical layer order, before verify."""
+        state_loc = state_loc.to(torch.long).clone()
         raw_loc = raw_loc.to(torch.long).clone()
-        ring_pool = self.csa_ring_pool
-        raw_slot_vals = None
-        if ring_pool is not None and ring_pool.raw_state is not None:
-            raw_slot_vals = [
-                ring_pool.raw_state[ring_pool.layer_map[layer_id]]
-                .reshape(-1, ring_pool.raw_width)[state_loc]
-                .clone()
-                for layer_id in self.csa_layer_ids()
-            ]
+        state, idx, raw, slot = self._verify_ring_views()
+        # index_select owns its output. Keep snapshots per forward so a
+        # later replay cannot overwrite a pending rollback on another stream.
         self._verify_snapshot = (
-            state_loc.clone(),
+            state_loc,
             raw_loc,
-            [state[state_loc].clone() for state in self.csa_state],
-            [
-                state[state_loc].clone()
-                for state in self.csa_idx_state
-            ],
-            [
-                ring.reshape(-1, ring.shape[-1])[raw_loc].clone()
-                for ring in self.csa_raw_kv_ring
-            ],
-            raw_slot_vals,
+            state.index_select(1, state_loc),
+            idx.index_select(1, state_loc),
+            raw.index_select(1, raw_loc),
+            slot.index_select(1, state_loc),
         )
 
     def restore_verify_rings(self, keep: torch.Tensor) -> None:
-        """Put the saved rows back, except the ones ``keep`` marks as accepted.
-
-        ``keep`` is a ``[N]`` bool mask over the snapshot's addresses: ``True``
-        means a draft token was accepted, so the ring keeps the row the verify
-        wrote there; ``False`` restores the pre-verify contents so a rejected
-        token leaves no trace in the window the next decode reads.
-        """
-        snapshot = getattr(self, "_verify_snapshot", None)
+        """Restore rejected rows across all layers, leaving accepted rows intact."""
+        snapshot = self._verify_snapshot
         if snapshot is None:
             return
-        state_loc, raw_loc, state_vals, idx_vals, raw_vals, raw_slot_vals = snapshot
-        restore = ~keep.to(torch.bool)
-        if not bool(restore.any()):
+        state_loc, raw_loc, *saved = snapshot
+        # A padded graph can snapshot more rows than the live accept mask.
+        sel = (~keep.to(torch.bool)).nonzero(as_tuple=True)[0]
+        if sel.numel() == 0:
             return
-        sel = restore.nonzero(as_tuple=True)[0]
-        for state, vals in zip(self.csa_state, state_vals):
-            state[state_loc[sel]] = vals[sel]
-        for state, vals in zip(self.csa_idx_state, idx_vals):
-            state[state_loc[sel]] = vals[sel]
-        for ring, vals in zip(self.csa_raw_kv_ring, raw_vals):
-            ring.reshape(-1, ring.shape[-1])[raw_loc[sel]] = vals[sel]
-        # The slot copy too: ``scatter_raw_kv_ring`` runs after this and would
-        # otherwise write the rejected window back into the request's slot.
-        ring_pool = self.csa_ring_pool
-        if raw_slot_vals is not None and ring_pool is not None:
-            for layer_id, vals in zip(self.csa_layer_ids(), raw_slot_vals):
-                raw = ring_pool.raw_state[ring_pool.layer_map[layer_id]].reshape(
-                    -1, ring_pool.raw_width
-                )
-                raw[state_loc[sel]] = vals[sel]
+        slots = state_loc.index_select(0, sel)
+        batch = raw_loc.index_select(0, sel)
+        for dest, values, rows in zip(
+            self._verify_ring_views(), saved, (slots, slots, batch, slots)
+        ):
+            dest.index_copy_(1, rows, values.index_select(1, sel))
 
     def clear_verify_snapshot(self) -> None:
         self._verify_snapshot = None

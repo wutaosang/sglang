@@ -1136,8 +1136,16 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
         replayssm=replayssm is not None,
         state_dtype=cache.temporal.dtype,
     )
-    mega_hidden = scratch["mega_hidden"]
-    mega_hidden[:batch_size].copy_(dense_hidden)
+    # Dense verify with no padded rows: the input already is the exact
+    # `[B, S, H]` the kernel reads, so stage into the persistent scratch only
+    # when the graph pads the batch. The kernel only reads `hidden_states` (its
+    # result goes to a separate buffer), so handing the caller's tensor over
+    # drops a TensorMove per layer per step.
+    if dense and padded_batch == batch_size:
+        mega_hidden = dense_hidden
+    else:
+        mega_hidden = scratch["mega_hidden"]
+        mega_hidden[:batch_size].copy_(dense_hidden)
     batch_rows = scratch["batch_rows"][:batch_size]
     # Nothing is clamped, filled or selected here any more. The kernel guards
     # every pool slot itself (`is_valid_pool_slot`, v5.9), and it derives which
@@ -1365,6 +1373,9 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
         padded = real.new_zeros((num_dense_tokens + 1, hidden_size))
         padded[:num_dense_tokens].copy_(real)
         real = padded.index_select(0, dense_token_indices.long())
+
+    if dense:
+        return real.reshape(raw_hidden.shape)
     result = raw_hidden.new_zeros(raw_hidden.shape)
     result[:tokens].copy_(real)
     return result
