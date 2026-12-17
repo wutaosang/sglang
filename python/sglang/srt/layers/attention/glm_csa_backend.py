@@ -68,6 +68,13 @@ from sglang.kernels.ops.attention.csa import glm_csa_compressor_tilelang as _til
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
+
+try:
+    from sglang.kernels.ops.attention.page_table import (
+        gather_rows_at as _gather_rows_at,
+    )
+except Exception:  # pragma: no cover - non-Triton platforms fall back
+    _gather_rows_at = None
 from types import SimpleNamespace
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils.device import (
@@ -650,12 +657,17 @@ class GlmCsaMetadata:
             self.comp_slots = torch.empty(
                 bs, self.max_nblk, dtype=torch.int64, device=device
             )
-        self.comp_slots.copy_(
-            req_to_token[
-                self.reqs[:, None].expand(bs, self.max_nblk),
-                self.block_end.clamp(min=0, max=req_to_token.shape[1] - 1),
-            ]
-        )
+        block_end = self.block_end.clamp(min=0, max=req_to_token.shape[1] - 1)
+        if _gather_rows_at is not None:
+            # Same gather, without materialising the [bs, max_nblk] index copy.
+            _gather_rows_at(req_to_token, self.reqs, block_end, self.comp_slots)
+        else:
+            self.comp_slots.copy_(
+                req_to_token[
+                    self.reqs[:, None].expand(bs, self.max_nblk),
+                    block_end,
+                ]
+            )
         # block_table: pool maps comp_slots to page indices [B, P].
         # Address stability: when the verification metadata is built outside
         # the captured graph (builds_verify_metadata_out_graph), these tables

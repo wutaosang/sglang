@@ -38,6 +38,13 @@ from typing import Any, Optional
 
 import torch
 
+try:
+    from sglang.kernels.ops.attention.page_table import (
+        div_stride_to_int32 as _div_stride_to_int32,
+    )
+except Exception:  # pragma: no cover - non-Triton platforms fall back
+    _div_stride_to_int32 = None
+
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -731,6 +738,26 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # is skipped.  ``check_align`` is a host-sync debug guard: it reads the
         # device ``any()`` result, which stalls the queue, so it is opt-in via
         # ``SGLANG_GLM_CSA_CHECK_ALIGN=1`` rather than on every eager forward.
+        if (
+            block_ids is None
+            and _div_stride_to_int32 is not None
+            and block_slots.dim() == 2
+            and not check_align
+        ):
+            # ``(slots // ratio)[..., ::k] // k`` == ``slots[..., ::k] // (ratio*k)``
+            # for positive ints; one narrow pass skips the two full-width int64
+            # divisions and their intermediates (the block axis is the pool's
+            # max_nblk, hundreds of thousands of columns wide).
+            k = self.indexer_block_size()
+            n_out = (block_slots.shape[1] + k - 1) // k
+            page = torch.empty(
+                (block_slots.shape[0], n_out),
+                dtype=torch.int32,
+                device=block_slots.device,
+            )
+            return _div_stride_to_int32(
+                block_slots, page, k, self.csa_ratio * k
+            )
         block = block_ids if block_ids is not None else block_slots // self.csa_ratio
         if self.csa_indexer_p128:
             # MXFP8 132B-row: one key page is ``indexer_block_size()``
@@ -791,6 +818,17 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         ``comp_idx`` indexes this table, so it must map a request-relative
         block index to the pool row the operator reads.
         """
+        if (
+            self.csa_dcp_size == 1
+            and _div_stride_to_int32 is not None
+            and block_slots.dim() == 2
+        ):
+            out = torch.empty(
+                block_slots.shape,
+                dtype=torch.int32,
+                device=block_slots.device,
+            )
+            return _div_stride_to_int32(block_slots, out, 1, self.csa_ratio)
         block = (block_slots // self.csa_ratio).to(torch.int64)
         if self.csa_dcp_size == 1:
             return block.to(torch.int32)
