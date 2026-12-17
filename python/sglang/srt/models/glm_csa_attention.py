@@ -26,6 +26,7 @@ import torch
 from torch import nn
 
 from sglang.srt.distributed.utils import divide
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -49,6 +50,28 @@ from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
+_INDEXER_SIDE_STREAMS: dict = {}
+
+
+def _indexer_side_stream():
+    import torch_npu
+
+    dev = torch.npu.current_device()
+    stream = _INDEXER_SIDE_STREAMS.get(dev)
+    if stream is None:
+        stream = torch.npu.Stream()
+        _INDEXER_SIDE_STREAMS[dev] = stream
+    return stream
+
+def _is_npu_stream_capturing() -> None:
+    try:
+        npu = getattr(torch, "npu", None)
+        check = getattr(npu, "is_current_stream_capturing", None)
+        if check is None:
+            return False
+        return  bool(check())
+    except Exception:
+        return False
 
 def _rms_unit_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     """Pre-compressor RMS unit norm.
@@ -308,6 +331,8 @@ class GlmCsaIndexer(nn.Module):
         self.softmax_scale = self.head_dim**-0.5
         self._use_npu_indexer: Optional[bool] = None
         self._use_indexer_opentile: Optional[bool] = None
+        if envs.SGLANG_GLM_CSA_INDEXER_DUAL_STREAM.get():
+            _indexer_side_stream()
 
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
@@ -448,6 +473,12 @@ class GlmCsaIndexer(nn.Module):
         weights, _ = self.weights_proj(x)
         weight_scale = self.softmax_scale * self.n_heads**-0.5
         weights = weights.to(torch.bfloat16)
+        q_fp8, q_scale = self._quantize_q(q, x)
+        return q_fp8, q_scale, weights, weight_scale
+
+    def _quantize_q(
+            self, q: torch.Tensor, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
 
         # Step 1: MX-quantize the query rows to e4m3 and the operator's
         # row-major uint8 scale codes.  Done inline (one ``dynamic_mx_quant``
@@ -473,7 +504,30 @@ class GlmCsaIndexer(nn.Module):
         # -- no ``[2, N]`` plane transpose, no extra copy.
         q_scale = scale.reshape(rows.shape[0], -1).contiguous()
         q_fp8 = q_fp8_flat.view(x.shape[0], self.n_heads, dim)
-        return q_fp8, q_scale, weights, weight_scale
+        return q_fp8, q_scale
+
+    def _projections_mxfp8_dual(
+            self,
+            x: torch.Tensor,
+            qr: torch.Tensor,
+            visible: torch.Tensor,
+            num_block_wide: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+        cur = torch.npu.current_stream()
+        side = _indexer_side_stream()
+        side.wait_stream(cur)
+        with torch.npu.stream(side):
+            weights, _ = self.weights_proj(x)
+            weights = weights.to(torch.bfloat16)
+            if num_block_wide > 0:
+                visible = visible.clamp(max=num_block_wide)
+
+        q, _ = self.wq_b(qr)
+        q = q.view(x.shape[0], self.n_heads, self.head_dim)
+        q_fp8, q_scale = self._quantize_q(q, x)
+        weight_scale = self.softmax_scale * self.n_heads ** -0.5
+        cur.wait_stream(side)
+        return q_fp8, q_scale, weights, visible, weight_scale
 
     @staticmethod
     def _pad_topk(topk_idx: torch.Tensor, width: int) -> torch.Tensor:
@@ -843,9 +897,21 @@ class GlmCsaIndexer(nn.Module):
         # ``clamp`` (out-of-place) is used, not ``clamp_``: ``visible`` may be a
         # shared ``meta.indexer_key_lens`` view the caller reuses (clamping it in
         # place would corrupt the bf16 indexer path that shares the buffer).
-        if num_blocks_wide > 0:
-            visible = visible.clamp(max=num_blocks_wide)
-        q_fp8, q_scale, weights, weight_scale = self._projections_mxfp8(x, qr)
+        if (
+            envs.SGLANG_GLM_CSA_INDEXER_DUAL_STREAM.get()
+            and _is_npu_stream_capturing()
+        ):
+            (
+                q_fp8,
+                q_scale,
+                weights,
+                visible,
+                weight_scale,
+            ) = self._projections_mxfp8_dual(x, qr, visible, num_blocks_wide)
+        else:
+            if num_blocks_wide > 0:
+                visible = visible.clamp(max=num_blocks_wide)
+            q_fp8, q_scale, weights, weight_scale = self._projections_mxfp8(x, qr)
         topk = min(self.index_topk, num_blocks_wide)
         # v4: ``score_paged``/``deep_select.topk`` read the preallocated
         # continuous buffer zero-copy.  When the caller does not hand one over
