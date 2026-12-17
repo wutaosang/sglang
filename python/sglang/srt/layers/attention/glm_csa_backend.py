@@ -292,6 +292,13 @@ class GlmCsaMetadata:
         self.raw_width = raw_width
         self.ratio = ratio
         self.is_prefill = is_prefill
+        self._fused_metadata = (
+            not is_prefill
+            and self.T == bs * dn > 0
+            and torch.device(device).type == "npu"
+            and os.getenv("SGLANG_GLM_CSA_FUSED_METADATA", "1") == "1"
+            and _compressor_impl() == "tilelang"
+        )
         self.is_extend = False
         # compressor metadata
         self.seq_lens = torch.empty(bs, dtype=torch.int32, device=device)
@@ -623,28 +630,18 @@ class GlmCsaMetadata:
             base_start = self.seq_lens - 1
         self.start_pos.copy_(base_start)
         self.start_pos.masked_fill_(self.seq_lens == 0, -1)
-        # query-row expansion of per-request ids
-        self.reqs_q.copy_(
-            self.reqs[:, None].expand(bs, dn).reshape(T)
-        )
-        # MXFP8 MQA request index: fixed-dn layout, one entry per query row, a
-        # running request id over the ghost-dropped requests.  Uses the
-        # ghost-cleaned token count computed just below (a ghost contributes
-        # zero rows), so real rows stay densely indexed.  Filled after
-        # ``seqused_clean`` (see the ``row_request`` block below).
-        # Lazily allocate the (layer-independent) raw-window address buffers on
-        # the first forward.  ``raw_loc`` is the absolute bank-relative address
-        # of the fp32 ``csa_state`` row (``req * ring + pos % ring``); the SFA
-        # ``raw_idx`` is rebuilt below as the *relative* ring offset.
-        if self.reqs_q_full is None:
-            self.reqs_q_full = torch.empty(
-                T, self.raw_width, dtype=self.reqs_q.dtype, device=device
-            )
-            self.raw_loc = torch.empty(
-                T, self.raw_width, dtype=torch.int64, device=device
-            )
-            self._ring_size = pool.csa_ring_size
-        self.reqs_q_full.copy_(self.reqs_q[:, None].expand(T, self.raw_width))
+        self._ring_size = pool.csa_ring_size
+        if not self._fused_metadata:
+            # Only the reference path materializes absolute raw addresses.
+            self.reqs_q.copy_(self.reqs[:, None].expand(bs, dn).reshape(T))
+            if self.reqs_q_full is None:
+                self.reqs_q_full = torch.empty(
+                    T, self.raw_width, dtype=self.reqs_q.dtype, device=device
+                )
+                self.raw_loc = torch.empty(
+                    T, self.raw_width, dtype=torch.int64, device=device
+                )
+            self.reqs_q_full.copy_(self.reqs_q[:, None].expand(T, self.raw_width))
         # compressed blocks: batched paged gather [B, max_nblk]
         if self.comp_slots is None:
             self.comp_slots = torch.empty(
@@ -698,6 +695,16 @@ class GlmCsaMetadata:
             self.csa_block_table_q = csa_block_table_q
         else:
             self.csa_block_table_q.copy_(csa_block_table_q)
+        if self._fused_metadata:
+            from .glm_csa_metadata_kernels import prepare_compressor
+
+            # TileLang consumes block ids/counts directly. Only compressor_v2
+            # needs the packed row prefix sum and scatter map below.
+            prepare_compressor(self, req_to_token, ratio, raw_bs)
+            self.compress_start_pos_t = self.start_pos_clean
+            self.compress_starts = self.compress_lengths = self.compress_real_tokens = None
+            return
+
         # ghost mask (per query row)
         self.ghost.copy_(
             (self.seq_lens == 0)[:, None].expand(bs, dn).reshape(T, 1)
@@ -857,6 +864,11 @@ class GlmCsaMetadata:
         if getattr(self, "_ring_size", None) is None:
             self._ring_size = pool.csa_ring_size
         # raw window (per query row)
+        if self._fused_metadata:
+            from .glm_csa_metadata_kernels import update_raw_window
+
+            update_raw_window(self, positions, ratio)
+            return
         b_visible = (positions + 1) // ratio               # [T]
         self.raw_start.copy_((ratio * (b_visible - 1)).to(torch.int32))
         self.raw_start.masked_fill_(b_visible <= 0, 0)
@@ -2755,7 +2767,7 @@ class GlmCsaAttnBackend:
         and writes ``comp_flat[slot]``, so passing ``slot = block_id`` writes
         ``csa_comp_kv[block_id]`` -- the same row the fused branch's
         ``_scatter_comp`` targets.  The block ids are ``block_end_slot // ratio``
-        (``comp_meta.comp_slots_new`` on the graph path, or the block-end gather
+        (stored in ``comp_meta.comp_block_ids`` on the graph path, or gathered
         inline otherwise), which is exactly ``_row_to_slot``'s ``blk``; ghost
         requests close no block so they contribute nothing.
 
