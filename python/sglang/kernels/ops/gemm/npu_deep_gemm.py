@@ -3,8 +3,8 @@
 import torch
 
 
-def can_use_npu_bf16_lm_head(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    """Check the NT layout and dimensions used by the Ascend LM head kernel."""
+def can_use_npu_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Check the NT layout and dimensions used by the Ascend BF16 kernel."""
     return (
         x.device.type == weight.device.type == "npu"
         and x.device == weight.device
@@ -17,10 +17,10 @@ def can_use_npu_bf16_lm_head(x: torch.Tensor, weight: torch.Tensor) -> bool:
     )
 
 
-def npu_bf16_lm_head(x, weight, gemm, *, out=None, output_dtype=torch.bfloat16):
+def npu_bf16_gemm(x, weight, gemm, *, out=None, output_dtype=torch.bfloat16):
     """Run BF16 NT GEMM with FP32 output as in the Ascend DeepGEMM API.
 
-    Cast back for heads whose original matmul returned BF16. A caller-owned
+    Cast back for projections whose original matmul returned BF16. A caller-owned
     buffer is used only when its dtype and layout match the requested output.
     """
     shape = (x.shape[0], weight.shape[0])
@@ -42,3 +42,8 @@ def npu_bf16_lm_head(x, weight, gemm, *, out=None, output_dtype=torch.bfloat16):
         out.copy_(fp32_out)
         return out
     return fp32_out.to(output_dtype)
+
+
+# Keep the LM head entry points for existing callers.
+can_use_npu_bf16_lm_head = can_use_npu_bf16_gemm
+npu_bf16_lm_head = npu_bf16_gemm

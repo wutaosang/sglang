@@ -49,6 +49,7 @@ from sglang.kernels.ops.attention.csa import (
 from sglang.srt.layers.pre_compress_unit_norm import pre_compress_unit_norm
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
+from sglang.srt.utils.device import is_npu
 
 _INDEXER_SIDE_STREAMS: dict = {}
 
@@ -331,6 +332,19 @@ class GlmCsaIndexer(nn.Module):
         self.softmax_scale = self.head_dim**-0.5
         self._use_npu_indexer: Optional[bool] = None
         self._use_indexer_opentile: Optional[bool] = None
+        self._npu_bf16_indexer_gemm = None
+        if is_npu() and envs.SGLANG_NPU_GLM_BF16_INDEXER.get():
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if is_npu_arch35():
+                try:
+                    import deep_gemm
+                except ImportError:
+                    pass
+                else:
+                    gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
+                    if callable(gemm):
+                        self._npu_bf16_indexer_gemm = gemm
         if envs.SGLANG_GLM_CSA_INDEXER_DUAL_STREAM.get():
             _indexer_side_stream()
 
@@ -356,6 +370,23 @@ class GlmCsaIndexer(nn.Module):
             quant_config=None,
             prefix=add_prefix("compressor", prefix),
         )
+
+    def _project_indexer_linear(self, layer, x):
+        """Use BF16 GEMM for the unquantized indexer projections when supported."""
+        if (
+            self._npu_bf16_indexer_gemm is not None
+            and type(layer) is ReplicatedLinear
+            and layer.bias is None
+        ):
+            from sglang.kernels.ops.gemm.npu_deep_gemm import (
+                can_use_npu_bf16_gemm,
+                npu_bf16_gemm,
+            )
+
+            if can_use_npu_bf16_gemm(x, layer.weight):
+                output = npu_bf16_gemm(x, layer.weight, self._npu_bf16_indexer_gemm)
+                return output, None
+        return layer(x)
 
     def use_npu_indexer(self) -> bool:
         """Whether the fused operator serves this layer (probed once)."""
@@ -418,9 +449,9 @@ class GlmCsaIndexer(nn.Module):
         requires ``query``/``key``/``weights`` to share one dtype, while the
         eager reference accumulates in fp32 for accuracy.
         """
-        q, _ = self.wq_b(qr)
+        q, _ = self._project_indexer_linear(self.wq_b, qr)
         q = q.view(x.shape[0], self.n_heads, self.head_dim)
-        weights, _ = self.weights_proj(x)
+        weights, _ = self._project_indexer_linear(self.weights_proj, x)
         weights = weights.float() * (self.softmax_scale * self.n_heads**-0.5)
         if fused:
             weights = weights.to(q.dtype)
@@ -468,9 +499,9 @@ class GlmCsaIndexer(nn.Module):
             ``dn2nz``); ``weights`` is ``[T, n_heads]`` bf16;
             ``weight_scale`` is the host FP32 ``softmax_scale * n_heads**-0.5``.
         """
-        q, _ = self.wq_b(qr)
+        q, _ = self._project_indexer_linear(self.wq_b, qr)
         q = q.view(x.shape[0], self.n_heads, self.head_dim)
-        weights, _ = self.weights_proj(x)
+        weights, _ = self._project_indexer_linear(self.weights_proj, x)
         weight_scale = self.softmax_scale * self.n_heads**-0.5
         weights = weights.to(torch.bfloat16)
         q_fp8, q_scale = self._quantize_q(q, x)
@@ -517,12 +548,12 @@ class GlmCsaIndexer(nn.Module):
         side = _indexer_side_stream()
         side.wait_stream(cur)
         with torch.npu.stream(side):
-            weights, _ = self.weights_proj(x)
+            weights, _ = self._project_indexer_linear(self.weights_proj, x)
             weights = weights.to(torch.bfloat16)
             if num_block_wide > 0:
                 visible = visible.clamp(max=num_block_wide)
 
-        q, _ = self.wq_b(qr)
+        q, _ = self._project_indexer_linear(self.wq_b, qr)
         q = q.view(x.shape[0], self.n_heads, self.head_dim)
         q_fp8, q_scale = self._quantize_q(q, x)
         weight_scale = self.softmax_scale * self.n_heads ** -0.5
