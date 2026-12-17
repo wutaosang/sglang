@@ -360,10 +360,10 @@ def _restore_wq_b(attn_module) -> None:
 def prepare_q_prolog_weights(model) -> None:
     """Post-load pass: pack every GlmCsaAttention wq_b to NZ; optionally free it.
 
-    Runs from the model's ``post_load_weights`` -- after the checkpoint is in place and
-    before sglang sizes the KV cache (``get_available_gpu_memory`` empties the allocator
-    cache), so a freed original becomes KV capacity instead of a dead block. When the
-    kernel is unavailable nothing is touched and no extra HBM is used.
+    Runs from the loader's ``post_quant_load_weights`` hook -- after the checkpoint is in
+    place and before sglang sizes the KV cache (``get_available_gpu_memory`` empties the
+    allocator cache), so a freed original becomes KV capacity instead of a dead block.
+    When the kernel is unavailable nothing is touched and no extra HBM is used.
     """
     if not _nz_weight_enabled() or not _op_supports_nz_weight():
         return
