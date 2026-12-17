@@ -261,10 +261,13 @@ class FusedWaWoProj:
         y = torch.empty(
             (t, args["hidden"]), dtype=torch.bfloat16, device=x3d.device
         )
-        api = _load_v41f()
-        if api is None:
-            return None
-        api(x=x3d, wv_weight=args["wv_weight"], o_weight=args["o_weight"], y=y)
+        # api = _load_v41f()
+        # if api is None:
+        #     return None
+        # api(x=x3d, wv_weight=args["wv_weight"], o_weight=args["o_weight"], y=y)
+        from sglang.kernels.ops.attention.csa.wv_o_proj import v41f_wv_o_proj
+        v41f_wv_o_proj(x=x3d, wv_weight=args["wv_weight"], o_weight=args["o_weight"], y=y)
+
         return y
 
 
