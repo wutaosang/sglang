@@ -1399,6 +1399,9 @@ class Envs:
     # Give the LM head its own TP communication group of this width instead of
     # reusing the model TP group. 1 disables it (the LM head follows tp_group).
     SGLANG_LM_HEAD_TP = EnvInt(1)
+    # Use DeepGEMM-Ascend for compatible GLM BF16 vocabulary projections.
+    # Set to 0 to restore the original matmul.
+    SGLANG_NPU_GLM_BF16_LM_HEAD = EnvBool(True)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
