@@ -723,6 +723,33 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 sorted(DSV41_EARLY_VERIFY_VARIANTS),
             )
 
+        # SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH: GLM-CSA builds its
+        # target-verify metadata outside the captured graph (the verify graph
+        # then reads the buffers without re-running the prep).
+        if (
+            envs.SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH.get()
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not self.model_runner.is_draft_worker
+        ):
+            # GLM-CSA is the full-attention leaf of a hybrid backend, so look
+            # through attn_backend_list instead of only the top-level backend.
+            backends = [self.attn_backend]
+            leaves = getattr(self.attn_backend, "attn_backend_list", None)
+            if leaves:
+                backends.extend(leaves)
+            enabled = False
+            for backend in backends:
+                enable = getattr(backend, "enable_verify_metadata_out_graph", None)
+                if enable is not None:
+                    enable()
+                    enabled = True
+            if not enabled:
+                logger.info(
+                    "SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH is set but the "
+                    "attention backend does not support it; leaving verify "
+                    "metadata in the graph."
+                )
+
         # --- capture --------------------------------------------------
         try:
             with model_capture_mode():

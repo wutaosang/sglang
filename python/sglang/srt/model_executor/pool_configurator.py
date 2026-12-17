@@ -464,6 +464,45 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
 
+        hf = kvc.model_config.hf_config
+        text = hf.get_text_config() if hasattr(hf, "get_text_config") else hf
+        if num_layers and (
+            getattr(hf, "model_type", None) == "glm_csa"
+            or getattr(text, "is_csa", False)
+        ):
+            from sglang.srt.mem_cache.glm_csa_memory_pool import (
+                GlmCsaTokenToKVPool,
+                _glm_csa_max_draft_width,
+                _glm_csa_ring_size,
+                indexer_block_size,
+            )
+
+            ratio = int(getattr(text, "compress_ratio", 2))
+            layers = num_layers
+            if not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle():
+                layers += int(kvc.spec_aux_config.eagle_draft_num_layers or 0)
+            slots = (get_schedule().max_mamba_cache_size or 0) + 1
+            ring_bytes = slots * GlmCsaTokenToKVPool.ring_bytes_per_slot(
+                int(text.head_dim),
+                int(text.index_head_dim),
+                _glm_csa_ring_size(ratio, 2, _glm_csa_max_draft_width()),
+                layers,
+            )
+            # Two dummy rows rounded up to the indexer page boundary.
+            try:
+                block = indexer_block_size(kvc.pool_page_size, ratio)
+            except ValueError:
+                block = 1
+            padding_bytes = max(block, 2) * ratio * self._cell_size
+            self._fixed_overhead_bytes += ring_bytes + padding_bytes
+            logger.info(
+                "GLM-CSA budget: bytes/token=%d ring_bytes=%d padding_bytes=%d slots=%d",
+                self._cell_size,
+                ring_bytes,
+                padding_bytes,
+                slots,
+            )
+
     def _compute_cell_size(
         self,
         kvc: KVCacheConfigurator,
@@ -492,6 +531,32 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         tp_size = get_parallel().attn_tp_size
         if dcp_size is None:
             dcp_size = get_parallel().attn_dcp_size
+
+        hf = model_config.hf_config
+        text = hf.get_text_config() if hasattr(hf, "get_text_config") else hf
+        if getattr(hf, "model_type", None) == "glm_csa" or getattr(
+            text, "is_csa", False
+        ):
+            from sglang.srt.mem_cache.glm_csa_memory_pool import (
+                GlmCsaTokenToKVPool,
+                LayerSplitGlmCsaTokenToKVPool,
+            )
+
+            csa_cache_layers = num_layers
+            parallel = get_parallel()
+            if parallel.enable_csa_cache_layer_split and not kvc.is_draft_worker:
+                csa_cache_layers = LayerSplitGlmCsaTokenToKVPool.max_csa_cache_layers(
+                    num_layers, parallel.attn_cp_size
+                )
+            return GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
+                head_dim=int(text.head_dim),
+                index_head_dim=int(text.index_head_dim),
+                num_layers=csa_cache_layers,
+                ratio=int(getattr(text, "compress_ratio", 2)),
+                element_size=kv_size,
+                mxfp8=self.kv_cache_dtype_str == "mxfp8",
+                dcp_size=dcp_size,
+            )
 
         if kvc.modelslim_cache_layout is not None:
             cell_size = (
@@ -551,34 +616,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     indexer_cell_size *= dcp_size
                 cell_size += indexer_cell_size
 
-            # GLM-CSA keeps its raw and compressed attention state in the same
-            # radix-addressed slot space as the full-KV pool.
-            if (
-                getattr(model_config.hf_config, "model_type", None) == "glm_csa"
-                and num_layers
-            ):
-                from sglang.srt.mem_cache.glm_csa_memory_pool import (
-                    GlmCsaTokenToKVPool,
-                    LayerSplitGlmCsaTokenToKVPool,
-                )
-
-                text_config = model_config.hf_config.get_text_config()
-                csa_cache_layers = num_layers
-                if (
-                    get_parallel().enable_csa_cache_layer_split
-                    and not kvc.is_draft_worker
-                ):
-                    csa_cache_layers = LayerSplitGlmCsaTokenToKVPool.max_csa_cache_layers(
-                        num_layers, get_parallel().attn_cp_size
-                    )
-                # GLM-CSA has no latent MLA pool to add to this estimate.
-                cell_size = GlmCsaTokenToKVPool.glm_csa_bytes_per_token(
-                    head_dim=model_config.head_dim,
-                    index_head_dim=int(text_config.index_head_dim),
-                    num_layers=csa_cache_layers,
-                    element_size=kv_size,
-                    mxfp8=self.kv_cache_dtype_str == "mxfp8",
-                )
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 

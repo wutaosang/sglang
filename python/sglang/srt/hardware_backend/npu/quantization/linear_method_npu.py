@@ -212,7 +212,16 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
 
             loader = extra_weight_attrs.get("weight_loader")
 
+            layer._mxfp8_shards = {"weight": set(), "scale": set(), "bf16": set()}
+
             def load_mxfp8(param, loaded_weight, *args, **kwargs):
+                shard = (
+                    args[0]
+                    if args
+                    else kwargs.get("loaded_shard_id", kwargs.get("shard_id"))
+                )
+                kind = "scale" if param.dtype == torch.uint8 else "weight"
+
                 # The legacy NPU linear loaders use copy_ directly. Preserve
                 # exponent codes rather than converting E8M0 values to integers.
                 if param.dtype == torch.uint8:
@@ -246,7 +255,9 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
                         # keep the stand-in out of state_dict instead.
                         object.__setattr__(layer, "_mxfp8_staging_bf16", staging)
 
-                    return loader(staging, loaded_weight, *args, **kwargs)
+                    result = loader(staging, loaded_weight, *args, **kwargs)
+                    layer._mxfp8_shards["bf16"].add(shard)
+                    return result
 
                 if loaded_weight.dtype != param.dtype:
                     raise ValueError(
@@ -254,7 +265,9 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
                         f"{loaded_weight.dtype}. Check ignored_layers and checkpoint format."
                     )
 
-                return loader(param, loaded_weight, *args, **kwargs)
+                result = loader(param, loaded_weight, *args, **kwargs)
+                layer._mxfp8_shards[kind].add(shard)
+                return result
 
             Fp8LinearMethod.create_fp8_weight_(
                 layer,
@@ -284,14 +297,39 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        shards = getattr(layer, "_mxfp8_shards", None)
+        if shards is not None and any(shards.values()):
+            if shards["bf16"] and (shards["weight"] or shards["scale"]):
+                raise ValueError("Mixed BF16 and MXFP8 shards within one fused linear")
+            for kind in ("bf16",) if shards["bf16"] else ("weight", "scale"):
+                seen = shards[kind]
+                expected = set(range(len(layer.logical_widths)))
+                if seen and seen <= {"q", "k", "v"}:
+                    expected = {"q", "k", "v"}
+                if seen != {None} and seen != expected:
+                    raise ValueError(f"Incomplete MXFP8 {kind} shards: {seen}")
+            if shards["bf16"]:
+                layer.weight = Parameter(
+                    layer._mxfp8_staging_bf16.data, requires_grad=False
+                )
+                del layer._mxfp8_staging_bf16
+                del layer.weight_scale_inv
+                del layer._mxfp8_shards
+                return
+            del layer._mxfp8_shards
         weight = layer.weight.data
         if weight.dtype == torch.float8_e4m3fn:
             # Offline (ModelSlim) path: weight is already MXFP8-quantised and
             # layer.weight_scale holds one uint8 scale per 32 input elements.
             # Pair the scales for the NPU kernel, padding an odd final count
             # (e.g. K=4304 -> 135 scales -> 136 -> 68 pairs).
-            n_dim, k_dim = layer.weight_scale.data.shape
-            scale_data = layer.weight_scale.data
+            # Native FP8 registers weight_scale_inv, ModelSlim registers weight_scale.
+            scale_data = (
+                layer.weight_scale.data
+                if hasattr(layer, "weight_scale")
+                else layer.weight_scale_inv.data
+            )
+            n_dim, k_dim = scale_data.shape
             if k_dim % 2 != 0:
                 scale_data = F.pad(scale_data, (0, 1), mode="constant", value=0)
                 k_dim += 1
@@ -303,7 +341,8 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             # weight_scale is now folded into weight_scale_inv (which keeps the
             # underlying storage alive via its view); drop the stale parameter so
             # it doesn't linger in named_parameters() / state_dict().
-            del layer.weight_scale
+            if hasattr(layer, "weight_scale"):
+                del layer.weight_scale
         else:
             # Online path: quantise FP16/BF16 weights to MXFP8 at load time.
             if weight.dtype not in (torch.float16, torch.bfloat16):
@@ -343,6 +382,11 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         x: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if layer.weight.dtype == torch.bfloat16:
+            if isinstance(x, tuple):
+                raise ValueError("BF16 projection requires unquantized activations")
+            return F.linear(x, layer.weight, bias)
+
         if isinstance(x, tuple):
             # MLAProlog supplies a [tokens, hidden] quantized query norm.
             qx, input_scale = x

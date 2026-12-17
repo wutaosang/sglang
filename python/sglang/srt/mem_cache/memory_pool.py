@@ -87,7 +87,7 @@ from sglang.srt.mem_cache.layout.token_major import (
 )
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_flags, get_memory, get_parallel, get_platform
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
@@ -1233,13 +1233,16 @@ class MambaPool:
             ):
                 if (
                     self.replayssm_request_ring
-                    or not get_exec().mamba.enable_mamba_extra_buffer
+                    or (
+                        not get_memory().disable_radix_cache
+                        and not get_exec().mamba.enable_mamba_extra_buffer
+                    )
                     or speculative_eagle_topk != 1
-                    or speculative_num_draft_tokens != 6
+                    or (speculative_num_draft_tokens or 0) < 1
                 ):
                     raise ValueError(
-                        "MegaKDA lazy replay requires extra_buffer, state-slot "
-                        "rings, topk=1 and six verify tokens"
+                        "MegaKDA lazy replay requires state-slot rings, topk=1, "
+                        "a positive verify length, and extra_buffer when radix cache is enabled"
                     )
                 # One extra sink beyond the pool's own padding slot.
                 self.megakda_lazy_pending = torch.zeros(
@@ -1455,11 +1458,31 @@ class MambaPool:
         temporal_cpu = self.mamba_cache.temporal[:, indices].to(
             "cpu", non_blocking=True
         )
-        siblings_cpu = [s.get_cpu_slots(indices) for s in self._slot_siblings]
-        current_platform.synchronize()
+        state_cpu = (conv_cpu, temporal_cpu)
+        if self.megakda_lazy_pending is not None:
+            # The temporal checkpoint may still lag the accepted tokens.
+            # PD retraction must carry the pending window to the new slot.
+            pending_cpu = self.megakda_lazy_pending[indices].to(
+                "cpu", non_blocking=True
+            )
+            rings_cpu = [
+                ring[:, indices].to("cpu", non_blocking=True)
+                for ring in self._megakda_lazy_rings()
+            ]
+            state_cpu += (pending_cpu, rings_cpu)
         if self._slot_siblings:
-            return conv_cpu, temporal_cpu, siblings_cpu
-        return conv_cpu, temporal_cpu
+            state_cpu += ([s.get_cpu_slots(indices) for s in self._slot_siblings],)
+        current_platform.synchronize()
+        return state_cpu
+
+    def _megakda_lazy_rings(self):
+        cache = self.mamba_cache
+        return (
+            cache.replayssm_rawk,
+            cache.replayssm_rawv,
+            cache.replayssm_g,
+            cache.replayssm_beta,
+        )
 
     def load_cpu_copy(self, mamba_cache_cpu, indices):
         # The trailing element exists exactly when this instance registered siblings:
@@ -1470,16 +1493,22 @@ class MambaPool:
             mamba_cache_cpu = mamba_cache_cpu[:-1]
         # Accept historical 3-tuples, but request-keyed replay scratch is not
         # restored with a physical checkpoint slot.
-        if len(mamba_cache_cpu) == 3:
-            conv_cpu, temporal_cpu, _ = mamba_cache_cpu
-        else:
-            conv_cpu, temporal_cpu = mamba_cache_cpu
+        conv_cpu, temporal_cpu = mamba_cache_cpu[:2]
         current_platform.synchronize()
         for i, conv in enumerate(self.mamba_cache.conv):
             conv[:, indices] = conv_cpu[i].to(conv.device, non_blocking=True)
         self.mamba_cache.temporal[:, indices] = temporal_cpu.to(
             self.mamba_cache.temporal.device, non_blocking=True
         )
+        if self.megakda_lazy_pending is not None:
+            pending = self.megakda_lazy_pending
+            if len(mamba_cache_cpu) == 4:
+                pending_cpu, rings_cpu = mamba_cache_cpu[2:]
+                for ring, saved in zip(self._megakda_lazy_rings(), rings_cpu):
+                    ring[:, indices] = saved.to(ring.device, non_blocking=True)
+                pending[indices] = pending_cpu.to(pending.device, non_blocking=True)
+            else:
+                pending.index_fill_(0, indices.long(), 0)
         if siblings_cpu is not None:
             for sibling, data in zip(self._slot_siblings, siblings_cpu):
                 sibling.load_cpu_slots(data, indices)

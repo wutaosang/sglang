@@ -113,6 +113,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
 from sglang.srt.models.glm_mhc_ops import (
+    dense_boundary_enabled,
     fused_boundary_enabled,
     mhc_post_pre_full,
     mhc_post_pre_full_available,
@@ -967,9 +968,15 @@ class Glm5NextDecoderLayer(nn.Module):
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         is_sparse = self._is_layer_sparse(config, layer_id, is_nextn)
+        next_layer_is_sparse = self._is_layer_sparse(
+            config, layer_id + 1, is_nextn=False
+        )
         # The FFN -> attention boundary (iHC post + full mHC pre + norm) is
-        # fused when the producer is sparse and defers its write-back to the
-        # next layer's attention read.
+        # fused when the producer defers its write-back to the next layer's
+        # attention read. Sparse producers always defer; dense producers only
+        # when SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE=1, and only into another
+        # dense layer: the dense -> sparse edge also derives TBO exit rows,
+        # which a deferred write-back cannot be combined with.
         self._mhc_fused_boundary = (
             bool(getattr(config, "mhc", False))
             and fused_boundary_enabled()
@@ -977,7 +984,7 @@ class Glm5NextDecoderLayer(nn.Module):
         )
         self._mhc_full_fused = (
             self._mhc_fused_boundary
-            and is_sparse
+            and (is_sparse or (dense_boundary_enabled() and not next_layer_is_sparse))
             and not terminal
             and mhc_post_pre_full_available()[0]
         )
@@ -2548,9 +2555,27 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     is_expert_weight = True
                     name = name.replace(weight_name, param_name)
                     name = maybe_map_fp8_block_scale_name(name)
+                    if name.endswith("_weight_scale_inv") and name not in params_dict:
+                        name = name.removesuffix("_inv")
                     if name not in params_dict:
                         continue
                     param = params_dict[name]
+                    if is_npu() and getattr(qc, "use_mxfp8", False):
+                        if param.dtype == torch.uint8 and name.endswith(
+                            "_weight_scale"
+                        ):
+                            if loaded_weight.element_size() != 1:
+                                raise ValueError(
+                                    f"Expected byte-encoded MXFP8 scale for {name}"
+                                )
+                            loaded_weight = loaded_weight.view(torch.uint8).flatten(1)
+                        elif name.endswith("_weight") and (
+                            (loaded_weight.dtype == torch.float8_e4m3fn)
+                            != (param.dtype == torch.float8_e4m3fn)
+                        ):
+                            raise ValueError(
+                                f"MXFP8 expert layout mismatch for {name}, expert {expert_id}"
+                            )
                     weight_loader = param.weight_loader
                     weight_loader(
                         param,

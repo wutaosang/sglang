@@ -38,6 +38,13 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import torch
 
+try:
+    from sglang.kernels.ops.attention.page_table import (
+        div_stride_to_int32 as _div_stride_to_int32,
+    )
+except Exception:  # pragma: no cover - non-Triton platforms fall back
+    _div_stride_to_int32 = None
+
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -224,30 +231,23 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         ratio: int = 2,
         mxfp8: bool = False,
         mx_block: int = DEFAULT_MX_BLOCK,
+        dcp_size: int = 1,
     ) -> int:
-        """Per-token compressed-block cost in bytes.
-
-        Only the block-indexed compressed KV is charged per token; the
-        per-request ring buffer for the raw state is a fixed overhead
-        (see :meth:`_csa_ring_bytes`) and is added in
-        :meth:`get_kv_size_bytes`.
-
-        Under MXFP8 the main compressed row is a packed ``uint8`` row of
-        ``head_dim + head_dim/mx_block`` bytes; the indexer key cache keeps the
-        compute dtype (bf16, 2 bytes) rather than the fp8 ``element_size``.
-        One compressed row serves ``ratio`` tokens.
-        """
-        if mxfp8:
-            main_row_bytes = mx_row_width(head_dim, mx_block)
-            idx_element_size = 2  # bf16
-        else:
-            main_row_bytes = head_dim * element_size
-            idx_element_size = element_size
-        comp_bytes = (
-            (main_row_bytes + ratio - 1) // ratio
-            + (index_head_dim + ratio - 1) // ratio * idx_element_size
+        """Bytes per local token, including the replicated DCP indexer."""
+        main = mx_row_width(head_dim, mx_block) if mxfp8 else head_dim * element_size
+        index = (
+            mx_row_width(index_head_dim, mx_block)
+            if indexer_p128_enabled()
+            else index_head_dim * (2 if mxfp8 else element_size)
         )
-        return comp_bytes * num_layers
+        return ((main + index * dcp_size) * num_layers + ratio - 1) // ratio
+
+    @staticmethod
+    def ring_bytes_per_slot(head_dim, index_head_dim, ring_size, num_layers):
+        # Two FP32 compressor banks (coff=2) and two BF16 raw windows.
+        return (
+            ring_size * num_layers * (16 * (head_dim + index_head_dim) + 4 * head_dim)
+        )
 
     def __init__(
         self,
@@ -774,6 +774,26 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # is skipped.  ``check_align`` is a host-sync debug guard: it reads the
         # device ``any()`` result, which stalls the queue, so it is opt-in via
         # ``SGLANG_GLM_CSA_CHECK_ALIGN=1`` rather than on every eager forward.
+        if (
+            block_ids is None
+            and _div_stride_to_int32 is not None
+            and block_slots.dim() == 2
+            and not check_align
+        ):
+            # ``(slots // ratio)[..., ::k] // k`` == ``slots[..., ::k] // (ratio*k)``
+            # for positive ints; one narrow pass skips the two full-width int64
+            # divisions and their intermediates (the block axis is the pool's
+            # max_nblk, hundreds of thousands of columns wide).
+            k = self.indexer_block_size()
+            n_out = (block_slots.shape[1] + k - 1) // k
+            page = torch.empty(
+                (block_slots.shape[0], n_out),
+                dtype=torch.int32,
+                device=block_slots.device,
+            )
+            return _div_stride_to_int32(
+                block_slots, page, k, self.csa_ratio * k
+            )
         block = block_ids if block_ids is not None else block_slots // self.csa_ratio
         if self.csa_indexer_p128:
             # MXFP8 132B-row: one key page is ``indexer_block_size()``
@@ -834,6 +854,17 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         ``comp_idx`` indexes this table, so it must map a request-relative
         block index to the pool row the operator reads.
         """
+        if (
+            self.csa_dcp_size == 1
+            and _div_stride_to_int32 is not None
+            and block_slots.dim() == 2
+        ):
+            out = torch.empty(
+                block_slots.shape,
+                dtype=torch.int32,
+                device=block_slots.device,
+            )
+            return _div_stride_to_int32(block_slots, out, 1, self.csa_ratio)
         block = (block_slots // self.csa_ratio).to(torch.int64)
         if self.csa_dcp_size == 1:
             return block.to(torch.int32)
@@ -1323,52 +1354,15 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     def _csa_ring_bytes(self) -> int:
         """Total bytes of the continuation rings (all layers)."""
         num_layers = len(self.full_attention_layer_id_mapping)
-        per_row_main = 2 * self.csa_coff * self.csa_head_dim * 4  # fp32
-        per_row_idx = 2 * self.csa_coff * self.csa_index_head_dim * 4
-        # The ring is a sibling of the state pool: ``size + 1`` slots (slot 0 is
-        # the pool's reserved row) x ``ring_size`` rows, with no trailing pad.
-        rows = self.csa_num_request_slots * self.csa_ring_size
-        total = rows * (per_row_main + per_row_idx) * num_layers
-        # raw_kv_ring: ``[max_batch, ring_size, row]`` per layer, ``D`` bf16
-        # (unpacked) or ``D + D/mx_block`` uint8 (MXFP8 packed).
-        raw_row_bytes = (
-            self.csa_comp_row_width
-            if self.csa_kv_mxfp8
-            else self.csa_head_dim * torch._utils._element_size(torch.bfloat16)
+        return self.csa_num_request_slots * self.ring_bytes_per_slot(
+            self.csa_head_dim, self.csa_index_head_dim, self.csa_ring_size, num_layers
         )
-        total += rows * raw_row_bytes * num_layers
-        return total
-
-    def _csa_comp_row_bytes(self) -> int:
-        """Bytes per compressed block row for the main (attention) cache."""
-        if self.csa_kv_mxfp8:
-            return self.csa_comp_row_width  # uint8 packed row
-        return self.csa_head_dim * torch._utils._element_size(self.dtype)
 
     def get_kv_size_bytes(self):
         base = super().get_kv_size_bytes()
-        element_size = torch._utils._element_size(self.dtype)
-        # Compressed blocks: block-indexed, charged per token.  The main cache
-        # is packed under MXFP8 (one uint8 row per block); the indexer key
-        # cache keeps the compute dtype (bf16 under MXFP8, else the pool
-        # dtype).  One compressed row serves ``ratio`` tokens, so charge
-        # ``ceil(row_bytes / ratio)`` per token.
-        main_row_bytes = self._csa_comp_row_bytes()
-        if self.csa_indexer_p128:
-            # Indexer rows are packed uint8 (payload|scales), 132 bytes/block.
-            idx_row_bytes = self.csa_index_row_width
-        else:
-            idx_element_size = (
-                torch._utils._element_size(torch.bfloat16)
-                if self.csa_kv_mxfp8
-                else element_size
-            )
-            idx_row_bytes = self.csa_index_head_dim * idx_element_size
-        comp_per_token = (
-            (main_row_bytes + self.csa_ratio - 1) // self.csa_ratio
-            + (idx_row_bytes + self.csa_ratio - 1) // self.csa_ratio
-        ) * self.csa_num_cache_layers
-        comp_total = comp_per_token * self.size
+        # Remote layers can share the same scratch allocation.
+        buffers = {id(buf): buf for buf in self.csa_comp_kv + self.csa_idx_comp_kv}
+        comp_total = sum(buf.nbytes for buf in buffers.values())
         ring_total = self._csa_ring_bytes()
         if not isinstance(base, tuple):
             return base + comp_total + ring_total

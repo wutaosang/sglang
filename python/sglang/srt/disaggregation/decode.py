@@ -702,7 +702,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         from sglang.srt.mem_cache.capacity import admit_preallocation
 
-        return admit_preallocation(
+        admitted = admit_preallocation(
             self.tree_cache,
             allocator,
             admission,
@@ -711,6 +711,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             full_budget_tokens=full_allocatable_tokens,
             window_budget_tokens=window_allocatable_tokens,
         )
+
+        if not admitted:
+            logger.debug(
+                "PD preallocation blocked: demand=%s full_budget=%d window_budget=%s",
+                admission,
+                full_allocatable_tokens,
+                window_allocatable_tokens,
+            )
+        return admitted
 
     def _pending_state_slots(self, req: Req) -> int:
         """State slots the preallocation takes for ``req``: its working state
@@ -1831,6 +1840,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 [decode_req.req],
                 self.tree_cache,
             ):
+                logger.debug("PD preallocation blocked by Mamba state capacity")
                 break
 
             if hisparse_req_budget <= 0:

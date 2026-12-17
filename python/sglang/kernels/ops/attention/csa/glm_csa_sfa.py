@@ -31,7 +31,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Union
 
 import torch
 
@@ -476,11 +476,11 @@ def _cat_pad(tensors: Sequence[torch.Tensor], width: int, device) -> torch.Tenso
 def run_sfa(
     *,
     q: torch.Tensor,
-    raw_windows: Sequence[torch.Tensor],
+    raw_windows: Union[torch.Tensor, Sequence[torch.Tensor]],
     comp_cache: torch.Tensor,
     block_tables: Sequence[torch.Tensor],
-    raw_indices: Sequence[torch.Tensor],
-    comp_indices: Sequence[torch.Tensor],
+    raw_indices: Union[torch.Tensor, Sequence[torch.Tensor]],
+    comp_indices: Union[torch.Tensor, Sequence[torch.Tensor]],
     lens: Sequence[int],
     softmax_scale: float,
     attn_sink: torch.Tensor,
@@ -496,11 +496,10 @@ def run_sfa(
     """Run the SFA operator over one batch.
 
     ``q``:             ``[T, H, D]`` bf16, already normed and RoPE-free.
-    ``raw_windows``:   one ``[slab, D]`` tensor per request: the raw window that
-                       request's ``raw_idx`` indexes into.  GLM-CSA passes the
-                       same flat slab to every request (decode: the ring;
-                       prefill: ``[chunk ; ring]``), so it is copied into each
-                       batch row unchanged; all slabs must share one height.
+    ``raw_windows``:   either a pre-padded ``[batch, slab_rows, D]`` 3-D tensor
+                       (prefill path -- used directly, no copy) or a sequence of
+                       per-request ``[slab_i, D]`` 2-D tensors (decode / verify
+                       -- padded into a ``[batch, slab_rows, D]`` buffer).
     ``comp_cache``:    ``[num_blocks, 1, 1, D]`` bf16, or ``[.., D + D/mx_block]``
                        ``uint8`` when ``--kv-cache-dtype mxfp8`` -- the pool's
                        ``comp_cache_view`` passed through unchanged.
@@ -582,55 +581,85 @@ def run_sfa(
     batch = len(lens)
     if batch == 0:
         return q.new_zeros(q.shape)
+    # When the pre-built tensors are given (``raw_idx_t`` / ``blk_table_t`` /
+    # ``lens_t``), the per-request lists are ignored, so skip the length check.
     if not (
-        len(raw_windows) == len(block_tables) == len(raw_indices)
-        == len(comp_indices) == batch
+        raw_idx_t is not None
+        and blk_table_t is not None
+        and lens_t is not None
     ):
-        raise ValueError("SFA per-request inputs must all have one entry per request")
+        _nw = (
+            raw_windows.shape[0]
+            if isinstance(raw_windows, torch.Tensor)
+            else len(raw_windows)
+        )
+        _bt = (
+            block_tables.shape[0]
+            if isinstance(block_tables, torch.Tensor)
+            else len(block_tables)
+        )
+        _ri = (
+            raw_indices.shape[0]
+            if isinstance(raw_indices, torch.Tensor)
+            else len(raw_indices)
+        )
+        _ci = (
+            comp_indices.shape[0]
+            if isinstance(comp_indices, torch.Tensor)
+            else len(comp_indices)
+        )
+        if not (_nw == _bt == _ri == _ci == batch):
+            raise ValueError(
+                "SFA per-request inputs must all have one entry per request"
+            )
 
     head_dim = q.shape[2]
-    # ``raw_windows`` may hand in, per request, either that request's own window
-    # (prefill's per-request chunk) or the *same* flat slab shared by all
-    # requests (the ring / ``[chunk ; ring]`` buffer), in which case ``raw_idx``
-    # already holds global rows into that slab.  Either way the operator wants a
-    # padded ``[batch, slab_rows, row]`` tensor, so we copy each request's slab
-    # into its row (equal slabs land identical, which is exactly right).
-    slab_rows = max((t.shape[0] for t in raw_windows), default=0)
-    slab_rows = max(slab_rows, 1)
-    # The raw window is always bf16 ``head_dim`` rows: neither the compressor
-    # ring nor the SFA pack it, even when the compressed *cache* is MXFP8.
-    raw_row_dtype = torch.bfloat16
-    raw_row_width = head_dim
-    # Reuse the caller's per-forward scratch buffers when given: the batch /
-    # window shape is layer independent, so every CSA layer would otherwise
-    # allocate and zero the same two tensors again.  Padding rows are never
-    # read (the indices point only at valid rows), but they are zeroed so a
-    # stale row can never leak into a later forward.
-    raw_shape = (batch, slab_rows, raw_row_width)
-    if bufs is not None:
-        raw_key = ("raw", raw_shape, raw_row_dtype)
-        raw_window = bufs.get(raw_key)
-        if raw_window is None:
+    # ``raw_windows`` arrives in one of two forms:
+    #   * a pre-padded ``[batch, slab_rows, D]`` 3-D tensor (prefill path from
+    #     ``_prefill_raw_slab``) -- use it directly, no alloc / copy;
+    #   * a sequence of per-request ``[slab_i, D]`` 2-D tensors (decode / verify
+    #     ring slabs) -- pad into a ``[batch, slab_rows, D]`` buffer below.
+    # The operator always consumes the padded 3-D layout, so the pre-padded
+    # form skips a redundant allocation + per-request copy.
+    if isinstance(raw_windows, torch.Tensor) and raw_windows.ndim == 3:
+        raw_window = raw_windows
+    else:
+        slab_rows = max((t.shape[0] for t in raw_windows), default=0)
+        slab_rows = max(slab_rows, 1)
+        # The raw window is always bf16 ``head_dim`` rows: neither the compressor
+        # ring nor the SFA pack it, even when the compressed *cache* is MXFP8.
+        raw_row_dtype = torch.bfloat16
+        raw_row_width = head_dim
+        # Reuse the caller's per-forward scratch buffers when given: the batch /
+        # window shape is layer independent, so every CSA layer would otherwise
+        # allocate and zero the same two tensors again.  Padding rows are never
+        # read (the indices point only at valid rows), but they are zeroed so a
+        # stale row can never leak into a later forward.
+        raw_shape = (batch, slab_rows, raw_row_width)
+        if bufs is not None:
+            raw_key = ("raw", raw_shape, raw_row_dtype)
+            raw_window = bufs.get(raw_key)
+            if raw_window is None:
+                raw_window = torch.zeros(
+                    raw_shape, dtype=raw_row_dtype, device=device
+                )
+                bufs[raw_key] = raw_window
+            else:
+                raw_window.zero_()
+        else:
             raw_window = torch.zeros(
                 raw_shape, dtype=raw_row_dtype, device=device
             )
-            bufs[raw_key] = raw_window
+        # Prefill hands every request the *same* ``[chunk ; ring]`` slab, so
+        # broadcast it in a single copy instead of B identical copies.
+        shared = bool(raw_windows) and all(t is raw_windows[0] for t in raw_windows)
+        if shared:
+            raw_window[:] = raw_windows[0]
         else:
-            raw_window.zero_()
-    else:
-        raw_window = torch.zeros(
-            raw_shape, dtype=raw_row_dtype, device=device
-        )
-    # Prefill hands every request the *same* ``[chunk ; ring]`` slab, so broadcast
-    # it in a single copy instead of B identical copies of the whole buffer.
-    shared = bool(raw_windows) and all(t is raw_windows[0] for t in raw_windows)
-    if shared:
-        raw_window[:] = raw_windows[0]
-    else:
-        for i, t in enumerate(raw_windows):
-            n = t.shape[0]
-            if n:
-                raw_window[i, :n] = t
+            for i, t in enumerate(raw_windows):
+                n = t.shape[0]
+                if n:
+                    raw_window[i, :n] = t
 
     if blk_table_t is not None:
         # Prebuilt once per forward by ``update_prefill`` (layer independent).
@@ -659,7 +688,15 @@ def run_sfa(
             if t.numel():
                 blk_table[i, : t.numel()] = t.to(torch.int32)
 
-    comp_topk = max((t.shape[1] for t in comp_indices), default=1)
+    # ``comp_indices`` may arrive as a single pre-concatenated ``[T, k]`` 2-D
+    # tensor (prefill path from ``_eager_batched_indexer``) or as a sequence of
+    # per-request ``[L_i, k_i]`` tensors (decode / verify).  The single-tensor
+    # form skips the cat/pad.
+    if isinstance(comp_indices, torch.Tensor) and comp_indices.ndim == 2:
+        comp_idx = comp_indices.to(torch.int32)
+    else:
+        comp_topk = max((t.shape[1] for t in comp_indices), default=1)
+        comp_idx = _cat_pad(comp_indices, comp_topk, device)
     if raw_idx_t is not None:
         # Prebuilt once per forward (layer independent).  ``raw_idx_global``
         # says whether it is already shifted into the flat 2-D window.
@@ -667,7 +704,6 @@ def run_sfa(
     else:
         raw_topk = max((t.shape[1] for t in raw_indices), default=1)
         raw_idx = _cat_pad(raw_indices, raw_topk, device)
-    comp_idx = _cat_pad(comp_indices, comp_topk, device)
 
     # The caller (``GlmCsaMetadata.update_prefill``) already built these once
     # per forward; rebuilding them here costs a synchronous host->device copy

@@ -38,6 +38,7 @@ def _prepare_verify(
     limit,
     slot_stride: tl.constexpr,
     start_stride: tl.constexpr,
+    verify_tokens: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     i = tl.arange(0, BLOCK)
@@ -48,8 +49,8 @@ def _prepare_verify(
     count = tl.load(pending + slot, live, other=0)
     tl.store(indices + i, tl.where(live, slot, -1), i < padded)
     tl.store(accepted + i, count, i < padded)
-    # K=4, S=6. Prefill/COW history occupies rows 5..7.
-    tl.store(history + i, tl.where(count > 0, count, 6), i < padded)
+    # Prefill/COW stores the three history rows at the end of the conv window.
+    tl.store(history + i, tl.where(count > 0, count, verify_tokens), i < padded)
 
 
 def commit(pool, slots, lengths, *, from_step=False):
@@ -69,7 +70,7 @@ def commit(pool, slots, lengths, *, from_step=False):
         )
 
 
-def prepare_verify(pending, slots, starts, indices, accepted, history):
+def prepare_verify(pending, slots, starts, indices, accepted, history, verify_tokens):
     padded = indices.numel()
     _prepare_verify[(1,)](
         pending,
@@ -83,5 +84,6 @@ def prepare_verify(pending, slots, starts, indices, accepted, history):
         pending.numel() - 1,
         slots.stride(0),
         starts.stride(0),
+        verify_tokens,
         max(32, triton.next_power_of_2(padded)),
     )
