@@ -369,10 +369,12 @@ def compressed_block_topk_mxfp8(
     _, idx = _deep_select_topk()(
         logits,
         topk,
-        end=visible,
+        # Ascend deep_select cannot capture an all-zero end vector. Its
+        # single dummy column is hidden again below, before SFA reads ids.
+        end=visible.clamp_min(1),
         indices_type=torch.int32,
         idx_oob_fill_value=-1,
         return_value=False,
     )
-    return idx.contiguous()
+    return idx.masked_fill_(idx >= visible[:, None], -1).contiguous()
 

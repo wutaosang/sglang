@@ -109,10 +109,16 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             draft_rules[f"{ckpt_prefix}.eh_proj"] = "model.eh_proj"
             draft_rules[f"{ckpt_prefix}.enorm"] = "model.enorm"
             draft_rules[f"{ckpt_prefix}.hnorm"] = "model.hnorm"
-            draft_rules[ckpt_prefix] = "model.decoder"
+            # Match the component boundary: a relocated MTP at layer 5
+            # must not claim descriptions for target layers 50 through 59.
+            draft_rules[f"{ckpt_prefix}."] = "model.decoder."
         # target rules still normalize the non-draft layers and vision tower in `exclude`
         return Glm5NextForConditionalGeneration.hf_to_sglang_mapper | WeightsMapper(
             orig_to_new_substr=draft_rules,
+            orig_to_new_suffix={
+                f"model.layers.{n}": "model.decoder",
+                f"model.layers.{n}*": "model.decoder*",
+            },
         )
 
     def _resolve_nextn_quant_config(self, config, quant_config):
@@ -122,21 +128,22 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         if hasattr(raw_quant_config, "to_dict"):
             raw_quant_config = raw_quant_config.to_dict()
         ignored = (
-            raw_quant_config.get("ignore", [])
+            raw_quant_config.get("ignore") or ()
             if isinstance(raw_quant_config, dict)
-            else []
+            else ()
         )
         nextn_layer_id = getattr(config, "mtp_layer_id", None)
         if nextn_layer_id is None:
             nextn_layer_id = _resolve_mtp_layer_id(config)
-        nextn_layer_pattern = f"model.layers.{nextn_layer_id}.*"
-        if nextn_layer_pattern in ignored:
-            logger.warning(
-                "GLM5 NextN layer %s is checkpoint-declared unquantized; "
-                "using BF16 draft modules",
-                nextn_layer_pattern,
-            )
-            return None
+        for prefix in ("model.layers", "model.language_model.layers"):
+            nextn_layer_pattern = f"{prefix}.{nextn_layer_id}.*"
+            if nextn_layer_pattern in ignored:
+                logger.warning(
+                    "GLM5 NextN layer %s is checkpoint-declared unquantized; "
+                    "using BF16 draft modules",
+                    nextn_layer_pattern,
+                )
+                return None
         return super()._resolve_nextn_quant_config(config, quant_config)
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:

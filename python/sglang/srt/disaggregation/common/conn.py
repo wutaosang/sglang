@@ -76,6 +76,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_serving,
+    get_spec,
     linear_attn_tp_size,
     max_prefill_buffer_tokens,
 )
@@ -161,6 +162,7 @@ class PrefillServerInfo:
     state_wire: Optional[List[List[Optional[str]]]] = None
     # Each pipeline stage's entries, by stage, when the stages differ.
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
+    kda_capability: Optional[dict] = None
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
@@ -340,6 +342,8 @@ class SendRecord:
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 once it gains a v1 codec.
+    kda_direct: bool = False
+    kda_capability: Optional[dict] = None
     supported_versions: SupportedVersions = LEGACY_VERSIONS
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
@@ -388,11 +392,33 @@ class CommonKVManager(BaseKVManager):
         is_mla_backend: Optional[bool] = False,
     ):
         self.kv_args = args
+        self.kda_direct = getattr(get_disagg(), "kda_direct", False)
+        if self.kda_direct:
+            from sglang.srt.disaggregation.mooncake.kda_direct import VERSION
+
+            args.kda_layout.validate(
+                1 if disaggregation_mode == DisaggregationMode.PREFILL else 8
+            )
+            width = get_spec().speculative_num_draft_tokens or 1
+            if args.kda_layout.window != width + 2:
+                raise ValueError(
+                    "KDA Conv window must be T + 2 for the configured NEXTN width"
+                )
+            self.kda_capability = {
+                "protocol": VERSION,
+                "heads": 96,
+                "shards": 8,
+                "conv_window": args.kda_layout.window,
+                "draft_tokens": width,
+                "early": True,
+                "deferred_release": True,
+            }
         self.customized_info_enabled = (
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.get() > 0
         )
         self.exchange_aux_item_lens = (
-            self.customized_info_enabled
+            self.kda_direct
+            or self.customized_info_enabled
             or envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
             or get_disagg().disaggregation_max_top_logprobs_num
             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
@@ -1749,6 +1775,14 @@ class CommonKVManager(BaseKVManager):
             logger.error(f"Error fetching prefill server info from bootstrap: {e}")
             return False
 
+        if info.kda_capability != self.kda_capability:
+            logger.error(
+                "Incompatible KDA direct capability from %s: %s, expected %s",
+                bootstrap_addr,
+                info.kda_capability,
+                self.kda_capability,
+            )
+            return False
         # Sanity checks
         # A mismatched prefill fails only the requests routed to it: in a
         # router pool, raising here would take down this whole decode.
@@ -2091,6 +2125,8 @@ class CommonKVManager(BaseKVManager):
             "prefill_http_port": get_serving().port,
         }
 
+        if self.kda_capability is not None:
+            payload["kda_capability"] = self.kda_capability
         payload["header_vers"], payload["transport_vers"] = encode_route_versions(
             self.supported_versions
         )
@@ -2646,6 +2682,15 @@ class CommonKVSender(BaseKVSender):
         self.init_time: Optional[float] = None
         self._prefill_complete_time: Optional[float] = None
         self._owns_bootstrap_room = True
+        if getattr(mgr, "kda_direct", False) is True and (
+            bootstrap_room in mgr.direct.senders
+            or bootstrap_room in mgr.direct.quarantined
+        ):
+            # Do not reopen a cleared room while its DMA is still draining.
+            self._owns_bootstrap_room = False
+            self._duplicate_kda_room = True
+            self.conclude_state = KVPoll.Failed
+            return
         if mgr.deferred_bootstrap is not None:
             room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
             self._owns_bootstrap_room = room_state is not None
@@ -2822,6 +2867,8 @@ class CommonKVSender(BaseKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
+        *,
+        final: Optional[bool] = None,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
@@ -2832,6 +2879,13 @@ class CommonKVSender(BaseKVSender):
         if should_skip:
             return
 
+        extra = {}
+        if getattr(self.kv_mgr, "kda_direct", False) is True:
+            if final is None:
+                raise ValueError("KDA direct requires an explicit final chunk")
+            is_last_chunk = final
+            extra["chunk_seq"] = getattr(self, "_kda_sequence", 0)
+            self._kda_sequence = extra["chunk_seq"] + 1
         state_indices = self.kv_mgr.prepare_send_state_indices(state_indices)
         if self._transfer_start_time is None and (
             len(kv_indices) > 0 or state_indices is not None
@@ -2854,6 +2908,7 @@ class CommonKVSender(BaseKVSender):
             wait_event=wait_event,
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
+            **extra,
         )
         self._record_transfer_indices(kv_indices, state_indices)
 
@@ -2994,6 +3049,11 @@ class CommonKVSender(BaseKVSender):
         self.kv_mgr._notify_bootstrap(self.bootstrap_room, notification)
 
     def failure_exception(self):
+        if getattr(self, "_duplicate_kda_room", False):
+            self.trace_ctx.trace_req_finish()
+            raise KVTransferError(
+                self.bootstrap_room, "Duplicate prefill bootstrap room"
+            )
         self.conclude_state = KVPoll.Failed
         with self.kv_mgr.failure_lock:
             failure_reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
@@ -3084,6 +3144,15 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
+        if getattr(mgr, "kda_direct", False) is True and (
+            bootstrap_room in mgr.request_status or bootstrap_room in mgr.direct.routes
+        ):
+            # clear() removes the status before a failed writer drains. The
+            # direct route still owns the room until the final release.
+            self._owns_bootstrap_room = False
+            self.conclude_state = KVPoll.Failed
+            self._duplicate_kda_room = True
+            return
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
         )
@@ -3158,6 +3227,10 @@ class CommonKVReceiver(BaseKVReceiver):
         if self.conclude_state == KVPoll.Failed:
             return
         if policy == "early":
+            if getattr(self.kv_mgr, "kda_direct", False) is True:
+                # Registration ACKs arrive on the manager's control socket.
+                self._prefill_wait_start = time.time()
+                return
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
@@ -3537,6 +3610,10 @@ class CommonKVReceiver(BaseKVReceiver):
             self._owns_bootstrap_room = False
 
     def failure_exception(self):
+        if getattr(self, "_duplicate_kda_room", False):
+            raise KVTransferError(
+                self.bootstrap_room, "Duplicate decode bootstrap room"
+            )
         self.conclude_state = KVPoll.Failed
         self.clear()
         with self.kv_mgr.failure_lock:
@@ -3630,6 +3707,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
+        self.kda_capability = None
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
@@ -3739,6 +3817,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="Transfer backend or PD versions differ across prefill ranks",
                 status=400,
             )
+        if self._registered_count and self.kda_capability != data.get("kda_capability"):
+            return web.Response(text="Inconsistent KDA direct capability", status=400)
         if self._registered_count and self.dsv41_spec_layout != dsv41_spec_layout:
             return web.Response(
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
@@ -3757,6 +3837,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return web.Response(
                 text="Inconsistent prefill allocation policies", status=400
             )
+        self.kda_capability = data.get("kda_capability")
         self.transfer_backend = transfer_backend
         self.header_vers = header_vers
         self.transport_vers = transport_vers
@@ -3882,6 +3963,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
+                kda_capability=self.kda_capability,
                 state_wire=self._state_wire(),
                 state_wires=self._state_wires(),
                 follow_bootstrap_room=(
@@ -3896,6 +3978,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            if info.kda_capability is None:
+                payload.pop("kda_capability")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:

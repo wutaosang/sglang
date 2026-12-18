@@ -10,17 +10,15 @@ decode / verify in low-latency mode over the same SymmBuffer and weights.
 from __future__ import annotations
 
 import logging
+import os
 from functools import lru_cache
 from inspect import signature
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_buffer
 from sglang.srt.utils.device import is_npu
-
-import torch_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -33,6 +31,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 # SymmBuffer handles cannot cross a torch.compile graph, so the custom op takes
 # an integer id and resolves the process-group-owned buffer here.
 _SYMM_BUFFERS: dict[int, object] = {}
+_FAKE_TOPK: dict[int, torch.Tensor] = {}
 _SYMM_BUFFER_IDS: dict[tuple, int] = {}
 # One buffer per EP group; later geometries (a DSPARK draft) are views on it.
 _SYMM_BUFFER_BASE: dict[int, int] = {}
@@ -51,18 +50,6 @@ def mark_pod_owns_buffers() -> None:
 
 def pod_owns_buffers() -> bool:
     return _POD_OWNS_BUFFERS
-
-import os
-if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
-    from sglang.srt.runtime_context import get_parallel
-    fake_topk = torch.arange(576)
-    fake_topk = torch.cat([fake_topk[::2], fake_topk[1::2]])
-    tp_rank = get_parallel().tp_rank
-    fake_topk = torch.cat([
-        fake_topk[tp_rank * 576 // 64::1],
-        fake_topk[:tp_rank * 576 // 64:1]
-    ])
-    fake_topk = fake_topk.repeat(512).view(-1, 8).to(torch.int64).npu()
 
 
 class _BufferRegistration(NamedTuple):
@@ -169,6 +156,15 @@ def _register_buffer(buffer, capacity, geometry, group) -> int:
             geometry["num_shared_experts"],
         )
     ] = buf_id
+    if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
+        # Build the probe once, before capture. Target and draft can have
+        # different expert counts, top-k widths and workspace capacities.
+        experts, k = geometry["num_experts"], geometry["num_topk"]
+        ids = torch.arange(experts, device="cpu")
+        order = torch.cat((ids[::2], ids[1::2]))
+        start = group.rank() * experts // group.size()
+        index = (torch.arange(capacity * k, device="cpu") + start) % experts
+        _FAKE_TOPK[buf_id] = order[index].view(capacity, k).to(buffer.topk_idx)
     _SYMM_BUFFERS_BY_HANDLE[id(buffer)] = buf_id
     if _SYMM_BUFFER_BASE.get(id(group)) is None:
         _SYMM_BUFFER_BASE[id(group)] = buf_id
@@ -575,25 +571,22 @@ def _get_symm_buffer_by_geometry(
     base_kwargs = {}
     if base_id is not None:
         base_kwargs["base"] = _SYMM_BUFFERS[base_id]
+    geometry = {
+        "num_experts": num_experts,
+        "num_topk": num_topk,
+        "hidden": hidden,
+        "intermediate_hidden": intermediate,
+        "num_shared_experts": num_shared_experts,
+    }
     buffer = deep_gemm.SymmBuffer(
         group,
-        num_experts=num_experts,
         num_max_tokens_per_rank=capacity,
-        num_topk=num_topk,
-        hidden=hidden,
-        intermediate_hidden=intermediate,
-        num_shared_experts=num_shared_experts,
         mma_type="fp8xfp4",
         activation="swiglu",
+        **geometry,
         **base_kwargs,
     )
-    global _NEXT_BUFFER_ID
-    buf_id = _NEXT_BUFFER_ID
-    _NEXT_BUFFER_ID += 1
-    _SYMM_BUFFERS[buf_id] = buffer
-    _SYMM_BUFFER_IDS[key] = buf_id
-    if base_id is None:
-        _SYMM_BUFFER_BASE[id(group)] = buf_id
+    buf_id = _register_buffer(buffer, capacity, geometry, group)
     logger.info(
         "Created DeepGEMM MegaMoE SymmBuffer: %.2f MiB (experts=%d, cap=%d, "
         "topk=%d, hidden=%d, intermediate=%d, shared=%d, base=%s)",
@@ -647,9 +640,7 @@ def _deep_gemm_mega_moe_op(
     x_in_buffer: bool,
 ) -> None:
     import deep_gemm
-    use_fake_topk = bool(int(os.getenv("ASCEND_FAKE_TOPK", "0")))
-    if use_fake_topk and not topk_in_buffer:
-        topk_ids = fake_topk[:x.shape[0]]
+
     buffer = _SYMM_BUFFERS[buf_id]
     num_tokens = x.shape[0]
 
@@ -666,20 +657,17 @@ def _deep_gemm_mega_moe_op(
             buffer.x_sf[:num_tokens].copy_(
                 x_sf8.view(torch.int16).reshape(num_tokens, -1)
             )
-        if topk_in_buffer:
-            # The fused gate already wrote ids and routed-scaled weights straight
-            # into the SymmBuffer; only the fake-topk probe still needs a rewrite.
-            if use_fake_topk:
-                buffer.topk_idx[:num_tokens].copy_(
-                    fake_topk[:num_tokens].to(buffer.topk_idx.dtype)
-                )
-        else:
+        if not topk_in_buffer:
             buffer.topk_idx[:num_tokens].copy_(topk_ids)
             # NPU top-k output does not fold the routed scaling factor; the normal
             # path applies it after the expert GEMM.
             buffer.topk_weights[:num_tokens].copy_(
                 topk_weights * routed_scaling_factor
             )
+        if buf_id in _FAKE_TOPK:
+            # Both gate paths use -1 to exclude padding and rejected tokens.
+            ids = buffer.topk_idx[:num_tokens]
+            ids.copy_(_FAKE_TOPK[buf_id][:num_tokens].masked_fill(ids < 0, -1))
     else:
         # Empty rank: the launch still exposes one dummy row (y has one row), so
         # invalidate that row.  Rows past num_tokens are never scanned.
@@ -1046,6 +1034,11 @@ def forward_deep_gemm_mega_moe(
                 topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
             topk_ids = topk_output.topk_ids
             topk_weights = topk_output.topk_weights
+            valid = getattr(forward_batch, "kda_valid_rows", None)
+            if valid is not None:
+                from sglang.srt.model_executor.kda_batch import mask_kda_routing
+
+                mask_kda_routing(valid, topk_ids, topk_weights)
     else:
         topk_ids = topk_weights = None
 
@@ -1159,6 +1152,7 @@ def destroy_deep_gemm_mega_moe_buffers() -> None:
     for buffer in _SYMM_BUFFERS.values():
         buffer.destroy()
     _SYMM_BUFFERS.clear()
+    _FAKE_TOPK.clear()
     _SYMM_BUFFER_IDS.clear()
     _SYMM_BUFFER_BASE.clear()
     _SYMM_BUFFERS_BY_HANDLE.clear()

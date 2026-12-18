@@ -495,6 +495,27 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 block = 1
             padding_bytes = max(block, 2) * ratio * self._cell_size
             self._fixed_overhead_bytes += ring_bytes + padding_bytes
+            if get_parallel().kda_tp_size > 1 and not kvc.is_draft_worker:
+                # Both models retain accepted-prefix snapshots through verify.
+                # Proposal and teacher reuse the same draft snapshot.
+                bs = max(1, get_schedule().max_running_requests // kvc.attn_dp_size)
+                width = max_speculative_num_draft_tokens() or 1
+                if width > 1:
+                    self._fixed_overhead_bytes += (
+                        16
+                        * (int(text.head_dim) + int(text.index_head_dim))
+                        * layers
+                        * bs
+                        * width
+                    )
+                    # Every verify width can fall back, including CCE widths
+                    # when the operator or the physical batch is unsupported.
+                    # The lazy recurrence reuses its temporary matrices. Keep
+                    # the five-matrix allowance for device workspace and graph
+                    # allocator lifetimes until measured on Ascend.
+                    heads, v, k = kvc.mambaish_config.mamba2_cache_params.shape.temporal
+                    rows = bs * get_parallel().kda_tp_size
+                    self._fixed_overhead_bytes += 5 * rows * heads * v * k * 4
             logger.info(
                 "GLM-CSA budget: bytes/token=%d ring_bytes=%d padding_bytes=%d slots=%d",
                 self._cell_size,

@@ -72,7 +72,7 @@ class ReplicatedParallelGroup(msgspec.Struct, frozen=True):
 
 
 LinearParallelGroup = (
-    Literal["tp", "attn_tp", "attn_cp", "replicated", "shared_experts_tp"]
+    Literal["tp", "attn_tp", "attn_cp", "kda_tp", "replicated", "shared_experts_tp"]
     | ReplicatedParallelGroup
 )
 
@@ -120,6 +120,12 @@ def _resolve_linear_group(
     if parallel_group == "replicated":
         return None
     name = "tp" if parallel_group is None else parallel_group
+    if name == "kda_tp":
+        # This group exists only on GLM decode workers. Never infer its rank
+        # from TP or from the single-rank attention group.
+        from sglang.srt.distributed.parallel_state import get_kda_tp_group
+
+        return get_kda_tp_group()
     if name not in ("tp", "attn_tp", "attn_cp", "shared_experts_tp"):
         raise ValueError(f"Unknown linear parallel_group: {parallel_group!r}")
     parallel = get_parallel()
@@ -152,6 +158,16 @@ WEIGHT_LOADER_V2_SUPPORTED = [
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+
+
+def _check_kda_column_shape(param, weight, rows):
+    # A local slice can look valid even when the checkpoint has extra
+    # head padding or is missing its final rows.
+    expected = (rows, *param.shape[1:])
+    if tuple(weight.shape) != expected:
+        raise ValueError(
+            f"KDA checkpoint requires full shape {expected}, got {tuple(weight.shape)}"
+        )
 
 
 def adjust_marlin_shard(param, shard_size, shard_offset):
@@ -523,6 +539,8 @@ class ColumnParallelLinear(LinearBase):
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         output_dim = getattr(param, "output_dim", None)
         param_data = param.data
+        if self.parallel_group == "kda_tp":
+            _check_kda_column_shape(param, loaded_weight, self.output_size)
 
         # Special case for GGUF
         is_gguf_weight = getattr(param, "is_gguf_weight", False)
@@ -623,6 +641,8 @@ class ColumnParallelLinear(LinearBase):
             # All-gather across the partitions.
             if self.parallel_group == "replicated":
                 output = output_parallel
+            elif self.parallel_group == "kda_tp":
+                output = self.tp_group.all_gather(output_parallel, -1)
             elif self.parallel_group == "attn_tp":
                 output = get_parallel().attn_tp_group.all_gather(output_parallel, -1)
             elif self.parallel_group == "tp":
@@ -719,6 +739,14 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
                 "Shard id with multiple indices is not supported in weight_loader, "
                 "please use weight_loader_v2 instead."
             )
+
+        if self.parallel_group == "kda_tp":
+            rows = (
+                self.output_size
+                if loaded_shard_id is None
+                else self.output_sizes[loaded_shard_id]
+            )
+            _check_kda_column_shape(param, loaded_weight, rows)
 
         # Special case for GGUF
         # initialize GGUF param after we know the quantize type
@@ -1346,6 +1374,13 @@ class QKVParallelLinear(ColumnParallelLinear):
 
         kv_tp_rank, kv_tp_size = get_group_rank_size(self.kv_tp_group)
         tp_rank, tp_size = get_group_rank_size(self.tp_group)
+        if self.parallel_group == "kda_tp":
+            rows = (
+                self.output_size
+                if loaded_shard_id is None
+                else self._get_shard_size_mapping(loaded_shard_id) * tp_size
+            )
+            _check_kda_column_shape(param, loaded_weight, rows)
         if is_gguf_weight:
             output_dim = getattr(param, "output_dim", None)
             shard_tp_rank, shard_tp_size = (
@@ -1669,6 +1704,11 @@ class RowParallelLinear(LinearBase):
         ):
             shard_size = param_data.shape[input_dim]
             start_idx = tp_rank * shard_size
+            if self.parallel_group == "kda_tp" and (
+                loaded_weight.ndim != param_data.ndim
+                or loaded_weight.shape[input_dim] != shard_size * tp_size
+            ):
+                raise ValueError("KDA O weights and scales require all input shards")
 
             if _is_cpu:
                 from sglang.srt.model_loader.weight_utils import (
@@ -1769,6 +1809,14 @@ class RowParallelLinear(LinearBase):
             output = layernorm_sp.row_parallel_gbar_matmul(self, input_parallel, bias_)
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
+
+        if self.parallel_group == "kda_tp":
+            if self.reduce_results or self.use_decode_attn_tp or not skip_all_reduce:
+                raise RuntimeError(
+                    "KDA O projection requires an explicit local partial"
+                )
+            # The outer KDA exchange owns both the allocation and the only SUM.
+            return self.quant_method.apply(self, input_parallel, bias=bias_), None
 
         if self.use_dp_attention_reduce:
             symm_ctx = use_symmetric_memory(get_parallel().attn_tp_group)
@@ -1907,7 +1955,12 @@ class MergedColumnParallelRepeatedLinear(LinearBase):
         shard_size = self.output_partition_sizes[loaded_shard_id]
         param_data = param.data.narrow(output_dim, shard_offset, shard_size)
 
-        tp_rank, _ = get_group_rank_size(self.tp_group)
+        tp_rank, tp_size = get_group_rank_size(self.tp_group)
+        if self.parallel_group == "kda_tp":
+            rows = shard_size * (
+                tp_size if loaded_shard_id < self.num_column_parallel else 1
+            )
+            _check_kda_column_shape(param, loaded_weight, rows)
         if loaded_shard_id < self.num_column_parallel:
             start_idx = tp_rank * shard_size
             loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
@@ -1939,6 +1992,7 @@ class ColumnParallelBatchedLinear(nn.Module):
     ):
         super().__init__()
         self.tp_group = _resolve_linear_group(parallel_group)
+        self.parallel_group = parallel_group
         _, tp_size = get_group_rank_size(self.tp_group)
         self.weight = nn.Parameter(
             torch.empty(batch, output_size // tp_size, input_size, dtype=dtype),
@@ -1953,7 +2007,11 @@ class ColumnParallelBatchedLinear(nn.Module):
         self, param: Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int
     ) -> torch.Tensor:
         shard_size = self.weight.shape[-2]
-        tp_rank, _ = get_group_rank_size(self.tp_group)
+        tp_rank, tp_size = get_group_rank_size(self.tp_group)
+        if self.parallel_group == "kda_tp":
+            _check_kda_column_shape(
+                param[loaded_shard_id], loaded_weight, shard_size * tp_size
+            )
         start_idx = tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
         param.data[loaded_shard_id].copy_(loaded_weight)

@@ -1033,6 +1033,17 @@ def commit_mamba_states_after_verify(
     model_runner = target_worker.model_runner
     if mambaish_config(model_runner.model_config) is None:
         return
+    backend = model_runner.attn_backend
+    linear = getattr(backend, "linear_attn_backend", backend)
+    if getattr(linear, "kda_tp_enabled", False) is True:
+        from sglang.srt.distributed.kda_parallel import get_kda_batch_size
+
+        # Even an empty owner has to publish the other seven owners' counts.
+        # Counts include the root; accept_index contains flattened token ids.
+        bucket = get_kda_batch_size()
+        if bucket or accept_lens.numel():
+            linear.commit_kda_tp(bucket, accept_lens, draft_token_num)
+        return
     if batch.forward_mode.is_idle() or accept_index.numel() == 0:
         return
 
@@ -1312,14 +1323,18 @@ def commit_full_attn_state_after_verify(
     No-op for a model whose backend has no such state.
     """
     model_runner = target_worker.model_runner
-    if batch.forward_mode.is_idle() or accept_index.numel() == 0:
-        return
-    commit = getattr(model_runner.attn_backend, "commit_state_after_mtp_verify", None)
+    backend = model_runner.attn_backend
+    full = getattr(backend, "full_attn_backend", backend)
+    commit = getattr(full, "commit_state_after_mtp_verify", None)
     if commit is None:
         return
 
     bs = accept_lens.shape[0]
-    if prepared_step_indices is None:
+    if batch.forward_mode.is_idle() or accept_index.numel() == 0:
+        # A padded target forward can leave an empty CSA snapshot to release.
+        bs = 0
+        last_correct_step_indices, steps_to_track = accept_lens[:0], None
+    elif prepared_step_indices is None:
         last_correct_step_indices, steps_to_track = _verify_commit_step_indices(
             batch=batch,
             accept_index=accept_index,
@@ -1333,6 +1348,8 @@ def commit_full_attn_state_after_verify(
     # by the verify's own snapshot; the ring's *banks* are the requests' state
     # slots, resolved inside the backend.
     commit(
+        csa_epoch=getattr(batch.spec_info, "csa_epoch", None),
+        pool=model_runner.token_to_kv_pool,
         state_indices=batch.req_pool_indices[:bs].to(torch.int64),
         last_correct_step_indices=last_correct_step_indices,
         track_indices=batch.mamba_track_indices,

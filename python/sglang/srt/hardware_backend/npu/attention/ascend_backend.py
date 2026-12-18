@@ -1217,6 +1217,17 @@ class AscendAttnBackend(AttentionBackend):
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
+        elif (
+            forward_mode.is_target_verify()
+            and not self.dense_mla_dcp_target
+            and (
+                getattr(get_parallel(), "kda_tp_size", 1) > 1
+                or getattr(self.token_to_kv_pool, "csa_ring_pool", None) is not None
+            )
+        ):
+            # FIA needs P + T. Keep P in the graph input for the CSA snapshot
+            # at every TP size and for the sharded KDA descriptor.
+            metadata.seq_lens = torch.empty_like(seq_lens)
         else:
             metadata.seq_lens = seq_lens
         if self.dense_mla_dcp_target and forward_mode.is_target_verify():

@@ -52,18 +52,12 @@ def _normalize_text_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
                 )
         kw["linear_attn_config"] = linear_attn_config
 
+    # Transformers validates these tables before the runtime builds layers.
     num_layers = kw.get("num_hidden_layers")
-    if num_layers is not None and isinstance(linear_attn_config, dict):
-        full_layers = list(linear_attn_config.get("full_attn_layers") or [])
-        full_set = set(full_layers)
-        compress_ratios = [
-            2 if layer_id in full_set else 0 for layer_id in range(num_layers)
-        ]
-        if kw.get("num_nextn_predict_layers", 0):
-            compress_ratios.append(2)
-        kw.setdefault("compress_ratios", compress_ratios)
-        kw.setdefault("kv_source_layer_ids", full_layers)
-        kw.setdefault("index_source_layer_ids", full_layers)
+    if num_layers is not None:
+        for name in ("layer_types", "mlp_layer_types"):
+            if kw.get(name) is not None:
+                kw[name] = kw[name][:num_layers]
 
     # g123 has no sliding-window branch; keep the field present for the generic
     # model-config code but do not advertise hybrid SWA.
@@ -77,7 +71,47 @@ class GlmCsaTextConfig(Glm5NextTextConfig):
     model_type = "glm_csa_text"
 
     def __init__(self, **kwargs):
-        super().__init__(**_normalize_text_kwargs(kwargs))
+        kw = _normalize_text_kwargs(kwargs)
+        # Let GLM5 derive its default split from layer_types when the checkpoint
+        # only specifies KDA geometry. Explicit layer IDs take precedence.
+        linear = kw.get("linear_attn_config") or {}
+        kda = linear.get("kda_layers")
+        full = linear.get("full_attn_layers")
+        infer_split = kda is None and full is None
+        if infer_split:
+            kw.pop("linear_attn_config", None)
+        super().__init__(**kw)
+        target = set(range(self.num_hidden_layers))
+        if infer_split:
+            self.linear_attn_config.update(linear)
+            kda = self.linear_attn_config["kda_layers"]
+        if kda is None:
+            kda = target.difference(full)
+        if full is None:
+            full = target.difference(kda)
+        full = sorted(target.intersection(full))
+        self.linear_attn_config["kda_layers"] = sorted(target.intersection(kda))
+        self.linear_attn_config["full_attn_layers"] = full
+
+        for name in ("kv_source_layer_ids", "index_source_layer_ids"):
+            sources = kw.get(name)
+            setattr(
+                self,
+                name,
+                full if sources is None else [i for i in sources if i in target],
+            )
+
+        # The next layer in an untrimmed table can be KDA. The logical MTP
+        # immediately after the retained target layers always uses CSA.
+        full_set = set(full)
+        ratios = list((kw.get("compress_ratios") or ())[: self.num_hidden_layers])
+        ratios.extend(
+            2 if i in full_set else 0
+            for i in range(len(ratios), self.num_hidden_layers)
+        )
+        if self.num_nextn_predict_layers:
+            ratios.append(2)
+        self.compress_ratios = ratios
 
 
 class GlmCsaVisionConfig(Glm5NextVisionConfig):
@@ -93,3 +127,22 @@ class GlmCsaConfig(Glm5NextConfig):
         "vision_config": GlmCsaVisionConfig,
         "text_config": GlmCsaTextConfig,
     }
+
+    def __init__(self, text_config=None, vision_config=None, **kwargs):
+        # Keep GLM5's config construction on Transformers versions that
+        # generate a new dataclass initializer for subclasses. Flat GLM-CSA
+        # checkpoints also carry CSA-specific fields outside the GLM5 list.
+        if text_config is None:
+            text_config = GlmCsaTextConfig(
+                **{k: v for k, v in kwargs.items() if k != "model_type"}
+            )
+            for name in (
+                "layer_types",
+                "mlp_layer_types",
+                "kv_source_layer_ids",
+                "index_source_layer_ids",
+                "compress_ratios",
+            ):
+                if name in kwargs:
+                    kwargs[name] = getattr(text_config, name)
+        super().__init__(text_config=text_config, vision_config=vision_config, **kwargs)

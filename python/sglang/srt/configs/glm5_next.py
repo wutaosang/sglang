@@ -256,10 +256,11 @@ class Glm5NextTextConfig(PretrainedConfig):
 
     @property
     def mamba2_cache_params(self) -> KimiLinearCacheParams:
-        from sglang.srt.runtime_context import linear_attn_tp_size
+        from sglang.srt.runtime_context import get_parallel, linear_attn_tp_size
 
+        width = get_parallel().kda_tp_size
         shape = KimiLinearStateShape.create(
-            tp_world_size=linear_attn_tp_size(),
+            tp_world_size=width if width > 1 else linear_attn_tp_size(),
             num_heads=self.linear_attn_config["num_heads"],
             head_dim=self.linear_attn_config["head_dim"],
             conv_kernel_size=self.linear_attn_config["short_conv_kernel_size"],

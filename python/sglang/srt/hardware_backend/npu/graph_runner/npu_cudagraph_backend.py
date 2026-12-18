@@ -520,8 +520,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             attn_backend = getattr(runner, "attn_backend", None)
             full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
             needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
-            # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
-            if getattr(full_attn_backend, "use_quant_flash_attn", False):
+            # GLM-CSA/KDA and QFA read device inputs directly. A runner may
+            # finish configuring its execution mode after backend creation.
+            if getattr(runner, "_kda_tp", False) is True or getattr(
+                full_attn_backend, "use_quant_flash_attn", False
+            ):
                 needs_cpu_seq_lens = False
             # The old multi-layer runner always updated Host lengths. Preserve
             # that contract independently of the generic DSA/V4 opt-out.

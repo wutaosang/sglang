@@ -168,6 +168,10 @@ class StateStorage:
             if needing:
                 write_pos = self.pool.replayssm_write_pos
                 pending = getattr(self.pool, "megakda_lazy_pending", None)
+                if pending is not None and getattr(self.pool, "kda_tp_size", 1) > 1:
+                    # Local slot u aliases owner 0's physical row. Group PREPARE
+                    # resets pending at owner * capacity + u on every head shard.
+                    pending = None
                 if write_pos is not None or pending is not None:
                     physical_slots = self.slots.translate(mids).to(torch.int64)
                     if write_pos is not None:

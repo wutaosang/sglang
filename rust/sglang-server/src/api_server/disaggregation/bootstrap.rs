@@ -45,6 +45,8 @@ struct PrefillServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    kda_capability: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     header_vers: Option<Vec<u16>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_vers: Option<Vec<[u16; 2]>>,
@@ -129,6 +131,7 @@ struct Topology {
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
     transfer_backend: Option<String>,
+    kda_capability: Option<serde_json::Value>,
     /// Header layout versions (`Header Ver`) the ranks speak.
     header_vers: Option<Vec<u16>>,
     /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
@@ -233,6 +236,8 @@ struct Route {
     #[serde(default)]
     transfer_backend: Option<String>,
     #[serde(default)]
+    kda_capability: Option<serde_json::Value>,
+    #[serde(default)]
     header_vers: Option<Vec<u16>>,
     #[serde(default)]
     transport_vers: Option<Vec<[u16; 2]>>,
@@ -279,6 +284,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         let mut topo = (**current).clone();
         wire_mismatch = topo.registered_count > 0
             && (topo.transfer_backend != body.transfer_backend
+                || topo.kda_capability != body.kda_capability
                 || topo.header_vers != body.header_vers
                 || topo.transport_vers != body.transport_vers);
         layout_mismatch =
@@ -294,6 +300,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             return topo;
         }
         topo.transfer_backend = body.transfer_backend.clone();
+        topo.kda_capability = body.kda_capability.clone();
         topo.header_vers = body.header_vers.clone();
         topo.transport_vers = body.transport_vers.clone();
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
@@ -417,6 +424,7 @@ async fn route_get(
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
             transfer_backend: topo.transfer_backend.clone(),
+            kda_capability: topo.kda_capability.clone(),
             header_vers: topo.header_vers.clone(),
             transport_vers: topo.transport_vers.clone(),
             kv_layout: topo.kv_layout.clone(),

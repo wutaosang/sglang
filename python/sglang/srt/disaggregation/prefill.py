@@ -243,6 +243,13 @@ def maybe_release_metadata_buffer(
         allocator: The ReqToMetadataIdxAllocator instance to free the index
     """
     if req.metadata_buffer_index >= 0:
+        sender = getattr(req, "disagg_kv_sender", None)
+        if getattr(sender, "_kda_owner", False) is True and sender.hold_kda_source(
+            req,
+            release=lambda: maybe_release_metadata_buffer(req, allocator),
+            resource="aux",
+        ):
+            return
         allocator.free(req.metadata_buffer_index)
         req.metadata_buffer_index = -1
 
@@ -263,6 +270,9 @@ def _send_done(peer) -> bool:
         return True
     sender, queued_before = peer
     manager, room = sender.kv_mgr, sender.bootstrap_room
+    if getattr(manager, "kda_direct", False) is True:
+        # Health checks use a FakeKVSender on the real Mooncake manager.
+        return not getattr(sender, "_kda_owner", False) or sender.kda_source_idle()
     if manager.request_status.get(room, KVPoll.Failed) == KVPoll.Failed:
         # TODO(ch-wan): a failed or cleared room's send is released without
         # quiescence, so a move or reuse can land under a send still reading;
@@ -517,6 +527,7 @@ class PrefillBootstrapQueue:
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
             corrector_context=self.corrector_context,
             empty_corrector_context=self.corrector_on_wire,
+            kda_direct=get_disagg().kda_direct,
         )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
@@ -580,6 +591,12 @@ class PrefillBootstrapQueue:
             bootstrap_room=req.bootstrap_room,
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
         )
+        if backend == TransferBackend.MOONCAKE and self.kv_manager.kda_direct:
+            from sglang.srt.disaggregation.kda_control import prompt_digest
+
+            req.disagg_kv_sender.bind_kda_source(
+                prompt_digest(req.origin_input_ids), len(req.origin_input_ids)
+            )
         req.pending_bootstrap = True
 
     def ensure_metadata_buffer(self, req: Req) -> bool:
@@ -698,6 +715,12 @@ class PrefillBootstrapQueue:
             return True
         return False
 
+    def has_kda_holds(self) -> bool:
+        manager = getattr(self, "kv_manager", None)
+        return getattr(manager, "kda_direct", False) is True and bool(
+            manager.direct.quarantined
+        )
+
     def can_prefill_before_bootstrap(self, req: Req) -> bool:
         """Check eligibility; pause and metadata admission stay in the shared queue."""
         return (
@@ -720,6 +743,8 @@ class PrefillBootstrapQueue:
         ``polls`` is a PP consensus poll of ``self.queue`` the caller already synced.
         """
 
+        if PrefillBootstrapQueue.has_kda_holds(self):
+            self.kv_manager.direct.reap()
         if polls is None:
             self.admit_room_waiters()
         bootstrapped_reqs = []
@@ -2118,15 +2143,15 @@ class SchedulerDisaggregationPrefillMixin:
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
-                return [
-                    state_ids.ids(
-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                            req.kv.req_pool_idx
-                        ]
-                    )
-                    .cpu()
-                    .numpy()
-                ]
+                indices = state_ids.ids(
+                    self.req_to_token_pool.req_index_to_mamba_index_mapping[
+                        req.kv.req_pool_idx
+                    ]
+                )
+                if host_indices and getattr(sender, "_kda_owner", False) is True:
+                    # The same indices event gates the state row and page IDs.
+                    return [_DeviceRows(indices)]
+                return [indices.cpu().numpy()]
 
             def _swa_payload(sub_pool=None):
                 storage = kv_storage_of(
@@ -2318,19 +2343,22 @@ class SchedulerDisaggregationPrefillMixin:
                 state_types=state_types if segment_is_last else (),
                 state_indices=ledger_state_indices if segment_is_last else None,
             )
+            kwargs = {}
             if indices_event is not None:
-                sender.send(
-                    page_indices,
-                    send_state_indices,
-                    num_kv_tokens=seg_end - seg_start,
-                    indices_event=indices_event,
-                )
-            else:
-                sender.send(
-                    page_indices,
-                    send_state_indices,
-                    num_kv_tokens=seg_end - seg_start,
-                )
+                kwargs["indices_event"] = indices_event
+            if getattr(sender, "_kda_owner", False) is True:
+                kwargs["final"] = segment_is_last
+                # Includes the target and NextN continuation state on the
+                # forward stream. The indices event separately gates D2H.
+                event = self.device_module.Event()
+                event.record(self.forward_stream)
+                sender._next_send_wait_event = event
+            sender.send(
+                page_indices,
+                send_state_indices,
+                num_kv_tokens=seg_end - seg_start,
+                **kwargs,
+            )
         req.start_send_idx = end_idx
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:

@@ -778,6 +778,21 @@ class Scheduler(
         self.maybe_init_rust_server(port_args)
 
         # Init prefill-decodedisaggregation
+        if (
+            _is_npu
+            and get_parallel().kda_tp_size > 1
+            and os.getenv("GLM_KDA_DIAG") == "1"
+        ):
+            from sglang.srt.kda_layout import KdaCheck
+
+            # Separate sticky capture failures from the first HTTP warmup result.
+            pool = self.req_to_token_pool.mamba_pool
+            try:
+                KdaCheck.validate(
+                    pool.kda_failures.cpu(), getattr(pool, "kda_descriptor_detail", None)
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(f"KDA failure before PD warmup: {exc}") from exc
         self.init_disaggregation()
 
         # Init overlap schedule
@@ -5834,6 +5849,16 @@ class Scheduler(
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
                         batch_result.copy_done = self.device_module.Event()
+                        if _is_npu and get_parallel().kda_tp_size > 1:
+                            from sglang.srt.utils.device import async_d2h
+
+                            # Read the sticky flags on the producer stream before
+                            # the next replay. The result stream waits on it.
+                            pool = self.req_to_token_pool.mamba_pool
+                            batch_result.kda_failures = async_d2h(pool.kda_failures)
+                            detail = getattr(pool, "kda_descriptor_detail", None)
+                            if detail is not None:
+                                batch_result.kda_descriptor_detail = async_d2h(detail)
                         self._relay_forward_payload(batch, future_indices, batch_result)
                         if _is_hip:
                             # Cross-stream sync costs more than the tiny D2H it
@@ -5976,6 +6001,19 @@ class Scheduler(
                     batch.input_ids = None
                 self.update_cache_from_scheduler(batch, batch_result)
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
+
+            if (
+                _is_npu
+                and get_parallel().kda_tp_size > 1
+                and not get_schedule().launches_before_result
+            ):
+                # Without overlap there may be no result-copy event.
+                from sglang.srt.kda_layout import KdaCheck
+
+                pool = self.req_to_token_pool.mamba_pool
+                KdaCheck.validate(
+                    pool.kda_failures.cpu(), getattr(pool, "kda_descriptor_detail", None)
+                )
 
             if self.uocr_runtime is not None:
                 # Commit the overlap text before the next batch is built from this one.
@@ -6221,6 +6259,9 @@ class Scheduler(
             snapshot=snapshot,
         )
 
+        if _is_npu and getattr(result, "kda_failures", None) is not None:
+            # Includes an idle launch nested in a prebuilt handoff.
+            result.check_kda_failures()
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
@@ -6524,6 +6565,18 @@ class Scheduler(
     def is_fully_idle(
         self, for_health_check=False, ignore_waiting=False, ignore_idle_batches=False
     ) -> bool:
+        # The last local request can finish before its siblings retire the
+        # remote heads. Keep flush and memory release behind the same fence.
+        control = getattr(getattr(self, "req_to_token_pool", None), "kda_control", None)
+        if not for_health_check and control is not None and control.busy is True:
+            return False
+        prefill = getattr(self, "disagg_prefill_bootstrap_queue", None)
+        if (
+            not for_health_check
+            and prefill is not None
+            and prefill.has_kda_holds() is True
+        ):
+            return False
         # Health check piggybacks on running requests in process_output.
         # Only running_batch + waiting_queue guarantee active GPU processing;
         # disagg queues (bootstrap/prealloc/transfer) may have items without

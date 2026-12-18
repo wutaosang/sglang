@@ -23,6 +23,14 @@ class Disagg(msgspec.Struct):
 
     _NS_PATH = "disagg"
 
+    kda_direct: A[
+        bool,
+        Arg(
+            help="Use GLM-CSA Mooncake direct writes from a full KDA state to the "
+            "decode group's final head shards. Enable on both PD roles."
+        ),
+    ] = False
+
     # Decoupled speculative decoding: draft and verify run as
     # separate engines, currently connected by a ZMQ IPC mesh.
     decoupled_spec_bind_endpoint: A[

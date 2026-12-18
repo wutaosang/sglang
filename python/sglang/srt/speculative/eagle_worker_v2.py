@@ -47,6 +47,7 @@ from sglang.srt.model_executor.runner import (
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -750,6 +751,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"avail mem={after_mem:.2f} GB.",
             )
 
+    def _csa_draft_window(self, batch, forward_batch, width, accept_lens=None):
+        if not self._draft_is_csa_model() or batch.forward_mode.is_idle() or not width:
+            return contextlib.nullcontext()
+        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
+
+        return GlmCsaAttnBackend.draft_ring_window(
+            pool=self.draft_runner.token_to_kv_pool,
+            table=self.req_to_token_pool,
+            rows=batch.req_pool_indices,
+            prefix=batch.seq_lens,
+            positions=forward_batch.positions,
+            width=width,
+            accept_lens=accept_lens,
+        )
+
     def draft(
         self,
         batch: ScheduleBatch,
@@ -798,7 +814,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else contextlib.nullcontext()
         )
 
-        with canary_outside_ctx:
+        with canary_outside_ctx, self._csa_draft_window(batch, forward_batch, n_inner):
             # Run draft
             if can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -815,7 +831,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if (
                     not forward_batch.forward_mode.is_idle()
                     and self.speculative_num_steps > 1
+                    and (not _is_npu or get_parallel().kda_tp_size == 1)
                 ):
+                    # KDA eager plans after owner padding in EagerRunner.
                     # Skip attention backend init for 1-step draft,
                     # `draft_forward` only does sample in this case.
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
@@ -856,36 +874,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         return verify_input
 
     def _draft_is_csa_model(self) -> bool:
-        """Whether the MTP draft model uses GLM-CSA attention.
-
-        The draft attention backends are per-step ``AscendAttnBackend``
-        instances, not ``GlmCsaAttnBackend`` wrappers, so the framework's
-        metadata lifecycle never builds CSA's graph metadata for them.  Detect
-        CSA from the draft config (``compress_ratio`` is CSA-only) so the
-        draft step loop can build the per-step metadata itself.
-        """
-        flag = getattr(self, "_draft_csa_flag", None)
-        if flag is not None:
-            return flag
-
-        def _get(obj, name):
-            if obj is None:
-                return None
-            if isinstance(obj, dict):
-                return obj.get(name)
-            return getattr(obj, name, None)
-
-        try:
-            hf = self.draft_runner.model_config.hf_config
-            text = _get(hf, "text_config") or hf
-            flag = (
-                _get(text, "compress_ratio") is not None
-                or _get(hf, "compress_ratio") is not None
-            )
-        except Exception:
-            flag = False
-        self._draft_csa_flag = flag
-        return flag
+        # The draft backend is plain Ascend. The concrete draft KV pool
+        # owns its CSA state and is already bound at graph capture time.
+        pool = getattr(self.draft_runner, "token_to_kv_pool", None)
+        return getattr(pool, "csa_ring_pool", None) is not None
 
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
@@ -905,13 +897,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self.hot_token_id is not None:
             topk_index = self.hot_token_id[topk_index]
 
-        out_cache_loc = per_step_draft_out_cache_loc(
-            out_cache_loc,
-            forward_batch.batch_size,
-            self.topk,
-            self.speculative_num_steps,
-        )
-
         # Return values
         score_list: List[torch.Tensor] = []
         token_list: List[torch.Tensor] = []
@@ -927,6 +912,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.topk == 1
             and topk_index.shape[0] <= self._topk1_parents_prealloc.shape[0]
         )
+        if topk1_chain_fits and self.speculative_num_steps == 1:
+            # T=2 has one seed and no proposal layer. The outer planning
+            # step reserved both verify positions, including the root.
+            bs = topk_index.shape[0]
+            return (
+                self._topk1_parents_prealloc[:bs],
+                self._topk1_score_indices_prealloc[:bs],
+                topk_index,
+                self._build_verify_draft_probs(draft_probs_list, topk_index),
+            )
+
+        out_cache_loc = per_step_draft_out_cache_loc(
+            out_cache_loc,
+            forward_batch.batch_size,
+            self.topk,
+            self.speculative_num_steps,
+        )
+
         # Materialize the chain directly only when the Triton kernel can write
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
@@ -943,6 +946,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 device=topk_index.device,
             )
             draft_tokens_topk1[:, :1].copy_(topk_index)
+
+        # A single NEXTN chain has no sibling to score or hidden row to
+        # permute. The parent and score-index tensors are already fixed.
+        is_csa = self._draft_is_csa_model()
+        kda_csa = is_csa and get_parallel().kda_tp_size > 1
+        direct_chain = topk1_chain_fits and kda_csa
+        plan_csa = is_csa and (not kda_csa or get_is_capture_mode())
 
         # A megakernel's top-1 fold, on a greedy chain without logprobs.
         captured_fold = fold = forward_batch.draft_step_fold
@@ -974,6 +984,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         ):
             for i in range(self.speculative_num_steps):
                 if draft_tokens_topk1 is not None:
+                    input_ids = topk_index.flatten()
+                elif direct_chain:
+                    token_list.append(topk_index)
                     input_ids = topk_index.flatten()
                 else:
                     input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
@@ -1010,10 +1023,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # framework never calls ``prepare_graph_metadata``; doing it
                     # per step in the graph captures the update once and the
                     # CSA layers then read it instead of rebuilding per layer.
-                    if (
-                        getattr(forward_batch, "can_run_decode_cuda_graph", False)
-                        and self._draft_is_csa_model()
-                    ):
+                    # KDA eager pads to the group bucket in EagerRunner.
+                    # Build there so metadata covers all B rows.
+                    if plan_csa:
                         from sglang.srt.layers.attention.glm_csa_backend import (
                             GlmCsaAttnBackend,
                         )
@@ -1025,8 +1037,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                                 forward_batch, forward_batch.positions
                             )
                         else:
-                            # Only ``positions`` advanced since the first
-                            # step; refresh the raw-window / key-length slice.
+                            # A new position changes both the read frontier
+                            # and the pair closure / cache destination.
                             GlmCsaAttnBackend.refresh_graph_metadata_dynamic(
                                 forward_batch, forward_batch.positions
                             )
@@ -1071,7 +1083,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         topk_index = torch.argmax(
                             logits_output.next_token_logits, dim=-1, keepdim=True
                         )
-                        topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                        if not direct_chain:
+                            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
                     probs = renorm_draft_probs(
@@ -1485,9 +1498,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
             next_token_ids = batch_result.next_token_ids.to(torch.int64)
 
+        # Do not embed an uninitialized or rejected teacher token. Use a
+        # separate tensor: the sampling result is still owned by the caller.
+        teacher_hidden = batch_result.logits_output.hidden_states
+        if self._draft_is_csa_model() and not batch.forward_mode.is_idle():
+            width = self.speculative_num_draft_tokens
+            tail = torch.arange(width, device=next_token_ids.device)[None, :]
+            rejected = (tail >= batch_result.accept_lens[:, None]).reshape(-1)
+            next_token_ids = next_token_ids.masked_fill(rejected, 0)
+            if teacher_hidden is not None:
+                teacher_hidden = teacher_hidden.masked_fill(
+                    rejected.view(-1, *([1] * (teacher_hidden.ndim - 1))), 0
+                )
+
         # Batch 2: Draft extend
         draft_extend_input = EagleDraftExtendInput(
-            hidden_states=batch_result.logits_output.hidden_states,
+            hidden_states=teacher_hidden,
             # accept_lens includes the bonus token; correct drafts exclude it.
             num_correct_drafts=num_correct_drafts,
             num_accept_tokens=batch_result.accept_lens,
@@ -1542,7 +1568,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if (c := self.draft_runner.canary_manager) is not None
             else contextlib.nullcontext()
         )
-        with canary_ctx:
+        with (
+            canary_ctx,
+            self._csa_draft_window(
+                batch,
+                forward_batch,
+                self.speculative_num_draft_tokens,
+                batch_result.accept_lens,
+            ),
+        ):
             if can_run_decode_cuda_graph:
                 draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
                     forward_batch, select_index
@@ -1791,9 +1825,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
     def _glm_csa_verify_meta_backend(self):
-        """The CSA backend that builds target-verify metadata outside the
-        captured graph, or None when the feature is off."""
-        if not envs.SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH.get():
+        """Return the CSA backend only when it can stage beside the draft."""
+        if not envs.SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH.get() or self.topk != 1:
             return None
         attn_backend = self.target_worker.model_runner.attn_backend
         backends = [attn_backend]
@@ -1801,7 +1834,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if leaves:
             backends.extend(leaves)
         for backend in backends:
-            if getattr(backend, "builds_verify_metadata_out_graph", False):
+            if getattr(backend, "can_stage_verify_metadata_early", False):
                 return backend
         return None
 
@@ -1836,7 +1869,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])
 
-            if batch.spec_info is None:
+            # An empty owner still runs all proposal steps, then verify and
+            # teacher. Never carry a stale verify input into the next round.
+            if batch.spec_info is None or (
+                batch.forward_mode.is_idle() and get_parallel().kda_tp_size > 1
+            ):
                 capture_mode = (
                     CaptureHiddenMode.NULL
                     if self.speculative_algorithm.is_standalone()
@@ -1866,7 +1903,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 meta_backend = self._glm_csa_verify_meta_backend()
                 meta_head = None
                 on_draft_launched = None
-                if meta_backend is not None and not batch.forward_mode.is_idle():
+                if meta_backend is not None and (
+                    not batch.forward_mode.is_idle() or get_parallel().kda_tp_size > 1
+                ):
                     if self._verify_meta_head_event is None:
                         self._verify_meta_head_event = create_device_event(
                             torch.device(self.device)

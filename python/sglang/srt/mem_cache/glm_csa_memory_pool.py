@@ -34,7 +34,8 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import nullcontext
-from typing import Any, Optional
+from types import SimpleNamespace
+from typing import Optional
 
 import torch
 
@@ -46,8 +47,6 @@ except Exception:  # pragma: no cover - non-Triton platforms fall back
     _div_stride_to_int32 = None
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
-from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     DEFAULT_MX_BLOCK,
     indexer_p128_enabled,
@@ -55,6 +54,7 @@ from sglang.kernels.ops.attention.csa.glm_csa_mxfp8 import (
     mx_quant_rows,
     mx_row_width,
 )
+from sglang.srt.kda_layout import KdaCheck
 from sglang.srt.mem_cache.ple_state_pool import CsaRingPool
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
@@ -122,7 +122,7 @@ def _glm_csa_ring_size(ratio: int, coff: int, num_draft_tokens: int) -> int:
     """Rows per request ring shared by the compressor state and ``raw_kv_ring``.
 
     The width is ``2*coff - 2 + num_draft_tokens`` (``2*coff-1 == 3`` for the
-    fixed ``coff=2``, so it is ``1 + num_draft_tokens``):
+    fixed ``coff=2``, so it is ``2 + num_draft_tokens``):
 
     * the raw window of a query at ``p`` reaches back over ``2 * ratio - 1``
       tokens, and a target-verify batch carries ``num_draft_tokens`` consecutive
@@ -494,9 +494,10 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             # past the rows.
             raw_row_width = self.csa_head_dim
             raw_dtype = torch.bfloat16
-            # Keep the compressor's per-layer views but gather all layers in
-            # one operation when taking a speculative verify snapshot.
-            self._raw_batch_rings = torch.zeros(
+            # Per layer: each CSA layer has its own ``wkv`` raw projection.
+            # Zero once at pool creation, outside capture. A replay gathers
+            # the live owner slots here before any compressor can read them.
+            self.csa_raw_batch = torch.zeros(
                 (
                     num_layers,
                     self.csa_num_request_slots,
@@ -506,10 +507,12 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 dtype=raw_dtype,
                 device=device,
             )
-            self.csa_raw_kv_ring = list(self._raw_batch_rings.unbind(0))
+            # All-layer snapshots and the per-layer compressor share storage.
+            self._raw_batch_rings = self.csa_raw_batch
+            self.csa_raw_kv_ring = list(self.csa_raw_batch.unbind(0))
             # Compressed rows are addressed by the block index
             # ``block_end_slot // ratio``; one row per ``ratio`` tokens.  One
-            # extra row is the dummy target for masked scatter writes, and the
+            # reserved page precedes the allocator's pages 1..N. The
             # count is padded up to a whole number of indexer key pages so
             # ``indexer_key_view`` can reshape the buffer without a copy.
             try:
@@ -594,7 +597,10 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                         )
                         for _ in range(num_layers)
                     ]
-        self.mem_usage = self.get_kv_size_bytes() / (1024**3)
+        size_bytes = self.get_kv_size_bytes()
+        self.mem_usage = (
+            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+        ) / (1024**3)
 
     def csa_index(self, layer_id: int) -> int:
         return self.full_attention_layer_id_mapping[layer_id]
@@ -754,6 +760,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         if (
             block_ids is None
             and _div_stride_to_int32 is not None
+            and block_slots.device.type != "cpu"
             and block_slots.dim() == 2
             and not check_align
         ):
@@ -846,6 +853,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         if (
             self.csa_dcp_size == 1
             and _div_stride_to_int32 is not None
+            and block_slots.device.type != "cpu"
             and block_slots.dim() == 2
         ):
             out = torch.empty(
@@ -978,17 +986,11 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 "GLM-CSA: this pool reports no CSA layers, so it has no ring to "
                 "build; the layer mapping is empty"
             )
-        # Reuse a sibling only when it indexes exactly this pool's layers. A
-        # draft shares the target's state pool but owns a private pool whose
-        # local layer id is [0]; reusing the target's ring (target layer ids)
-        # would make that lookup miss and, worse, alias the draft onto a
-        # target layer's rings.
-        siblings = getattr(state_pool, "_slot_siblings", ())
-        for sibling in siblings:
-            if isinstance(sibling, CsaRingPool) and set(sibling.layer_map) == set(
-                layers
-            ):
-                return sibling
+        # Pool identity is the ownership boundary. Target and NextN can
+        # have identical local layer ids while sharing the same allocator.
+        existing = getattr(self, "csa_ring_pool", None)
+        if existing is not None:
+            return existing
         size = int(getattr(state_pool, "size", 0) or 0)
         if size <= 0:
             raise RuntimeError(
@@ -1012,6 +1014,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
                 "GLM-CSA: the continuation ring pool built with no layers enabled"
             )
         state_pool.register_slot_state(ring)
+        self.csa_ring_pool = ring
         logger.info(
             "GLM-CSA: rings registered on the state pool as a slot sibling "
             "(%d slots x %d rows x %d layers); a prefix hit now restores them",
@@ -1145,7 +1148,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             pool.raw_state.flatten(1, 2),
         )
 
-    def snapshot_verify_rings(
+    def _snapshot_ring_locations(
         self, state_loc: torch.Tensor, raw_loc: torch.Tensor
     ) -> None:
         """Gather all layers at once, in physical layer order, before verify."""
@@ -1163,11 +1166,13 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             slot.index_select(1, state_loc),
         )
 
-    def restore_verify_rings(self, keep: torch.Tensor) -> None:
+    def _restore_ring_locations(self, keep: torch.Tensor) -> None:
         """Restore rejected rows across all layers, leaving accepted rows intact."""
         snapshot = self._verify_snapshot
         if snapshot is None:
             return
+        if not isinstance(snapshot, tuple):
+            raise RuntimeError("CSA window requires a commit with its role and epoch")
         state_loc, raw_loc, *saved = snapshot
         # A padded graph can snapshot more rows than the live accept mask.
         sel = (~keep.to(torch.bool)).nonzero(as_tuple=True)[0]
@@ -1179,6 +1184,181 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             self._verify_ring_views(), saved, (slots, slots, batch, slots)
         ):
             dest.index_copy_(1, rows, values.index_select(1, sel))
+
+    def next_csa_epoch(self) -> int:
+        return getattr(self, "_snapshot_epoch", 0) + 1
+
+    def snapshot_verify_rings(
+        self,
+        state_loc: Optional[torch.Tensor] = None,
+        raw_loc: Optional[torch.Tensor] = None,
+        **window,
+    ) -> Optional[int]:
+        """Snapshot explicit write locations or open a slot-owned verify window.
+
+        The flat-address path scatters raw values before acceptance, so it
+        saves both raw copies. The window path defers publication until commit.
+        """
+        if getattr(self, "_verify_snapshot", None) is not None:
+            raise RuntimeError("CSA ring snapshot is still in use")
+        if state_loc is None and raw_loc is None:
+            return self._snapshot_verify_window(**window)
+        if state_loc is None or raw_loc is None or window:
+            raise TypeError("Expected both CSA ring locations or a verify window")
+        self._snapshot_ring_locations(state_loc, raw_loc)
+
+    def _snapshot_verify_window(
+        self,
+        *,
+        rows,
+        slots,
+        prefix,
+        width: int,
+        role: str,
+        expected_epoch=None,
+        num_padding: Optional[int] = None,
+    ) -> int:
+        """The owner serializes windows on the compute stream.
+
+        State and index writes go straight to the slot. Raw stays in a batch
+        view until acceptance, so its durable copy is already a snapshot.
+        Shape-dependent scratch is retained across rounds, independently for
+        the target and the draft pool.
+        """
+        epoch = self.next_csa_epoch()
+        if expected_epoch is not None and epoch != expected_epoch:
+            raise RuntimeError("CSA snapshot epoch does not match the verify input")
+        if not 0 < width <= self.csa_ring_size - 2:
+            raise ValueError(f"CSA window {width} exceeds ring capacity")
+        bs = rows.numel()
+        if bs > self.csa_raw_batch.shape[1]:
+            raise ValueError("CSA batch exceeds raw ring capacity")
+        if num_padding is not None and not 0 <= num_padding <= bs:
+            raise ValueError("Invalid CSA padding count")
+        valid = rows > 0
+        slot_valid = (slots > 0) & (slots < self.csa_num_request_slots)
+        # Only the snapshot knows how many owners can write. A short commit
+        # must also restore the owners omitted from its input. Without a host
+        # count, cover the complete physical batch, including the reserved slot.
+        restore_count = bs - (num_padding or 0)
+        slots_ok = (~valid | slot_valid).all()
+        live_count = valid.sum()
+        if num_padding:
+            slots_ok = slots_ok & (live_count == restore_count)
+        KdaCheck.SLOT.require(self, slots_ok)
+        slots = slots.masked_fill(~(valid & slot_valid), 0).long()
+        ring = self.csa_ring_pool
+        self.csa_raw_batch[:, :bs].copy_(ring.raw_state.index_select(1, slots))
+        offsets = torch.arange(width, device=rows.device)
+        cols = (prefix[:, None] + offsets) % self.csa_ring_size
+        loc = slots[:, None] * self.csa_ring_size + cols
+        n = loc.numel()
+        storage = getattr(self, "_snapshot_storage", None)
+        if storage is None or storage[0].shape[0] < n:
+            storage = self._snapshot_storage = tuple(
+                state.new_empty((n, state.shape[0], state.shape[-1]))
+                for state in (ring.state, ring.idx_state)
+            )
+        for state, saved in zip((ring.state, ring.idx_state), storage):
+            torch.index_select(
+                state.flatten(1, 2),
+                1,
+                loc.flatten(),
+                out=saved[:n].view(state.shape[0], n, state.shape[-1]),
+            )
+        self._snapshot_epoch = epoch
+        self._verify_snapshot = SimpleNamespace(
+            role=role,
+            epoch=epoch,
+            rows=rows.clone(),
+            slots=slots,
+            cols=cols,
+            loc=loc,
+            width=width,
+            offsets=offsets,
+            valid=valid,
+            live_count=live_count,
+            restore_count=restore_count,
+        )
+        return epoch
+
+    def restore_verify_rings(
+        self, keep: Optional[torch.Tensor] = None, **commit
+    ) -> None:
+        """Roll back flat locations by mask or close a slot-owned window by epoch."""
+        if keep is None:
+            self._restore_verify_window(**commit)
+        elif commit:
+            raise TypeError("Expected a CSA keep mask or a verify window commit")
+        else:
+            self._restore_ring_locations(keep)
+
+    def _restore_verify_window(self, *, rows, accept_lens, role: str, epoch: int) -> None:
+        """Keep only accepted writes. The physical pages stay behind the causal cut."""
+        snap = self._verify_snapshot
+        if (
+            not isinstance(snap, SimpleNamespace)
+            or snap.epoch != epoch
+            or snap.role != role
+        ):
+            raise RuntimeError("CSA commit does not match the in-flight ring snapshot")
+        n = rows.numel()
+        bs = snap.rows.numel()
+        # Stable order supports holes in a graph bucket. The replay and eager
+        # runners supply the padding count, so ordinary commits only copy live rows.
+        batch = torch.arange(bs, device=rows.device)
+        if n != bs or snap.restore_count != bs:
+            batch = torch.sort(batch + (~snap.valid).long() * bs).indices[
+                : snap.restore_count
+            ]
+        bad_shape = n != accept_lens.numel() or n > bs
+        if bad_shape or n > snap.restore_count:
+            commit_ok = snap.valid.new_zeros(())
+            accept_lens = torch.zeros_like(batch)
+        else:
+            submitted = batch if n == snap.restore_count else batch[:n]
+            commit_ok = (
+                (snap.live_count == n)
+                & (snap.rows[submitted] == rows).all()
+                & ((accept_lens >= 0) & (accept_lens <= snap.width)).all()
+            )
+            if n < snap.restore_count:
+                accept_lens = torch.nn.functional.pad(
+                    accept_lens.reshape(-1), (0, snap.restore_count - n)
+                )
+        if snap.restore_count:
+            ring = self.csa_ring_pool
+            loc = snap.loc[batch].flatten()
+            raw_loc = (batch[:, None] * self.csa_ring_size + snap.cols[batch]).flatten()
+            # Invalid commits restore the full window, including on NPU where
+            # the error is surfaced only when the scheduler consumes this step.
+            keep = (commit_ok & (snap.offsets < accept_lens.reshape(-1, 1))).reshape(
+                1, -1, 1
+            )
+            for state, saved in zip(
+                (ring.state, ring.idx_state), self._snapshot_storage
+            ):
+                old = saved[: snap.loc.numel()].view(
+                    state.shape[0], *snap.loc.shape, -1
+                )
+                old = old.index_select(1, batch).flatten(1, 2)
+                flat = state.flatten(1, 2)
+                flat.index_copy_(
+                    1, loc, torch.where(keep, flat.index_select(1, loc), old)
+                )
+            durable = ring.raw_state.flatten(1, 2)
+            work = self.csa_raw_batch.flatten(1, 2)
+            raw = torch.where(
+                keep, work.index_select(1, raw_loc), durable.index_select(1, loc)
+            )
+            work.index_copy_(1, raw_loc, raw)
+            if role != "proposal":
+                durable.index_copy_(1, loc, raw)
+        self.clear_verify_snapshot()
+        # A synchronous failure must not leave a dirty, in-flight snapshot.
+        if bad_shape:
+            raise ValueError("CSA commit has a different request count")
+        KdaCheck.ACCEPT.require(self, commit_ok)
 
     def clear_verify_snapshot(self) -> None:
         self._verify_snapshot = None

@@ -87,3 +87,47 @@ def prepare_verify(pending, slots, starts, indices, accepted, history, verify_to
         verify_tokens,
         max(32, triton.next_power_of_2(padded)),
     )
+
+
+@triton.jit
+def _write_rows(
+    dest,
+    slots,
+    src,
+    row_stride: tl.constexpr,
+    head_stride: tl.constexpr,
+    head_size: tl.constexpr,
+    row_size: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + row).to(tl.int64)
+    if slot > 0:
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        val = tl.load(src + row * row_size + col, col < row_size, other=0)
+        # Ring windows use only the first T records of each L-record head.
+        dst_col = (col // head_size) * head_stride + (col % head_size)
+        tl.store(dest + slot * row_stride + dst_col, val, col < row_size)
+
+
+def write_rows(dest, slots, values):
+    """Graph-safe scatter to a 1-based pool. Invalid rows issue no stores."""
+    if (
+        dest.shape[1:] != values.shape[1:]
+        or slots.numel() != values.shape[0]
+        or not dest[0, 0].is_contiguous()
+        or not values.is_contiguous()
+    ):
+        raise ValueError("Invalid KDA row scatter layout")
+    block = 1024
+    row_size = values[0].numel()
+    _write_rows[(slots.numel(), triton.cdiv(row_size, block))](
+        dest,
+        slots,
+        values,
+        dest.stride(0),
+        dest.stride(1),
+        values.stride(1),
+        row_size,
+        block,
+    )

@@ -1353,6 +1353,18 @@ class LogitsProcessor(nn.Module):
             )
             if self.use_attn_tp_group:
                 logits = self._gather_attn_tp_logits(logits)
+            elif (
+                self.use_narrow_lm_head_tp_group
+                and self.do_tensor_parallel_all_gather_dp_attn
+                and logits_metadata.orig_dp_padding_mode is not None
+                and logits_metadata.orig_dp_padding_mode.is_sum_len()
+                and get_parallel().tp_size % self.lm_head_tp_size == 0
+                and self._has_narrow_lm_head(lm_head)
+            ):
+                # SUM_LEN replicated all token rows before the projection.
+                # Each LM-head group already owns the entire vocabulary.
+                # Gathering over model TP would repeat it TP / head_tp times.
+                logits = get_parallel().lmhead_tp_group.all_gather(logits, dim=-1)
             elif self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata
             ):
@@ -1627,20 +1639,20 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
         lm_head: Optional[VocabParallelEmbedding] = None,
     ) -> bool:
-        """Whether this batch's LM head runs on its own narrower TP group.
+        """Whether this batch can exchange equal row blocks by all-to-all.
 
-        The narrower-group path needs every participating rank to hold the
-        same padded row count, which is exactly the MAX_LEN DP layout, and it
-        only holds when the head really is sharded at that width; tied
-        embeddings reuse ``embed_tokens`` and keep the model TP group. Other
-        layouts keep the stock gather + scatter.
+        MAX_LEN pads every rank to the same row count. SUM_LEN uses a global
+        token gather and scatter, with a group-local vocabulary gather for a
+        sharded head. Tied embeddings keep the model TP group.
         """
-        if not (
+        return (
             self.use_narrow_lm_head_tp_group
             and logits_metadata.orig_dp_padding_mode is not None
             and logits_metadata.orig_dp_padding_mode.is_max_len()
-        ):
-            return False
+            and self._has_narrow_lm_head(lm_head)
+        )
+
+    def _has_narrow_lm_head(self, lm_head: VocabParallelEmbedding | None) -> bool:
         # Every rank of the LM-head group must own a disjoint row block: only
         # pure DP (attention TP width 1) makes each rank a distinct DP replica.
         # With attn_tp > 1 the ranks of one replica hold the same logical rows

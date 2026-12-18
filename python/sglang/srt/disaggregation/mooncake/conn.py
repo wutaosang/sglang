@@ -53,6 +53,12 @@ from sglang.srt.disaggregation.common.utils import (
     unpack_int_lists,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake import kda_direct as kd
+from sglang.srt.disaggregation.mooncake.kda_connection import (
+    DirectManagerMixin,
+    DirectReceiverMixin,
+    DirectSenderMixin,
+)
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
@@ -370,7 +376,7 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
-class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+class MooncakeKVManager(DirectManagerMixin, StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
 
     AUX_DATA_HEADER = b"AUX_DATA"
@@ -393,8 +399,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             enable_custom_mem_pool, custom_mem_pool_type
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+        if self.kda_direct and envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() != "te":
+            raise ValueError("KDA direct requires the Mooncake TE engine")
         self.init_engine()
-        self.transport = MooncakeTransport(engine=self.engine)
+        self.transport = MooncakeTransport(
+            engine=self.engine, strict_registration=self.kda_direct
+        )
         # Staging rings and DCP pack buffers by base address: they reach
         # register_fn as bare (ptr, size), and their senders hold that base.
         self._staging_keys: Dict[int, MooncakeBufferKey] = {}
@@ -407,6 +417,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._peers: Dict[str, PeerBuffers] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        if self.kda_direct:
+            self._init_kda_direct()
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
@@ -463,7 +475,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 envs.SGLANG_DISAGGREGATION_THREAD_POOL_SIZE.get()
             )
             if transfer_thread_pool_size is None:
-                transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
+                floor = kd.LANES if self.kda_direct else 4
+                transfer_thread_pool_size = min(
+                    max(floor, int(0.5 * cpu_count) // 8), 12
+                )
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
             self.transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(transfer_queue_size)
@@ -472,13 +487,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"The environment variable SGLANG_DISAGGREGATION_THREAD_POOL_SIZE={transfer_thread_pool_size} must be "
                 f"greater than or equal to SGLANG_DISAGGREGATION_QUEUE_SIZE={transfer_queue_size}."
             )
+            # Direct workers coordinate rooms on dedicated threads. Share
+            # their lane pool so a single room can use the full thread budget.
+            pool_count = 1 if self.kda_direct else transfer_queue_size
             self.executors = [
                 concurrent.futures.ThreadPoolExecutor(
-                    transfer_thread_pool_size // transfer_queue_size,
+                    transfer_thread_pool_size // pool_count,
                     initializer=bind_thread_to_device,
                     initargs=(self.kv_args.gpu_id,),
                 )
-                for _ in range(transfer_queue_size)
+                for _ in range(pool_count)
             ]
             self.enable_custom_mem_pool, self.custom_mem_pool_type = (
                 check_mooncake_custom_mem_pool_enabled()
@@ -486,9 +504,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_buffers(len(self.transfer_queues))
-            for i, (queue, executor) in enumerate(
-                zip(self.transfer_queues, self.executors)
-            ):
+            for i, queue in enumerate(self.transfer_queues):
+                executor = self.executors[0 if self.kda_direct else i]
                 # Track the thread so teardown() can join it: otherwise every
                 # P->D->P flip that re-enters PREFILL leaks threads
                 # (each parked forever in FastQueue.get()).
@@ -560,6 +577,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.transport.register_all(self._kv_args_registrations())
 
     def deregister_buffer_to_engine(self):
+        if self.kda_direct:
+            raise RuntimeError(
+                "Live KDA direct memory cannot be detached. Restart both PD roles."
+            )
         self.transport.deregister([r.key for r in self._kv_args_registrations()])
 
         if hasattr(self, "connection_pool"):
@@ -573,6 +594,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         The KV cache pool memory is owned by the scheduler and is NOT freed
         here; only mooncake-side registrations / sockets are released.
         """
+        if self.kda_direct:
+            raise RuntimeError("Runtime role switching is unavailable with KDA direct")
         self._stopped = True
 
         # Stop the failed-session probe loop (PREFILL role) if running.
@@ -3358,6 +3381,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                if getattr(self, "kda_direct", False) is True:
+                    self._kda_work(kv_chunk, executor)
+                    continue
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -3898,7 +3924,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
+                if getattr(self, "kda_direct", False) is True:
+                    try:
+                        if waiting_req_bytes[0] == kd.ABORT:
+                            self._kda_abort(waiting_req_bytes)
+                        elif waiting_req_bytes[0] == b"None":
+                            self._kda_register(
+                                waiting_req_bytes,
+                                KVArgsRegisterInfo.from_zmq(waiting_req_bytes),
+                            )
+                        else:
+                            self._kda_route(
+                                waiting_req_bytes,
+                                TransferInfo.from_zmq(waiting_req_bytes),
+                            )
+                    except Exception:
+                        logger.exception("Rejected KDA direct bootstrap message")
+                    continue
                 room = waiting_req_bytes[0].decode("ascii")
+                # An old connection may outlive a role restart. Direct traffic
+                # must never be interpreted as legacy TP1 state writes.
+                if (
+                    waiting_req_bytes[0] == kd.ABORT
+                    or (room == "None" and len(waiting_req_bytes) == 25)
+                    or (room.isdecimal() and len(waiting_req_bytes) == 11)
+                ):
+                    logger.error("Rejected direct KDA message on a legacy endpoint")
+                    continue
                 # Staging: decode reports consumption watermark back to prefill
                 if room == "WATERMARK":
                     handle_watermark_msg(self._staging_ctx, waiting_req_bytes)
@@ -3973,6 +4025,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 msg = recv()
                 if msg is None:
                     continue
+                if getattr(self, "kda_direct", False) is True:
+                    try:
+                        self._kda_receive(msg)
+                    except Exception:
+                        logger.exception("Rejected KDA direct control message")
+                    continue
+                if msg[0] in (kd.RESULT, kd.REGISTERED, kd.DRAINED):
+                    logger.error("Rejected direct KDA reply on a legacy endpoint")
+                    continue
                 if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
                     self._handle_aux_data(msg)
                     continue
@@ -4019,6 +4080,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        chunk_seq: Optional[int] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
@@ -4046,6 +4108,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             trace_ctx=trace_ctx,
             wait_event=wait_event,
             indices_event=indices_event,
+            chunk_seq=chunk_seq,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return
@@ -4057,8 +4120,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return
 
         kv_chunk.send_record = self.send_record(bootstrap_room)
-        self._queue_transfer_chunk(kv_chunk)
         self.note_send_enqueued(bootstrap_room)
+        self._queue_transfer_chunk(kv_chunk)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
         # NOTE(shangming): sharding according to the dst_infos to make sure
@@ -4253,7 +4316,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ]
 
 
-class MooncakeKVSender(CommonKVSender):
+class MooncakeKVSender(DirectSenderMixin, CommonKVSender):
     supports_host_tensor_indices = True
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
@@ -4263,8 +4326,11 @@ class MooncakeKVSender(CommonKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
+        *,
+        final: Optional[bool] = None,
     ):
         super().send(
+            final=final,
             kv_indices=kv_indices,
             state_indices=state_indices,
             num_kv_tokens=num_kv_tokens,
@@ -4272,7 +4338,7 @@ class MooncakeKVSender(CommonKVSender):
         )
 
 
-class MooncakeKVReceiver(CommonKVReceiver):
+class MooncakeKVReceiver(DirectReceiverMixin, CommonKVReceiver):
     pass
 
 

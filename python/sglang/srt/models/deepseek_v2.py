@@ -1701,6 +1701,12 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states.device,
             )
 
+        valid = getattr(forward_batch, "kda_valid_rows", None)
+        if valid is not None:
+            from sglang.srt.model_executor.kda_batch import mask_kda_routing
+
+            mask_kda_routing(valid, topk_output.topk_ids, topk_output.topk_weights)
+
         if sbo_overlap_dispatch_flag:
             shared_output = None
 

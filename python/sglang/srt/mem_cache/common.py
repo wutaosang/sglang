@@ -144,13 +144,17 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
+    # Probe limits count KV positions, whereas a bigram key caps raw tokens.
+    lookahead = getattr(tree_cache, "state_key_lookahead", False) is True
+    if lookahead and key_limit is not None:
+        key_limit += 1
     # Avoid a factory call and keyword dispatch on each prefix probe.
     if is_mm_page_proof_namespace(req.cache_salt):
         token_ids = req.cache_key_token_ids(token_ids)
     return RadixKey(
         token_ids,
         req.extra_key,
-        False,  # is_bigram
+        lookahead,
         key_limit,
         req.cache_salt,
         req._user_cache_salt,

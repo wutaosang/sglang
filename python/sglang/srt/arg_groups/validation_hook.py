@@ -314,10 +314,110 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
+def _check_kda_direct(cfg: Any) -> None:
+    from sglang.srt.kda_layout import validate_kda_topology
+
+    if not cfg.kda_direct:
+        raise ValueError("--kda-tp-size requires --kda-direct")
+    validate_kda_topology(
+        cfg.disaggregation_mode,
+        cfg.kda_tp_size,
+        cfg.tp_size,
+        cfg.attn_dp_size,
+        cfg.ep_size,
+        cfg.nnodes,
+    )
+    if cfg.moe_a2a_backend != "ascend_ops":
+        raise ValueError("KDA direct requires --moe-a2a-backend ascend_ops")
+    if cfg.page_size != 256 or envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() != "te":
+        raise ValueError(
+            "KDA direct requires --page-size 256 and SGLANG_MOONCAKE_TRANSFER_ENGINE=te"
+        )
+    if not cfg.max_running_requests or cfg.max_running_requests < cfg.attn_dp_size:
+        raise ValueError("KDA direct needs at least one running request per owner")
+    if (
+        cfg.device != "npu"
+        or cfg.pp_size != 1
+        or cfg.attn_cp_size != 1
+        or cfg.dcp_size != 1
+        or cfg.dp_size != 1
+        or cfg.enable_layernorm_sp
+        or cfg.kda_dwdp_size
+        or cfg.enable_two_batch_overlap
+    ):
+        raise ValueError(
+            "KDA direct requires NPU, PP1, CP1, DCP1 and no SP, DWDP or TBO"
+        )
+    # Prefill may reuse locally cached pages. The direct write still covers
+    # the whole prompt because decode starts with an empty destination.
+    if cfg.disaggregation_decode_enable_radix_cache or (
+        cfg.disaggregation_mode == "decode" and not cfg.disable_radix_cache
+    ):
+        raise ValueError(
+            "KDA direct decode requires --disable-radix-cache and no decode radix cache"
+        )
+    if cfg.disaggregation_mode == "prefill" and not cfg.disable_radix_cache:
+        if cfg.mamba_radix_cache_strategy == "no_buffer":
+            raise ValueError("KDA direct prefill radix requires Mamba tracking buffers")
+        if cfg.enable_multi_layer_eagle:
+            raise ValueError("KDA direct prefill radix requires single-layer NextN")
+        if cfg.enable_int8_mamba_checkpoint:
+            raise ValueError(
+                "KDA direct prefill radix needs CSA rings, which int8 Mamba "
+                "checkpoints do not store"
+            )
+    if (
+        cfg.disaggregation_transfer_backend != "mooncake"
+        or cfg.disaggregation_decode_allocation_policy != "early"
+        or cfg.disaggregation_decode_host_receive_threshold != 1
+        or cfg.disaggregation_decode_enable_offload_kvcache
+        or cfg.enable_pd_role_switch
+        or cfg.enable_unified_memory
+        or cfg.disaggregation_enable_kv_checksum
+        or cfg.optimistic_prefill_attempts
+        or cfg.enable_hisparse
+        or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        or envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
+        or envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
+        or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+        or not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+    ):
+        raise ValueError(
+            "KDA direct requires static Mooncake PD, early allocation, DP sync, "
+            "deferred release, no staging, role switch, "
+            "offload, overlap plan stream, optimistic prefill, KV checksum or AUX TCP"
+        )
+    if cfg.speculative_algorithm is not None:
+        if (
+            cfg.speculative_algorithm not in ("EAGLE", "NEXTN")
+            or cfg.speculative_eagle_topk != 1
+            or cfg.speculative_adaptive
+            or not cfg.speculative_num_steps
+            or cfg.speculative_num_steps < 1
+            or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
+        ):
+            raise ValueError("KDA direct requires single-chain NEXTN with T=steps+1")
+        if cfg.disaggregation_mode == "decode" and (
+            not cfg.enable_linear_replayssm_spec
+            or os.getenv("SGLANG_NPU_MEGAKDA_LAZY_REPLAY") != "1"
+        ):
+            raise ValueError("KDA direct NEXTN decode requires lazy ReplaySSM-spec")
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
     cfg = resolving_view(server_args)
+
+    if cfg.kda_direct or cfg.kda_tp_size != 1:
+        _check_kda_direct(cfg)
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+
+        if (
+            getattr(model_config_of(server_args).hf_config, "model_type", None)
+            != "glm_csa"
+        ):
+            raise ValueError("--kda-direct is only supported for glm_csa")
 
     # Check parallel size constraints (offset joiners run per-cohort tp_size).
     if not ep_offset_joiner_of(cfg):

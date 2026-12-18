@@ -265,7 +265,10 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
             return hit[2], hit[3]
     valid = None
     draft = getattr(forward_batch, "_draft_gate_rows", None)
-    if draft is not None and draft[0] is bound and draft[1].numel() == num_tokens:
+    owner_rows = getattr(forward_batch, "kda_valid_rows", None)
+    if owner_rows is not None:
+        valid = owner_rows
+    elif draft is not None and draft[0] is bound and draft[1].numel() == num_tokens:
         valid = draft[1]
     elif bound is not None:
         valid = (
@@ -331,7 +334,9 @@ def run_mega_gate(
             routed_scaling_factor if in_buffer or fused_in_topk else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
-        scoring_func=moe.topk.topk_config.scoring_func,
+        scoring_func=(
+            moe.topk.score_func if moe.is_hash else moe.topk.topk_config.scoring_func
+        ),
         bias=moe.gate.e_score_correction_bias,
         image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
         image_token_mask=image,

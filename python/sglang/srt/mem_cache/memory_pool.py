@@ -611,6 +611,8 @@ class ReqToTokenPool:
 
 
 class MambaPool:
+    kda_tp_size: int = 1
+    megakda_lazy_pending: Optional[torch.Tensor] = None
     host_capacity_tokens: Optional[int] = None
     host_capacity_bytes: Optional[int] = None
 
@@ -771,6 +773,8 @@ class MambaPool:
         enable_linear_lossless_verify: bool = False,
         replayssm_request_ring: bool = False,
         allocate_intermediate_ssm: bool = True,
+        kda_tp_size: int = 1,
+        kda_prefill_only: bool = False,
     ):
         conv_state_shape = cache_params.shape.conv
         temporal_state_shape = cache_params.shape.temporal
@@ -782,7 +786,34 @@ class MambaPool:
         num_mamba_layers = len(mamba_layer_ids)
         self.mamba_layer_ids = list(mamba_layer_ids)
 
-        self.size = size
+        # Allocator and slot siblings always address the owner's logical rows.
+        # Only tensors in this constructor use the sharded physical row count.
+        self.size = self.kda_owner_capacity = size
+        self.kda_tp_size = kda_tp_size
+        self.kda_generation = None
+        if kda_tp_size > 1:
+            from sglang.srt.kda_layout import KdaCheck, KdaPoolLayout, kda_record_length
+
+            if not cache_params.is_kda or replayssm_request_ring or envelope_layout:
+                raise ValueError(
+                    "KDA TP requires a static KDA pool with slot-indexed replay"
+                )
+            size = KdaPoolLayout(size, kda_tp_size).physical_slots
+            self.kda_generation = torch.zeros(
+                size + 1, dtype=torch.int64, device=device
+            )
+            if self.kda_generation.device.type == "npu":
+                self.kda_failures = torch.zeros(
+                    len(KdaCheck), dtype=torch.bool, device=device
+                )
+            # Local u -> request row, immutable generation, next prefix length.
+            # The graph reads this independently of the shared head table.
+            self.kda_owner_binding = torch.zeros(
+                (3, self.kda_owner_capacity + 1), dtype=torch.int64, device=device
+            )
+            linear_replayssm_cache_len = kda_record_length(
+                linear_replayssm_cache_len, speculative_num_draft_tokens or 1
+            )
         self.device = device
         self.debug_memory_pool = envs.SGLANG_DEBUG_MEMORY_POOL.get()
         self.enable_linear_replayssm = enable_linear_replayssm
@@ -1005,7 +1036,7 @@ class MambaPool:
                         device=device,
                     )
 
-            if speculative_num_draft_tokens is not None:
+            if speculative_num_draft_tokens is not None and not kda_prefill_only:
                 # Cache intermediate SSM states per draft token during target verify
                 # Shape: [num_layers, size + 1, speculative_num_draft_tokens, HV, V, K]
                 #
@@ -1104,7 +1135,10 @@ class MambaPool:
                     )
                 )
                 self._intermediate_conv_window_phys = []
-                if dedup_conv_window:
+                if kda_tp_size > 1 and enable_linear_replayssm_spec:
+                    # Ascend updates the expanded persistent Conv window in place.
+                    intermediate_conv_window_cache = []
+                elif dedup_conv_window:
                     win_len = cache_params.shape.conv_kernel - 1
                     self.conv_window_axis = self._detect_conv_window_axis(
                         conv_state_shape, win_len
@@ -1364,6 +1398,12 @@ class MambaPool:
 
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        if self.kda_tp_size > 1:
+            # Local indices address CSA. Sharded rows are prepared collectively
+            # before the sender is given their addresses.
+            for sibling in self._slot_siblings:
+                sibling.reset_slots(indices)
+            return
         if self.megakda_lazy_pending is not None:
             self.megakda_lazy_pending.index_fill_(0, indices.long(), 0)
         for sibling in self._slot_siblings:
@@ -1415,6 +1455,10 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        if self.kda_tp_size > 1:
+            raise RuntimeError(
+                "KDA direct does not support owner-only checkpoint copies"
+            )
         if self.megakda_lazy_pending is not None:
             if self.debug_memory_pool:
                 assert not self.megakda_lazy_pending[src_indices.long()].any().item()
@@ -1728,7 +1772,17 @@ class HybridReqToTokenPool(ReqToTokenPool):
         replayssm_request_ring: bool = False,
     ):
         self.state = StateStorage.empty(self.state_sub_pool)
+        direct = {}
+        if _is_npu and cache_params.is_kda:
+            from sglang.srt.runtime_context import get_disagg
+
+            if get_disagg().kda_direct:
+                direct = dict(
+                    kda_tp_size=get_parallel().kda_tp_size,
+                    kda_prefill_only=get_disagg().disaggregation_mode == "prefill",
+                )
         self.mamba_pool = self.mamba_pool_cls(
+            **direct,
             size=mamba_size,
             spec_state_size=mamba_spec_state_size,
             cache_params=cache_params,

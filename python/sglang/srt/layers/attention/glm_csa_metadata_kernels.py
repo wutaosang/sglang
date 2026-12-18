@@ -6,7 +6,7 @@ import triton.language as tl
 
 @triton.jit
 def _compressor_metadata(
-    Seq,
+    Live,
     Start,
     Lens,
     Slots,
@@ -19,7 +19,6 @@ def _compressor_metadata(
     RowRequest,
     BlockIds,
     Counts,
-    raw_bs,
     BS: tl.constexpr,
     DN: tl.constexpr,
     N: tl.constexpr,
@@ -35,20 +34,21 @@ def _compressor_metadata(
     valid = t < BS * DN
     r = t // DN
     j = t % DN
-    seq = tl.load(Seq + r, valid, 0)
+    live = tl.load(Live + r, valid, 0).to(tl.int1)
     start = tl.load(Start + r, valid, -1)
     length = tl.load(Lens + r, valid, 0)
     slot = tl.load(Slots + r, valid, 0)
-    tl.store(Ghost + t, seq == 0, valid)
-    tl.store(Cycle + t, slot, valid)
-    tl.store(RowRequest + t, tl.where(r < raw_bs, r, 0), valid)
+    # A real request can have an empty prefix. Only reserved rows are ghosts.
+    tl.store(Ghost + t, ~live, valid)
+    tl.store(RowRequest + t, r, valid)
 
-    # A short prefix can have a negative start even when seq != 0.
-    length = tl.where(start < 0, 0, length)
+    length = tl.where(live, length, 0)
     start = tl.maximum(start, 0)
     first = start // RATIO
     count = (start + length) // RATIO - first
     head = valid & (j == 0)
+    # cu_seqlens has BS segments, even for a multi-token verify window.
+    tl.store(Cycle + r, slot, head)
     tl.store(CleanStart + r, start, head)
     tl.store(CleanLen + r, length, head)
     tl.store(Counts + r, tl.minimum(count, N), head)
@@ -65,6 +65,7 @@ def _compressor_metadata(
 @triton.jit
 def _raw_window(
     Positions,
+    Ghost,
     RawIdx,
     KeyLens,
     T: tl.constexpr,
@@ -79,18 +80,21 @@ def _raw_window(
     valid = i < T * W
     t = i // W
     pos = tl.load(Positions + t * STRIDE, valid, 0).to(tl.int32)
+    ghost = tl.load(Ghost + t, valid, 1).to(tl.int1)
     # Match torch.floor_divide for negative padding positions too.
     x = pos + 1
     visible = tl.where(x < 0, -((-x + RATIO - 1) // RATIO), x // RATIO)
     absolute = tl.maximum(visible - 1, 0) * RATIO + i % W
-    tl.store(RawIdx + i, tl.where(absolute <= pos, absolute % RING, -1), valid)
-    tl.store(KeyLens + t, tl.minimum(visible, MAX_NBLK), valid & (i % W == 0))
+    keep = (absolute <= pos) & ~ghost
+    tl.store(RawIdx + i, tl.where(keep, absolute % RING, -1), valid)
+    keys = tl.where(ghost, 0, tl.minimum(visible, MAX_NBLK))
+    tl.store(KeyLens + t, keys, valid & (i % W == 0))
 
 
-def prepare_compressor(meta, table, ratio, raw_bs):
+def prepare_compressor(meta, table, ratio):
     block = 128
     _compressor_metadata[(triton.cdiv(meta.T, block),)](
-        meta.seq_lens,
+        meta.valid,
         meta.start_pos,
         meta.lens,
         meta.state_slots,
@@ -103,7 +107,6 @@ def prepare_compressor(meta, table, ratio, raw_bs):
         meta.row_request,
         meta.comp_block_ids,
         meta.comp_offsets_i32,
-        raw_bs,
         meta.bs,
         meta.dn,
         meta.max_new,
@@ -122,6 +125,7 @@ def update_raw_window(meta, positions, ratio):
     block = 128
     _raw_window[(triton.cdiv(meta.T * meta.raw_width, block),)](
         positions,
+        meta.ghost,
         meta.raw_idx,
         meta.indexer_key_lens,
         meta.T,

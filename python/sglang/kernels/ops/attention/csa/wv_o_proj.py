@@ -13,12 +13,12 @@ Interface: v41f_wv_o_proj(o_attn, wo_a, (wo_b, scale), y)
 from functools import lru_cache
 
 import torch
-import torch_npu
+import torch_npu  # noqa: F401  # Register the Ascend device backend.
 import tilelang
 import tilelang.ascend.language as T
 from tvm.script.ir_builder import IRBuilder
 
-__all__ = ['v41f_wv_o_proj', 'build', 'allocate', 'CASES', 'LENGTHS']
+__all__ = ['v41f_wv_o_proj', 'prepare_for_tokens', 'build', 'allocate', 'CASES', 'LENGTHS']
 
 # --- launch helpers & shared C++ adapters ---
 FIELDS = ('a', 'b', 'bs', 'sf', 'x', 'xa', 'y', 'z')
@@ -1741,6 +1741,12 @@ def build(t):
     if t in _DRAIN_CFG: return _fused_drain(t)
     if t <= 256: return _fused_four(t)
     raise ValueError(f'No single-tile kernel for T={t}; call v41f_wv_o_proj directly for arbitrary T >= 1')
+
+
+def prepare_for_tokens(t):
+    """Compile and verify every required chunk before the first device write."""
+    for chunk in dict.fromkeys(_plan_chunks(t)):
+        build(chunk)
 
 
 def allocate(x):

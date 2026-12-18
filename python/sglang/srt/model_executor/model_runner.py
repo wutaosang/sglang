@@ -907,6 +907,14 @@ class ModelRunner:
 
                 prepare_decode_pod(self.model, self.device, pod_topology)
         allocate_deep_gemm_mega_moe_buffers(self.model)
+        if _is_npu and not self.is_draft_worker and get_parallel().kda_tp_size > 1:
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                prepare_kda_tp_weights,
+            )
+
+            prepare_kda_tp_weights(
+                self.model, get_spec().speculative_num_draft_tokens or 1
+            )
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -2325,6 +2333,17 @@ class ModelRunner:
                     pp_proxy_tensors=pp_proxy_tensors,
                 )
                 return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+
+            if _is_npu and get_parallel().kda_tp_size > 1:
+                from sglang.srt.distributed.kda_parallel import get_kda_batch_size
+
+                # The scheduler has already selected one physical batch for every
+                # phase of this round, including ranks whose live batch is idle.
+                if bucket := get_kda_batch_size():
+                    ret = self.eager_runner.execute_kda(
+                        forward_batch, bucket, pp_proxy_tensors=pp_proxy_tensors
+                    )
+                    return ModelRunnerOutput(logits_output=ret, can_run_graph=False)
 
             # DP / MLP-sync padding + attn-tp normalization. Only the decode
             # cuda-graph path above pre-pads its static buffers and returns
