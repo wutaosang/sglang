@@ -86,6 +86,10 @@ INDEXER_MAX_BLOCK = 1024
 # ``indexer_block_size == 128`` (``--page-size 256`` at ratio 2).
 INDEXER_MXFP8_BLOCKS_PER_PAGE = 128
 
+# SFA aligns its compressed-cache page width with the indexer's
+# 128-block key page (``--page-size 256`` with ratio 2).
+SFA_BLOCKS_PER_PAGE = INDEXER_MXFP8_BLOCKS_PER_PAGE
+
 
 def indexer_block_size(page_size: int, ratio: int) -> int:
     """Rows per indexer key page, from the token page size and compress ratio.
@@ -637,6 +641,15 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             )
         return self._indexer_block_size
 
+    def sfa_block_size(self) -> int:
+        """Compressed blocks per page for SFA (128 when page-aligned, else 1)."""
+        if (
+            self.csa_dcp_size == 1
+            and self.csa_page_size // self.csa_ratio == SFA_BLOCKS_PER_PAGE
+        ):
+            return SFA_BLOCKS_PER_PAGE
+        return 1
+
     def indexer_key_view(self, layer_id: int) -> torch.Tensor:
         """This layer's compressed indexer keys in the operator's ``PA_BSND``
         layout, ``[num_pages, block_size, 1, index_head_dim]``.
@@ -810,14 +823,26 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         page = block[..., ::block_size] // block_size
         return page if page.dtype == torch.int32 else page.to(torch.int32)
 
-    def csa_block_table(self, block_slots: torch.Tensor) -> torch.Tensor:
-        """Physical compressed block ids for the SFA ``blk_table``.
+    def csa_block_table(
+        self,
+        block_slots: torch.Tensor,
+        *,
+        check_align: bool = False,
+        block_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Physical compressed block or page ids for the SFA ``blk_table``.
 
-        Non-DCP: the global block id ``slot // ratio``.  DCP: the compacted
-        local physical block ids of this rank's owned blocks.  The SFA's
-        ``comp_idx`` indexes this table, so it must map a request-relative
-        block index to the pool row the operator reads.
+        Non-DCP with ``sfa_block_size() > 1`` (128 compressed blocks per
+        256-token page): returns page indices aligned with
+        :meth:`indexer_page_table`.  Otherwise (DCP or non-256 page size),
+        returns the global or compacted local physical block id ``slot // ratio``.
         """
+        if self.sfa_block_size() > 1:
+            return self.indexer_page_table(
+                block_slots,
+                check_align=check_align,
+                block_ids=block_ids,
+            )
         if (
             self.csa_dcp_size == 1
             and _div_stride_to_int32 is not None
@@ -1265,23 +1290,29 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
     def comp_cache_view(self, layer_id: int) -> torch.Tensor:
         """This layer's compressed KV in the SFA operator's paged layout.
 
-        ``[num_blocks, 1, 1, head_dim]`` over the block-addressed
-        ``csa_comp_kv``.  Each compressed block is one row, so the operator's
-        ``page_size`` is 1 and a block-table entry is the compressed block id
-        (``block_end_slot // ratio``) directly.
+        When :meth:`sfa_block_size` is 128 (``--page-size 256`` with ratio 2,
+        non-DCP), returns ``[num_pages, 128, 1, row_width]`` aligned with
+        :meth:`indexer_key_view` for both prefill and decode SFA.
 
-        This is a pure view of the kv-pool's buffer, so it follows the pool's
-        block addressing and is independent of the token ``page_size``: a
-        server run with ``--page-size 128`` still has one row per compressed
-        block.
-
-        Under DCP this view is this rank's page-interleaved shard, and the
-        block table passed alongside it (``csa_block_table``) holds the
-        compacted local physical block ids.  Prefill needs the full history and
-        uses :meth:`gather_csa_comp` instead of this view.
+        Otherwise (DCP or non-256 page size), returns
+        ``[num_blocks, 1, 1, row_width]`` (``page_size == 1``) addressed by
+        compressed block id directly.  Under DCP this view is this rank's
+        page-interleaved shard, and ``csa_block_table`` holds the compacted
+        local physical block ids.
         """
         i = self._csa_index(layer_id)
-        return self.csa_comp_kv[i].view(-1, 1, 1, self.csa_comp_row_width)
+        block = self.sfa_block_size()
+        if block == 1:
+            return self.csa_comp_kv[i].view(-1, 1, 1, self.csa_comp_row_width)
+        rows = self.csa_comp_kv[i].shape[0]
+        if rows % block != 0:
+            raise ValueError(
+                f"GLM-CSA SFA comp cache needs {rows} rows to be a "
+                f"multiple of {block}"
+            )
+        return self.csa_comp_kv[i].view(
+            rows // block, block, 1, self.csa_comp_row_width
+        )
 
     def _csa_ring_bytes(self) -> int:
         """Total bytes of the continuation rings (all layers)."""

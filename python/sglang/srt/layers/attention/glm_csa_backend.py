@@ -14,8 +14,9 @@ NPU operator stack:
   compressor; required for the graph path.
 * ``lightning_indexer`` (``indexer.forward_npu``) -- the fused block-ranking
   indexer.
-* ``sfa_decode_op`` (opentile) -- the fused sparse-flash-attention decode
-  operator; decode + target-verify graph paths go through it.
+* ``sfa_decode_op`` (TileLang ``sfa_decode_tilelang``) -- the fused
+  sparse-flash-attention decode operator; decode + target-verify graph paths
+  go through it.
 
 Two forward routes:
 
@@ -71,9 +72,11 @@ from sglang.srt.utils import print_info_once
 
 try:
     from sglang.kernels.ops.attention.page_table import (
+        div_stride_to_int32 as _div_stride_to_int32,
         gather_rows_at as _gather_rows_at,
     )
 except Exception:  # pragma: no cover - non-Triton platforms fall back
+    _div_stride_to_int32 = None
     _gather_rows_at = None
 from types import SimpleNamespace
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -341,12 +344,10 @@ class GlmCsaMetadata:
             self.T, raw_width, dtype=torch.int32, device=device
         )
         # compressed blocks (per request, fixed max_nblk).  Prefill uses the
-        # per-request lists instead, so skip the potentially large allocation.
-        self.comp_slots = (
-            None
-            if is_prefill
-            else torch.empty(bs, max_nblk, dtype=torch.int64, device=device)
-        )
+        # per-request lists instead, and paged decode/verify only gathers
+        # page-strided slots into ``comp_page_slots``, so allocate lazily.
+        self.comp_slots = None
+        self.comp_page_slots = None
         self.block_table = None  # set in update (indexer key page table)
         self.block_table_q = None  # set in update (expand to T)
         # Prefill's ghost-dropped requests packed to a dense ``[B_real, P]``
@@ -649,64 +650,138 @@ class GlmCsaMetadata:
                     T, self.raw_width, dtype=torch.int64, device=device
                 )
             self.reqs_q_full.copy_(self.reqs_q[:, None].expand(T, self.raw_width))
-        # compressed blocks: batched paged gather [B, max_nblk]
-        if self.comp_slots is None:
-            self.comp_slots = torch.empty(
-                bs, self.max_nblk, dtype=torch.int64, device=device
-            )
         block_end = self.block_end.clamp(min=0, max=req_to_token.shape[1] - 1)
-        if _gather_rows_at is not None:
-            # Same gather, without materialising the [bs, max_nblk] index copy.
-            _gather_rows_at(req_to_token, self.reqs, block_end, self.comp_slots)
-        else:
-            self.comp_slots.copy_(
-                req_to_token[
-                    self.reqs[:, None].expand(bs, self.max_nblk),
-                    block_end,
-                ]
+        sfa_block_size = (
+            pool.sfa_block_size()
+            if hasattr(pool, "sfa_block_size")
+            else 1
+        )
+        idx_block_size = (
+            pool.indexer_block_size()
+            if hasattr(pool, "indexer_block_size")
+            else None
+        )
+        if sfa_block_size > 1 and idx_block_size == sfa_block_size:
+            # Paged decode/verify SFA (page_size=128) aligns with the indexer's
+            # 128-block key pages: gather only one slot per page and alias
+            # ``csa_block_table`` / ``csa_block_table_q`` to ``block_table`` /
+            # ``block_table_q``.
+            block_end_paged = block_end[::sfa_block_size].contiguous()
+            num_pages = block_end_paged.numel()
+            if (
+                self.comp_page_slots is None
+                or self.comp_page_slots.shape != (bs, num_pages)
+            ):
+                self.comp_page_slots = torch.empty(
+                    bs, num_pages, dtype=torch.int64, device=device
+                )
+            if _gather_rows_at is not None:
+                _gather_rows_at(
+                    req_to_token,
+                    self.reqs,
+                    block_end_paged,
+                    self.comp_page_slots,
+                )
+            else:
+                self.comp_page_slots.copy_(
+                    req_to_token[
+                        self.reqs[:, None].expand(bs, num_pages),
+                        block_end_paged,
+                    ]
+                )
+            if (
+                self.block_table is None
+                or self.block_table.shape != (bs, num_pages)
+            ):
+                self.block_table = torch.empty(
+                    bs, num_pages, dtype=torch.int32, device=device
+                )
+            if _div_stride_to_int32 is not None:
+                _div_stride_to_int32(
+                    self.comp_page_slots,
+                    self.block_table,
+                    1,
+                    ratio * sfa_block_size,
+                )
+            else:
+                self.block_table.copy_(
+                    (self.comp_page_slots // (ratio * sfa_block_size)).to(
+                        torch.int32
+                    )
+                )
+            block_table_q = (
+                self.block_table[:, None, :]
+                .expand(bs, dn, num_pages)
+                .reshape(T, num_pages)
+                .contiguous()
             )
-        # block_table: pool maps comp_slots to page indices [B, P].
-        # Address stability: when the verification metadata is built outside
-        # the captured graph (builds_verify_metadata_out_graph), these tables
-        # are rebuilt eagerly on every replay, but the verify graph already
-        # captured the buffers it reads. Reassigning would hand the graph a
-        # stale address, so keep the first allocation and refresh it in place;
-        # the shape is fixed by the (bs, dn) metadata key.
-        page_table = pool.indexer_page_table(self.comp_slots)
-        if self.block_table is None or self.block_table.shape != page_table.shape:
-            self.block_table = page_table
+            if (
+                self.block_table_q is None
+                or self.block_table_q.shape != block_table_q.shape
+            ):
+                self.block_table_q = block_table_q
+            else:
+                self.block_table_q.copy_(block_table_q)
+            self.csa_block_table = self.block_table
+            self.csa_block_table_q = self.block_table_q
         else:
-            self.block_table.copy_(page_table)
-        # expand to [T, P] (each request's pages repeated for its dn query rows)
-        num_pages = self.block_table.shape[1]
-        block_table_q = (
-            self.block_table[:, None, :]
-            .expand(bs, dn, num_pages)
-            .reshape(T, num_pages)
-            .contiguous()
-        )
-        if self.block_table_q is None or self.block_table_q.shape != block_table_q.shape:
-            self.block_table_q = block_table_q
-        else:
-            self.block_table_q.copy_(block_table_q)
-        # SFA reads ``comp_cache[blk_table[comp_idx]]``: the table must hold
-        # physical block ids (page_size is 1), not the indexer's page indices.
-        csa_block_table = pool.csa_block_table(self.comp_slots)
-        if self.csa_block_table is None or self.csa_block_table.shape != csa_block_table.shape:
-            self.csa_block_table = csa_block_table
-        else:
-            self.csa_block_table.copy_(csa_block_table)
-        num_blocks = self.csa_block_table.shape[1]
-        csa_block_table_q = (
-            self.csa_block_table[:, None, :]
-            .expand(bs, dn, num_blocks)
-            .reshape(T, num_blocks)
-            .contiguous()
-        )
-        if self.csa_block_table_q is None or self.csa_block_table_q.shape != csa_block_table_q.shape:
-            self.csa_block_table_q = csa_block_table_q
-        else:
-            self.csa_block_table_q.copy_(csa_block_table_q)
+            # compressed blocks: batched paged gather [B, max_nblk]
+            if self.comp_slots is None:
+                self.comp_slots = torch.empty(
+                    bs, self.max_nblk, dtype=torch.int64, device=device
+                )
+            if _gather_rows_at is not None:
+                # Same gather, without materialising the [bs, max_nblk] index copy.
+                _gather_rows_at(req_to_token, self.reqs, block_end, self.comp_slots)
+            else:
+                self.comp_slots.copy_(
+                    req_to_token[
+                        self.reqs[:, None].expand(bs, self.max_nblk),
+                        block_end,
+                    ]
+                )
+            # block_table: pool maps comp_slots to page indices [B, P].
+            # Address stability: when the verification metadata is built outside
+            # the captured graph (builds_verify_metadata_out_graph), these tables
+            # are rebuilt eagerly on every replay, but the verify graph already
+            # captured the buffers it reads. Reassigning would hand the graph a
+            # stale address, so keep the first allocation and refresh it in place;
+            # the shape is fixed by the (bs, dn) metadata key.
+            page_table = pool.indexer_page_table(self.comp_slots)
+            if self.block_table is None or self.block_table.shape != page_table.shape:
+                self.block_table = page_table
+            else:
+                self.block_table.copy_(page_table)
+            # expand to [T, P] (each request's pages repeated for its dn query rows)
+            num_pages = self.block_table.shape[1]
+            block_table_q = (
+                self.block_table[:, None, :]
+                .expand(bs, dn, num_pages)
+                .reshape(T, num_pages)
+                .contiguous()
+            )
+            if self.block_table_q is None or self.block_table_q.shape != block_table_q.shape:
+                self.block_table_q = block_table_q
+            else:
+                self.block_table_q.copy_(block_table_q)
+            # SFA reads ``comp_cache[blk_table[comp_idx]]``: the table must hold
+            # physical block ids (page_size is 1), not the indexer's page indices.
+            csa_block_table = pool.csa_block_table(self.comp_slots)
+            if self.csa_block_table is None or self.csa_block_table.shape != csa_block_table.shape:
+                self.csa_block_table = csa_block_table
+            else:
+                self.csa_block_table.copy_(csa_block_table)
+            num_blocks = self.csa_block_table.shape[1]
+            csa_block_table_q = (
+                self.csa_block_table[:, None, :]
+                .expand(bs, dn, num_blocks)
+                .reshape(T, num_blocks)
+                .contiguous()
+            )
+            if self.csa_block_table_q is None or self.csa_block_table_q.shape != csa_block_table_q.shape:
+                self.csa_block_table_q = csa_block_table_q
+            else:
+                self.csa_block_table_q.copy_(csa_block_table_q)
         if self._fused_metadata:
             from .glm_csa_metadata_kernels import prepare_compressor
 
@@ -1382,16 +1457,34 @@ class GlmCsaMetadata:
                 flat_rows.append(torch.where(t >= 0, t + shift, t))
             self.sfa_raw_idx_local = torch.cat(local_rows, dim=0)
             self.sfa_raw_idx_flat = torch.cat(flat_rows, dim=0)
-            max_blocks = max((req_nblk[i] for i in real_idx), default=0)
-            max_blocks = max(max_blocks, 1)
-            blk = torch.zeros(
-                (nreal, max_blocks), dtype=torch.int32, device=device
+            sfa_block_size = (
+                pool.sfa_block_size()
+                if hasattr(pool, "sfa_block_size")
+                else 1
             )
-            for req_pos, req_i in enumerate(real_idx):
-                ids = req_block_ids[req_i]
-                if ids.numel():
-                    blk[req_pos, : ids.numel()] = ids
-            self.sfa_block_table = blk
+            idx_block_size = (
+                pool.indexer_block_size()
+                if hasattr(pool, "indexer_block_size")
+                else None
+            )
+            if sfa_block_size > 1 and idx_block_size == sfa_block_size:
+                if self.block_table_real.shape[1] > 0:
+                    self.sfa_block_table = self.block_table_real
+                else:
+                    self.sfa_block_table = torch.zeros(
+                        (nreal, 1), dtype=torch.int32, device=device
+                    )
+            else:
+                max_blocks = max((req_nblk[i] for i in real_idx), default=0)
+                max_blocks = max(max_blocks, 1)
+                blk = torch.zeros(
+                    (nreal, max_blocks), dtype=torch.int32, device=device
+                )
+                for req_pos, req_i in enumerate(real_idx):
+                    ids = req_block_ids[req_i]
+                    if ids.numel():
+                        blk[req_pos, : ids.numel()] = ids
+                self.sfa_block_table = blk
         else:
             self.sfa_raw_idx_local = torch.empty(
                 (0, width), dtype=torch.int32, device=device
@@ -3554,10 +3647,10 @@ class GlmCsaAttnBackend:
                 q,
                 raw_kv,
                 meta.raw_idx,
-                meta.csa_block_table_q,
+                meta.csa_block_table,
                 comp_idx,
-                meta.cu_seqlens_q,
-                meta.req_indices,
+                meta.cu_seqlens,
+                meta.row_request,
                 pool,
                 q_group_pre=q_group_pre,
                 q_group_evt=q_group_evt,
@@ -3571,11 +3664,11 @@ class GlmCsaAttnBackend:
                 )
             out = op(
                 q.contiguous(),                                    # [T,H,D]
-                meta.cu_seqlens_q,                                 # [T+1]
-                meta.req_indices,                                  # [T]
-                raw_kv.contiguous(),                               # [slots*ring, D]
-                pool.comp_cache_view(layer.layer_id).contiguous(), # [M,1,1,D]
-                meta.csa_block_table_q,                            # [T,P]
+                meta.cu_seqlens,                                   # [B+1]
+                meta.row_request,                                  # [T]
+                raw_kv.contiguous(),                               # [B,ring,D]
+                pool.comp_cache_view(layer.layer_id).contiguous(), # [num_pages,page_size,1,D]
+                meta.csa_block_table,                              # [B,P]
                 meta.raw_idx,                                      # [T,W] ring rows
                 comp_idx,                                          # [T,K]
                 float(layer.softmax_scale),
@@ -3646,7 +3739,7 @@ class GlmCsaAttnBackend:
         bpp = pool.csa_page_size // layer.compress_ratio
         comp_idx_local = remap_comp_indices_graph(
             comp_idx,
-            block_table[:, :1].to(torch.long),
+            block_table[req_indices, :1].to(torch.long),
             bpp,
             dcp_size,
             dcp_rank,
@@ -3812,7 +3905,11 @@ class GlmCsaAttnBackend:
             q=q[:total],
             raw_windows=sfa_raw_windows,
             comp_cache=layer._comp_cache_view(pool),
-            block_tables=meta.req_block_ids or [],
+            block_tables=(
+                (meta.req_pages or [])
+                if pool.sfa_block_size() > 1
+                else (meta.req_block_ids or [])
+            ),
             raw_indices=meta.sfa_raw_idx_flat,
             comp_indices=comp_idx,
             lens=lens_l,
@@ -4912,19 +5009,34 @@ class GlmCsaAttnBackend:
         # entries keeps every slab/index pair aligned (each draft token reads
         # the same ring with its own ``(window_start + j) % ring`` lanes), so
         # verify takes the fused SFA path exactly like decode.
+        use_paged_sfa = pool.sfa_block_size() > 1
         verify_rows = use_sfa and batch.is_target_verify
         if use_sfa:
             real_reqs = meta.real_reqs
+
+            def _req_sfa_table(req_i: int) -> torch.Tensor:
+                if not use_paged_sfa:
+                    return meta.block_ids[req_i]
+                pages_i = meta.pages[req_i]
+                if pages_i is not None:
+                    return pages_i
+                return pool.csa_block_table(
+                    meta.comp_slots[req_i],
+                    check_align=True,
+                    block_ids=meta.block_ids[req_i],
+                )
+
             if verify_rows:
                 sfa_lens = []
                 sfa_block_tables = []
                 for req_i in real_reqs:
+                    req_table = _req_sfa_table(req_i)
                     for _ in range(int(batch.lens[req_i])):
                         sfa_lens.append(1)
-                        sfa_block_tables.append(meta.block_ids[req_i])
+                        sfa_block_tables.append(req_table)
             else:
                 sfa_lens = [batch.lens[i] for i in real_reqs]
-                sfa_block_tables = [meta.block_ids[i] for i in real_reqs]
+                sfa_block_tables = [_req_sfa_table(i) for i in real_reqs]
             if batch.is_prefill:
                 if raw_index is None:
                     raise RuntimeError(
