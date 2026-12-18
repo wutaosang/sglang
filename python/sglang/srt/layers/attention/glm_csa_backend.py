@@ -1219,16 +1219,61 @@ class GlmCsaMetadata:
         ring_size = pool.csa_ring_size
         j = torch.arange(width, device=device)
         raw_prefill = [None] * bs
-        offset = 0
+        # Under prefill CP the per-query raw window must describe this rank's
+        # local rows only: the slab is still indexed by absolute token row (the
+        # gathered chunk sits in token order), but only the queries whose
+        # concatenated index belongs to this rank contribute a row.  The
+        # compressor buffers stay global; only ``raw_prefill`` is local.
+        from sglang.srt.layers.cp.utils import is_cp_active
+
+        cp_local = is_cp_active(forward_batch)
+        cp_size = cp_rank = None
+        if cp_local:
+            from sglang.srt.layers.cp.base import (
+                ContextParallelStrategyKind,
+                get_cp_strategy,
+            )
+            from sglang.srt.runtime_context import get_parallel
+
+            # The local row selection below (global index % cp_size) is the
+            # interleave layout; another strategy would silently build the
+            # wrong raw windows.
+            assert (
+                get_cp_strategy().kind
+                == ContextParallelStrategyKind.INTERLEAVE
+            ), "GLM-CSA prefill CP row layout assumes the interleave strategy"
+
+            parallel = get_parallel()
+            cp_size, cp_rank = parallel.attn_cp_size, parallel.attn_cp_rank
+        req_start = 0
         for req_i, (total_len, length) in enumerate(zip(seq_lens, lens)):
+            req_end = req_start + length
             if length == 0 or total_len == 0:
+                req_start = req_end
                 continue
             prefix_len = total_len - length
-            num_q = length
             h = min(prefix_len, 2)
             chunk_base = h - prefix_len
-            lane_abs, b_min = _prefill_raw_lane_rows(prefix_len, num_q, j, ratio)
-            pos_i = positions[offset : offset + num_q]
+            # ``length`` (not the local count) spans every block a local query
+            # can hit, so the lane table stays valid for the strided positions.
+            lane_abs, b_min = _prefill_raw_lane_rows(prefix_len, length, j, ratio)
+            if cp_local:
+                gidx = torch.arange(req_start, req_end, device=device)
+                pos_i = positions[req_start:req_end][
+                    (gidx % cp_size) == cp_rank
+                ]
+                num_q = pos_i.numel()
+            else:
+                pos_i = positions[req_start:req_end]
+                num_q = length
+            if num_q == 0:
+                raw_prefill[req_i] = _RawWindowIndex(
+                    raw_idx=torch.empty(
+                        (0, width), dtype=torch.int32, device=device
+                    )
+                )
+                req_start = req_end
+                continue
             # A query at ``p`` reads block ``(p + 1) // ratio`` (kernel key).
             blk_end = (pos_i + 1) // ratio
             raw_abs = lane_abs[blk_end - b_min]                   # [L, W]
@@ -1240,23 +1285,54 @@ class GlmCsaMetadata:
                 visible, local, torch.full_like(local, -1)
             ).to(torch.int32)
             raw_prefill[req_i] = _RawWindowIndex(raw_idx=raw_idx)
-            offset += num_q
+            req_start = req_end
         self.raw_prefill = raw_prefill
 
         # ---- SFA / batched-indexer per-forward inputs (layer independent) --
         # These depend only on the batch, so build them once here instead of
         # once per CSA layer (``run_sfa`` / ``forward_npu_batched``).
+        from sglang.srt.layers.cp.utils import is_cp_active
+
+        cp_local = is_cp_active(forward_batch)
+        if cp_local:
+            from sglang.srt.layers.cp.interleave import (
+                interleave_rows_per_request,
+            )
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            sfa_lens_host = interleave_rows_per_request(
+                lens, parallel.attn_cp_rank, parallel.attn_cp_size
+            )
+            # The eager layout runs once per CSA layer; keep this rank's local
+            # lens (host list + device mirror) here instead of rebuilding them.
+            self.cp_local_lens = sfa_lens_host
+            self.cp_local_lens_t = torch.tensor(
+                sfa_lens_host, dtype=torch.int32, device=device
+            )
+        else:
+            sfa_lens_host = lens
+            self.cp_local_lens = None
+            self.cp_local_lens_t = None
         real_idx = [
             i
-            for i, (total_len, length) in enumerate(zip(seq_lens, lens))
+            for i, (total_len, length) in enumerate(zip(seq_lens, sfa_lens_host))
             if length != 0 and total_len != 0
         ]
         nreal = len(real_idx)
+        self.sfa_total_real = sum(sfa_lens_host[i] for i in real_idx)
         if nreal:
-            # Slice the device ``lens`` buffer rather than re-uploading the
-            # host list: no synchronous H2D per forward.
-            real_mask = (self.lens > 0) & (self.seq_lens > 0)
-            self.sfa_lens_t = self.lens[real_mask].to(torch.int32)
+            if cp_local:
+                self.sfa_lens_t = torch.tensor(
+                    [sfa_lens_host[i] for i in real_idx],
+                    dtype=torch.int32,
+                    device=device,
+                )
+            else:
+                # Slice the device ``lens`` buffer rather than re-uploading the
+                # host list: no synchronous H2D per forward.
+                real_mask = (self.lens > 0) & (self.seq_lens > 0)
+                self.sfa_lens_t = self.lens[real_mask].to(torch.int32)
             self.sfa_cu_seqlens = torch.zeros(
                 nreal + 1, dtype=torch.int32, device=device
             )
@@ -1265,7 +1341,7 @@ class GlmCsaMetadata:
             # to the host to size its output (``aten::sum`` + ``aten::item``
             # D2H); ``searchsorted`` maps every row to its request on device
             # with the total already known from the host list.
-            total_real = sum(real_lens)
+            total_real = self.sfa_total_real
             self.sfa_req_indices = (
                 torch.searchsorted(
                     self.sfa_cu_seqlens,
@@ -1610,6 +1686,12 @@ class _EagerBatch:
     # warmup batch.  Captured before the verify path adds ``draft_token_num``,
     # otherwise a dummy verify batch looks like four live requests.
     raw_empty: bool = False
+    # Prefill CP: ``lens`` / ``lens_t`` are this rank's interleaved rows (for
+    # the indexer and attention), while ``full_lens`` / ``full_lens_t`` are the
+    # full extend lengths (for the compressor, which runs on the gather).
+    is_cp: bool = False
+    full_lens: Optional[list] = None
+    full_lens_t: Optional[torch.Tensor] = None
 
     @property
     def is_target_verify(self) -> bool:
@@ -2340,6 +2422,20 @@ class GlmCsaAttnBackend:
             or mode.is_draft_extend_v2()
         ):
             return
+        # A CP extend plans on the global batch before the runner shards the
+        # inputs, and ``update_prefill`` derives this rank's local raw windows
+        # from those global positions itself.  The ``positions`` argument here
+        # is the model's local rows, so refreshing from it would rebuild the
+        # metadata on the wrong token axis (local lens, local T).  Use the
+        # batch's global positions instead; this is a no-op when the planner
+        # already built matching metadata, and it also covers a draft whose
+        # wrapped backend does not pre-plan the CSA metadata.
+        from sglang.srt.layers.cp.utils import is_cp_active
+
+        if is_cp_active(forward_batch):
+            positions = forward_batch.positions
+            if positions.dim() > 1:
+                positions = positions.reshape(-1)
         meta = cls._prefill_metadata
         # Draft extend runs eagerly (its graph capture is disabled): rebuild
         # every forward, since the cached bs/T/pool key cannot tell a fresh
@@ -3775,7 +3871,18 @@ class GlmCsaAttnBackend:
         Returns ``[T, n_local_heads, head_dim]`` (before the output
         projection, which the model layer runs).
         """
-        if forward_batch.forward_mode.is_prefill() and not get_parallel().dcp_enabled :
+        # The batched prefill fast path assumes ``x`` / ``q`` / ``positions``
+        # cover the whole batch (its per-forward metadata is built from the
+        # global positions in ``init_forward_metadata``).  Under prefill CP the
+        # body only sees this rank's padded local rows, so keep the eager path,
+        # which owns the CP-local row layout.
+        from sglang.srt.layers.cp.utils import is_cp_active
+
+        if (
+            forward_batch.forward_mode.is_prefill()
+            and not get_parallel().dcp_enabled
+            and not is_cp_active(forward_batch)
+        ):
             return GlmCsaAttnBackend._prefill_forward(layer, q, x, q_lora, positions, forward_batch, pool)
 
         # The eager path assumes a live prefill metadata object (built once per
@@ -3785,6 +3892,15 @@ class GlmCsaAttnBackend:
         GlmCsaAttnBackend.ensure_prefill_metadata(forward_batch, positions)
         req_to_token = get_req_to_token_pool().req_to_token
         batch = GlmCsaAttnBackend._eager_batch_layout(forward_batch, x)
+
+        # Under CP the compressor and the raw-window projection need the whole
+        # sequence; the indexer and attention keep the local x / q / q_lora.
+        if batch.is_cp:
+            from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
+
+            x_compress = cp_gather_full_sequence_states(x, forward_batch)
+        else:
+            x_compress = x
 
         # ---- raw window ----------------------------------------------------
         # ``raw_kv_ring`` covers each request's newest ``ring_size`` slots.
@@ -3803,22 +3919,29 @@ class GlmCsaAttnBackend:
                     f"x={tuple(x.shape)} q={tuple(q.shape)}\n"
                 )
         emitted_raw = GlmCsaAttnBackend._eager_compress(
-            layer, x, pool, req_to_token, batch
+            layer, x_compress, pool, req_to_token, batch
         )
         raw_chunk = None
         if batch.is_prefill:
             raw_chunk = (
                 emitted_raw
                 if emitted_raw is not None
-                else GlmCsaAttnBackend._eager_project_raw_chunk(layer, x)
+                else GlmCsaAttnBackend._eager_project_raw_chunk(layer, x_compress)
             )
             if raw_chunk is not None:
                 # The compressor drops TP/DP padding rows from ``x``; the raw
                 # window must describe the same rows so ``raw_idx`` (built from
                 # the real, unpadded lengths) indexes it correctly.
-                real = sum(batch.lens)
+                real = sum(batch.full_lens if batch.is_cp else batch.lens)
                 if 0 < real < raw_chunk.shape[0]:
                     raw_chunk = raw_chunk[:real]
+                # The slabs below are indexed by absolute chunk row, so the
+                # projected chunk must cover exactly the full (global) rows --
+                # not a shorter local shard, and not extra padding rows.
+                assert raw_chunk.shape[0] == real, (
+                    "GLM-CSA raw chunk rows do not match the full extend: "
+                    f"chunk={raw_chunk.shape[0]}, full={real}, cp={batch.is_cp}"
+                )
 
         # SFA has a separate variable-length prefill operator; use it for
         # extend / chunked-prefill only when explicitly opted in.  Under DCP
@@ -3931,21 +4054,48 @@ class GlmCsaAttnBackend:
             and _mode.is_extend()
             and not _mode.is_target_verify()
             and meta.bs == forward_batch.batch_size
-            and meta.T == x.shape[0]
             and getattr(meta, "pool_id", None)
             == id(get_token_to_kv_pool())
         ):
-            return _EagerBatch(
-                rp_t=meta.reqs,
-                seq_lens_t=meta.seq_lens,
-                batch_size=meta.bs,
-                reqs=meta.reqs_list,
-                seq_lens=meta.seq_lens_list,
-                lens=meta.lens_list,
-                lens_t=meta.lens,
-                is_decode=False,
-                is_prefill=True,
-            )
+            from sglang.srt.layers.cp.utils import is_cp_active
+
+            if is_cp_active(forward_batch):
+                # ``meta.T`` / ``meta.lens_list`` are global; this rank owns the
+                # interleaved rows.  ``update_prefill`` already computed and
+                # cached them, so avoid rebuilding the layout per CSA layer.
+                local_lens = getattr(meta, "cp_local_lens", None)
+                local_lens_t = getattr(meta, "cp_local_lens_t", None)
+                if (
+                    local_lens is not None
+                    and local_lens_t is not None
+                    and getattr(meta, "sfa_total_real", None) == sum(local_lens)
+                ):
+                    return _EagerBatch(
+                        rp_t=meta.reqs,
+                        seq_lens_t=meta.seq_lens,
+                        batch_size=meta.bs,
+                        reqs=meta.reqs_list,
+                        seq_lens=meta.seq_lens_list,
+                        lens=local_lens,
+                        lens_t=local_lens_t,
+                        is_decode=False,
+                        is_prefill=True,
+                        is_cp=True,
+                        full_lens=meta.lens_list,
+                        full_lens_t=meta.lens,
+                    )
+            elif meta.T == x.shape[0]:
+                return _EagerBatch(
+                    rp_t=meta.reqs,
+                    seq_lens_t=meta.seq_lens,
+                    batch_size=meta.bs,
+                    reqs=meta.reqs_list,
+                    seq_lens=meta.seq_lens_list,
+                    lens=meta.lens_list,
+                    lens_t=meta.lens,
+                    is_decode=False,
+                    is_prefill=True,
+                )
         # Build the compressor metadata on device from the tensors the batch
         # already carries.  This path runs once per layer, so doing the
         # ``cumsum`` / ``start_pos`` arithmetic on device avoids a per-layer
@@ -4052,7 +4202,33 @@ class GlmCsaAttnBackend:
 
         # Chunked prefill (MIXED) shares the extend row layout.  TARGET_VERIFY
         # also reports ``is_extend()`` but has its own graph/eager handling, so
-        # exclude it here.
+        # exclude it here.  DRAFT_EXTEND_V2 reports extend too, but the CSA
+        # backend never runs CP for the DSA draft.
+        is_prefill = (
+            mode.is_extend()
+            and not mode.is_target_verify()
+            and not mode.is_draft_extend_v2()
+        )
+        is_cp = False
+        full_lens = lens
+        full_lens_t = lens_t
+        if is_prefill:
+            from sglang.srt.layers.cp.utils import is_cp_active
+
+            if is_cp_active(forward_batch):
+                from sglang.srt.layers.cp.interleave import (
+                    interleave_rows_per_request,
+                )
+                from sglang.srt.runtime_context import get_parallel
+
+                is_cp = True
+                full_lens = lens
+                full_lens_t = lens_t
+                parallel = get_parallel()
+                lens = interleave_rows_per_request(
+                    lens, parallel.attn_cp_rank, parallel.attn_cp_size
+                )
+                lens_t = torch.tensor(lens, dtype=torch.int32, device=x.device)
         return _EagerBatch(
             rp_t=rp_t,
             seq_lens_t=seq_lens_t,
@@ -4062,8 +4238,11 @@ class GlmCsaAttnBackend:
             lens=lens,
             lens_t=lens_t,
             is_decode=mode.is_decode(),
-            is_prefill=mode.is_extend() and not mode.is_target_verify(),
+            is_prefill=is_prefill,
             raw_empty=raw_empty,
+            is_cp=is_cp,
+            full_lens=full_lens,
+            full_lens_t=full_lens_t,
         )
 
     @staticmethod
@@ -4115,11 +4294,13 @@ class GlmCsaAttnBackend:
                 comp_meta=meta,
             )
 
+        full_lens_t = batch.full_lens_t if batch.is_cp else batch.lens_t
+        full_lens = batch.full_lens if batch.is_cp else batch.lens
         cu_seqlens = torch.zeros(
             batch.batch_size + 1, dtype=torch.int32, device=x.device
         )
-        cu_seqlens[1:] = batch.lens_t.cumsum(0)
-        start_pos = batch.seq_lens_t - batch.lens_t
+        cu_seqlens[1:] = full_lens_t.cumsum(0)
+        start_pos = batch.seq_lens_t - full_lens_t
         # ``ceil(length / ratio)`` is a safe upper bound for the number of
         # blocks a request can complete; it only needs the host-side ``lens``
         # list, so no device sync is required.  ``_row_to_slot`` masks the
@@ -4127,7 +4308,7 @@ class GlmCsaAttnBackend:
         max_new = max(
             (
                 (length + layer.compress_ratio - 1) // layer.compress_ratio
-                for length in batch.lens
+                for length in full_lens
             ),
             default=0,
         )
@@ -4172,7 +4353,7 @@ class GlmCsaAttnBackend:
             req_to_token,
             batch.rp_t,
             cu_seqlens,
-            batch.lens_t,
+            full_lens_t,
             start_pos,
             max_new,
             is_decode=bool(batch.is_decode),
@@ -4213,12 +4394,22 @@ class GlmCsaAttnBackend:
         # TARGET_VERIFY has no such metadata -- it walks the per-request fallback
         # below, which derives every block id from ``seq_lens``.
         glm_meta = GlmCsaAttnBackend._prefill_metadata
+        # ``glm_meta.T`` is the global extend length, while ``batch.lens`` is
+        # this CP rank's local row count, so match the CP metadata on its local
+        # total instead of forcing every layer through the per-request rebuild.
+        local_rows = sum(batch.lens)
         use_meta = (
             batch.is_prefill
             and glm_meta is not None
             and glm_meta.is_prefill
             and glm_meta.bs == batch.batch_size
-            and glm_meta.T == sum(batch.lens)
+            and (
+                glm_meta.T == local_rows
+                or (
+                    batch.is_cp
+                    and getattr(glm_meta, "sfa_total_real", None) == local_rows
+                )
+            )
             and getattr(glm_meta, "pool_id", None) == id(pool)
         )
 
@@ -4661,7 +4852,14 @@ class GlmCsaAttnBackend:
             glm_meta is not None
             and glm_meta.is_prefill
             and glm_meta.bs == batch.batch_size
-            and glm_meta.T == q.shape[0]
+            and (
+                glm_meta.T == q.shape[0]
+                or (
+                    batch.is_cp
+                    and getattr(glm_meta, "sfa_total_real", None)
+                    == sum(batch.lens)
+                )
+            )
             and getattr(glm_meta, "pool_id", None) == id(pool)
         ):
             raw_index = glm_meta.raw_prefill
@@ -4753,17 +4951,28 @@ class GlmCsaAttnBackend:
         # each request reads its own ring history at its batch slot, and the
         # current chunk's raw projection.
         prefill_raw_kv = None
+        # ``raw_chunk`` holds every request's chunk concatenated in token
+        # order.  ``raw_prefill`` row ids are relative to each request's own
+        # chunk, so the slab must receive only that request's rows; handing it
+        # the whole batch would silently read the first request's tokens for
+        # every later request.
+        chunk_start = 0
 
         for req_i, (rp, total_len, length) in enumerate(
             zip(batch.reqs, batch.seq_lens, batch.lens)
         ):
+            chunk_len = batch.full_lens[req_i] if batch.is_cp else length
+            req_chunk_start = chunk_start
+            chunk_start += chunk_len
             if length == 0 or total_len == 0:
                 continue
             # ``req_offsets`` is the layer-independent row offset that
             # ``_eager_index_meta`` already computed; no per-layer accumulation.
             offset = meta.req_offsets[req_i]
             end = offset + length
-            prefix_len = total_len - length
+            prefix_len = total_len - (
+                batch.full_lens[req_i] if batch.is_cp else length
+            )
             pos_i = positions[offset:end]
             q_i = q[offset:end]
             comp_slots = meta.comp_slots[req_i]
@@ -4790,7 +4999,14 @@ class GlmCsaAttnBackend:
             # ring alone.  ``raw_idx`` is slab-local (``-1`` past the causal cut).
             if batch.is_prefill:
                 raw_kv = _prefill_raw_slab(
-                    layer, pool, req_i, raw_chunk, prefix_len, length
+                    layer,
+                    pool,
+                    req_i,
+                    raw_chunk[
+                        req_chunk_start : req_chunk_start + chunk_len
+                    ],
+                    prefix_len,
+                    length,
                 )
                 raw_idx = None if raw_index is None else raw_index[req_i].raw_idx
             else:
@@ -5101,9 +5317,25 @@ class GlmCsaAttnBackend:
                     and glm_meta.is_prefill
                     and glm_meta.sfa_lens_t is not None
                     and len(glm_meta.sfa_lens_t) == len(sfa_lens)
+                    # Metadata SFA tensors describe the local rows.  Under CP
+                    # the full-sequence version must not serve a local q.
+                    and sum(sfa_lens)
+                    == getattr(glm_meta, "sfa_total_real", sum(sfa_lens))
                 )
                 else None
             )
+            sfa_raw_idx_t = None
+            if sfa_meta is not None:
+                sfa_raw_idx_t = (
+                    sfa_meta.sfa_raw_idx_flat
+                    if pool.csa_kv_mxfp8
+                    else sfa_meta.sfa_raw_idx_local
+                )
+                if (
+                    sfa_raw_idx_t is None
+                    or sfa_raw_idx_t.shape[0] != sum(sfa_lens)
+                ):
+                    sfa_raw_idx_t = None
             sfa_out = run_sfa(
                 q=q[: meta.total_real],
                 raw_windows=sfa_raw_windows,
@@ -5126,20 +5358,12 @@ class GlmCsaAttnBackend:
                 # ``update_prefill``: the packed-MX prefill path uses the global
                 # flat raw_idx (the operator takes a flat 2-D window), the bf16
                 # path the request-local one.  The raw window is bf16 in both.
-                raw_idx_t=(
-                    None
-                    if sfa_meta is None
-                    else (
-                        sfa_meta.sfa_raw_idx_flat
-                        if pool.csa_kv_mxfp8
-                        else sfa_meta.sfa_raw_idx_local
-                    )
-                ),
+                raw_idx_t=sfa_raw_idx_t,
                 blk_table_t=(
                     None if sfa_meta is None else sfa_meta.sfa_block_table
                 ),
                 raw_idx_global=bool(
-                    pool.csa_kv_mxfp8 and sfa_meta is not None
+                    pool.csa_kv_mxfp8 and sfa_raw_idx_t is not None
                 ),
                 bufs=None if sfa_meta is None else sfa_meta.sfa_bufs,
             )

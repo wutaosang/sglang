@@ -380,7 +380,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and aiter_fused_fp8_writer_available()
         )
         self.alt_stream = alt_stream
-        self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+        self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp(hf_config=config)
         if _is_cuda:
             self.sm_count = resolve_num_sms()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)

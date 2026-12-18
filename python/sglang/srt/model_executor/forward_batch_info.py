@@ -1457,6 +1457,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         from sglang.srt.layers.layer_boundary import batch_gathers_over_moe_cp
         from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
 
+        # A CP extend whose FFN/MoE input is gathered over the attention-CP
+        # group (DSA / MLA / GLM-CSA) holds one concatenated, interleaved row
+        # block per rank.  This rank's shard count is not a prefix bound for
+        # that buffer, so it must not take the DP-local shortcut below.
+        if (
+            self.attn_cp_metadata is not None
+            and self.forward_mode.is_context_parallel_extend()
+            and get_parallel().attn_cp_size > 1
+            and self._moe_input_gathered_across_cp()
+        ):
+            return None
+
         if (
             is_moe_input_scattered_across_dp_ranks()
             and self.attn_cp_metadata is not None
@@ -1494,7 +1506,21 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
         from sglang.srt.layers.cp.utils import is_mla_cp_active
 
-        return dsa_use_prefill_cp(self) or is_mla_cp_active(self)
+        if dsa_use_prefill_cp(self) or is_mla_cp_active(self):
+            return True
+
+        # GLM-5.5 (GLM-CSA): prefill CP shares the attention-TP group and the
+        # MoE gathers the FFN input over it, exactly like DSA/MLA CP, even
+        # though the CSA backend is not the MLA backend.  Only an actually
+        # CP-sharded extend gathers: the model-level predicate is also true for
+        # decode and for a prefill too short to activate CP, where the FFN
+        # input is not gathered and the padded token count is still meaningful.
+        from sglang.srt.layers.cp.utils import is_cp_active
+        from sglang.srt.layers.layer_boundary.layout import (
+            cp_shards_attn_tp_group,
+        )
+
+        return cp_shards_attn_tp_group() and is_cp_active(self)
 
     def mamba_track_aligned_lens(self) -> Optional[torch.Tensor]:
         """Tokens of this extend chunk covered by the tracked mamba state,

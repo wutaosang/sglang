@@ -6,6 +6,7 @@ from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     resolving_view,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 
 
 @_register_for("Glm5NextForConditionalGeneration")
@@ -29,4 +30,22 @@ def _glm5_next_overrides(server_args: Any, hf_config: Any) -> dict:
         and cfg.pp_size == 1
     ):
         overrides["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
+    return overrides
+
+
+@_register_for("GlmCsaForConditionalGeneration")
+def _glm_csa_overrides(server_args: Any, hf_config: Any) -> dict:
+    """GLM-5.5 keeps the GLM-5.3-Flash defaults and adds one CP rule: its CSA
+    full-attention layers run their compressor, indexer and SFA attention
+    eagerly, so a prefill CP extend must not be replayed from a breakable
+    prefill graph the way the DSA backend can."""
+    overrides = dict(_glm5_next_overrides(server_args, hf_config))
+    cfg = resolving_view(server_args)
+    if (
+        cfg.enable_prefill_cp
+        and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+    ):
+        overrides["cuda_graph_config"] = with_phase(
+            cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+        )
     return overrides
