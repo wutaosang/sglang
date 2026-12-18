@@ -25,6 +25,27 @@ _LOG2_E = math.log2(math.e)
 
 _CCE_LOAD_ATTEMPTED = False
 
+# Default shared-library candidates for the CCE FlashKDA v19 prefill operator.
+# The shared drop directory mirrors the layout of the other NPU CCE operators
+# in this tree (see mega_kda_cce._DEFAULT_SO_CANDIDATES). The library is
+# intentionally NOT resolved from the ``sgl_kernel_npu`` install tree.
+_DEFAULT_SO_CANDIDATES = (
+    "/mnt/share/fy/flash-kda-ascend-cce/libflash_kda_cce.so",
+    "/Workspace/flash-kda-ascend-cce/libflash_kda_cce.so",
+)
+
+
+def _search_paths() -> list[str]:
+    """Candidate ``libflash_kda_cce.so`` paths to load, in priority order.
+
+    The drop-in ``.so`` is resolved only from ``_DEFAULT_SO_CANDIDATES``; there
+    is no environment-variable override for this operator.
+    """
+    candidate = os.environ.get("SGLANG_GLM_FLASH_KDA_SO", "").strip()
+    if candidate:
+        return [candidate]
+    return list(_DEFAULT_SO_CANDIDATES)
+
 
 def _has_cce_flash_kda() -> bool:
     """Whether the CCE FlashKDA v19 op is available and enabled."""
@@ -40,19 +61,19 @@ def _has_cce_flash_kda() -> bool:
         return False
     _CCE_LOAD_ATTEMPTED = True
     try:
-        import sgl_kernel_npu
-
-        so_path = os.path.join(
-            os.path.dirname(sgl_kernel_npu.__file__),
-            "lib",
-            "libflash_kda_cce.so",
-        )
-        if os.path.isfile(so_path):
-            torch.ops.load_library(so_path)
+        for so_path in _search_paths():
+            if not os.path.isfile(so_path):
+                continue
+            try:
+                torch.ops.load_library(so_path)
+            except Exception:
+                continue
+            cce_ns = getattr(torch.ops, "cce", None)
+            if cce_ns is not None and hasattr(cce_ns, "flash_kda_fwd"):
+                return True
     except Exception:
         return False
-    cce_ns = getattr(torch.ops, "cce", None)
-    return cce_ns is not None and hasattr(cce_ns, "flash_kda_fwd")
+    return False
 
 
 def _cce_flash_kda_extend(
