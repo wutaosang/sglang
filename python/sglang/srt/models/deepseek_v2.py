@@ -1659,8 +1659,8 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
-            # Ascend: the fused gate computes the MC2 dispatch's routing in one kernel,
-            # with the same padded-row contract as the regular router below.
+            # Ascend: the fused gate computes the dispatch's routing in one kernel, for
+            # prefill as for decode, with the padded-row contract of the regular router below.
             mega_gate = self._mega_gate_topk_output(
                 hidden_states, forward_batch, input_ids_global
             )
