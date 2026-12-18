@@ -98,6 +98,7 @@ export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/zai/sgl/pkgs/libsgl_kernel_npu_
 export SGLANG_GLM_MHC_IHC_SO=/mnt/zai/sgl/pkgs/libmhc_ihc_cce_1216.so
 export SGLANG_GLM_IHC_SO=/workspace/ihc_post_pre/build/libihc_post_pre_cce.so
 export SGLANG_GLM_MHC_FULL_SO=/mnt/zai/sgl/pkgs/libmhc_post_pre_full_cce.so
+export SGLANG_GLM_FLASH_KDA_SO=/mnt/zai/sgl/pkgs/libflash_kda_cce.so
 export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
 # export SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE=1
 # MoE
