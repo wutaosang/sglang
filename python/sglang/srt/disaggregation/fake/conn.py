@@ -184,7 +184,10 @@ class FakeKVReceiver(BaseKVReceiver):
     ):
         self.has_sent_metadata = True
         logger.debug(
-            f"FakeKVReceiver send_metadata with kv_indices: {kv_indices}, aux_index: {aux_index}, state_indices: {state_indices}"
+            "FakeKVReceiver send_metadata: kv_indices=%s aux=%s state=%s",
+            kv_indices,
+            aux_index,
+            state_indices,
         )
 
     def failure_exception(self):
@@ -192,6 +195,10 @@ class FakeKVReceiver(BaseKVReceiver):
 
     def abort(self):
         self.conclude_state = KVPoll.Failed
+
+    def is_abort_release_safe(self) -> bool:
+        # No remote writer. Local KDA retirement still waits for all head lanes.
+        return True
 
     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
         """No prefill rank holds a fake receiver's destinations, so there is

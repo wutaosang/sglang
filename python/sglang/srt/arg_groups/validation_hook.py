@@ -329,9 +329,20 @@ def _check_kda_direct(cfg: Any) -> None:
     )
     if cfg.moe_a2a_backend != "ascend_ops":
         raise ValueError("KDA direct requires --moe-a2a-backend ascend_ops")
-    if cfg.page_size != 256 or envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() != "te":
+    if cfg.page_size != 256:
+        raise ValueError("KDA direct requires --page-size 256")
+    fake_decode = (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_transfer_backend == "fake"
+    )
+    if not fake_decode and (
+        cfg.disaggregation_transfer_backend != "mooncake"
+        or envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() != "te"
+        or envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
+    ):
         raise ValueError(
-            "KDA direct requires --page-size 256 and SGLANG_MOONCAKE_TRANSFER_ENGINE=te"
+            "KDA direct requires Mooncake with SGLANG_MOONCAKE_TRANSFER_ENGINE=te "
+            "and no AUX TCP, except for fake decode"
         )
     if not cfg.max_running_requests or cfg.max_running_requests < cfg.attn_dp_size:
         raise ValueError("KDA direct needs at least one running request per owner")
@@ -367,8 +378,7 @@ def _check_kda_direct(cfg: Any) -> None:
                 "checkpoints do not store"
             )
     if (
-        cfg.disaggregation_transfer_backend != "mooncake"
-        or cfg.disaggregation_decode_allocation_policy != "early"
+        cfg.disaggregation_decode_allocation_policy != "early"
         or cfg.disaggregation_decode_host_receive_threshold != 1
         or cfg.disaggregation_decode_enable_offload_kvcache
         or cfg.enable_pd_role_switch
@@ -378,14 +388,13 @@ def _check_kda_direct(cfg: Any) -> None:
         or cfg.enable_hisparse
         or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         or envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
-        or envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
         or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
         or not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
     ):
         raise ValueError(
-            "KDA direct requires static Mooncake PD, early allocation, DP sync, "
-            "deferred release, no staging, role switch, "
-            "offload, overlap plan stream, optimistic prefill, KV checksum or AUX TCP"
+            "KDA direct requires static PD, early allocation, DP sync, deferred "
+            "release, no staging, role switch, offload, overlap plan stream, "
+            "optimistic prefill or KV checksum"
         )
     if cfg.speculative_algorithm is not None:
         if (

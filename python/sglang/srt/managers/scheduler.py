@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     install_model_execution_configs,
+    is_control_broadcast_local,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -7074,6 +7075,18 @@ class Scheduler(
         assert recv_req.mode in ("in_place", "retract")
         self.pause_state.pause()
 
+        def drain_fake_kda():
+            # A local control broadcast can reach owners in different steps.
+            # Only a coordinated pause can enter a group-wide drain here.
+            queue = getattr(self, "disagg_decode_prealloc_queue", None)
+            if (
+                getattr(queue, "_fake_kda", False) is True
+                and not is_control_broadcast_local()
+            ):
+                queue.transfer_queue.kda_control.drain_for_pause(
+                    self.device_module, self.forward_stream
+                )
+
         if recv_req.mode == "in_place":
             # In-place pause: just set the flag and return immediately.
             # All scheduler state (running_batch, last_batch, chunked_req,
@@ -7083,6 +7096,7 @@ class Scheduler(
             # the standard code paths. This avoids duplicating batch
             # manipulation logic and the accounting bugs that come with it.
             self._start_pause_window()
+            drain_fake_kda()
             return
 
         if get_parallel().pp_size > 1:
@@ -7106,6 +7120,7 @@ class Scheduler(
         # The pause starts once the in-flight result has drained.
         self._start_pause_window()
         self._retract_batches([(self.running_batch, self.last_batch)])
+        drain_fake_kda()
         self.last_batch = None
         self.cur_batch_for_debug = None
         self._publish_paused_state()

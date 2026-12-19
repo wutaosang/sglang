@@ -477,11 +477,24 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     for i, poll_val in enumerate(polls):
         if poll_val == int(KVPoll.Success):
             decode_req = decode_reqs[i]
-            if _is_fake_transfer(decode_req.req):
+            fake = _is_fake_transfer(decode_req.req)
+            if fake and not get_disagg().kda_direct:
                 continue
             actual_room = metadata_buffers.bootstrap_room[
                 decode_req.metadata_buffer_index, 0
             ].item()
+            if fake:
+                # A KDA probe has no AUX writer. Its slot must remain clear
+                # until COMMIT, including on a worker also serving real PD.
+                if actual_room != 0:
+                    logger.error(
+                        "KDA probe found stale room %s in metadata slot %s",
+                        actual_room,
+                        decode_req.metadata_buffer_index,
+                    )
+                    decode_req.kv_receiver.conclude_state = KVPoll.Failed
+                    polls[i] = int(KVPoll.Failed)
+                continue
             receiver = getattr(decode_req, "kv_receiver", None)
             manager = getattr(receiver, "kv_mgr", None)
             if getattr(manager, "kda_direct", False) is True:

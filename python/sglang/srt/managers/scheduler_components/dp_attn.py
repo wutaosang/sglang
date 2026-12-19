@@ -177,7 +177,8 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
-    kda_pending: Optional[bool] = None
+    # KDA command and completion bits share one column across all DP ranks.
+    kda_pending: int | None = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -738,11 +739,15 @@ def prepare_mlp_sync_batch_raw(
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
     control = None
+    kda_pending = None
     if getattr(parallel, "kda_tp_size", 1) > 1:
         control = model_runner.req_to_token_pool.kda_control
+        if control is not None:
+            device_module = torch.get_device_module(model_runner.device)
+            kda_pending = control.poll(device_module, model_runner.forward_stream)
 
     mlp_sync_info = MLPSyncBatchInfo(
-        kda_pending=control.pending if control is not None else None,
+        kda_pending=kda_pending,
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
         cp_size=parallel.attn_cp_size,
@@ -794,7 +799,7 @@ def prepare_mlp_sync_batch_raw(
         plan_kda_batch(mlp_sync_info.global_num_tokens)
         control.advance(
             mlp_sync_info.tp0_info_cpu[:, -2].tolist(),
-            torch.get_device_module(model_runner.device),
+            device_module,
             model_runner.forward_stream,
         )
 
