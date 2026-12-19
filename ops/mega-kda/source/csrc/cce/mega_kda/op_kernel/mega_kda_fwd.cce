@@ -1,0 +1,143 @@
+// Parameterized CCE kernel entrypoint for MegaKDA v6.0 (Ascend 950 / arch 3510).
+// Compiled into 10 specialized variants covering (GateMode, WeightND, WeightMXFP8):
+//   BF16 Weights (6 variants):
+//     - ext0_nz : internal full W_z GEMM, FRACTAL_NZ weights (+ companion commit_kda_replayssm kernel)
+//     - ext1_nz : external precomputed BF16 output_gate (skips W_z), FRACTAL_NZ weights
+//     - ext0_nd : internal full W_z GEMM, native ND weights (hardware GM->L1 ND2NZ, 0 NZ copy!)
+//     - ext1_nd : external precomputed BF16 output_gate (skips W_z), native ND weights
+//     - lr_nz   : fused 2-stage low-rank output gate (W_gate_a/W_gate_b), FRACTAL_NZ main weights
+//     - lr_nd   : fused 2-stage low-rank output gate (W_gate_a/W_gate_b), native ND main weights
+//   MXFP8 W8A8 Weights (4 variants — QKV/O/f_a/b[/g_a] FP8 E4M3FN + E8M0 scale; f_b[/g_b] BF16 ND/NZ):
+//     - mxfp8_ext1_nz : external BF16 output_gate, FRACTAL_NZ MXFP8 weights
+//     - mxfp8_ext1_nd : external BF16 output_gate, native ND MXFP8 weights
+//     - mxfp8_lr_nz   : fused 2-stage low-rank output gate (MXFP8 g_a + BF16 g_b), FRACTAL_NZ MXFP8 weights
+//     - mxfp8_lr_nd   : fused 2-stage low-rank output gate (MXFP8 g_a + BF16 g_b), native ND MXFP8 weights
+// All 10 variants support Legacy 4D/5D Dual-Pool and Fused Lazy ReplaySSM (SGLang MambaPool format).
+// SPDX-License-Identifier: BSD-3-Clause AND MIT
+
+#ifndef CCE_MEGA_KDA_GATE_MODE
+#ifdef CCE_MEGA_KDA_HAS_EXT_GATE
+#define CCE_MEGA_KDA_GATE_MODE CCE_MEGA_KDA_HAS_EXT_GATE
+#else
+#define CCE_MEGA_KDA_GATE_MODE 0
+#endif
+#endif
+
+#ifndef CCE_MEGA_KDA_WEIGHT_ND
+#define CCE_MEGA_KDA_WEIGHT_ND 0
+#endif
+
+#ifndef CCE_MEGA_KDA_WEIGHT_MXFP8
+#define CCE_MEGA_KDA_WEIGHT_MXFP8 0
+#endif
+
+#ifndef CCE_MEGA_KDA_LAUNCHER_NAME
+#define CCE_MEGA_KDA_LAUNCHER_NAME cce_launch_mega_kda_ext0_nz
+#endif
+
+// Translation-unit role for ELF & I-cache isolation (v6.5 18-TU layout):
+//   0 = BF16 standard (6 BF16 variants only)
+//   1 = MXFP8 g1 + cce only (zero dual_m ELF bloat -> -6.5 us on NZ B=16 a3!)
+//   2 = MXFP8 dual_m / m8v44_b16 / TP8 n12_mg (split by CCE_MEGA_KDA_DM_SCOPE below)
+#ifndef CCE_MEGA_KDA_TU_ROLE
+#define CCE_MEGA_KDA_TU_ROLE 0
+#endif
+
+// Sub-scope for CCE_MEGA_KDA_TU_ROLE == 2 (v6.5 18-TU kernel isolation):
+//   0 = legacy combined (m8v44_b16 + stream_g1_dual_m + n12_mg; also used for ext1_*_dm)
+//   1 = m8v44_b16 only (ultra-lean ~333-371 KB dedicated B=16 ELF, immune to TP8/dual_m edits)
+//   2 = stream_g1_dual_m only (dedicated B=32 ELF, immune to B=16/TP8 edits)
+//   3 = n12_mg only (dedicated ~1.29 MB TP8 N=12 ELF, immune to B=16/B=32 edits)
+#ifndef CCE_MEGA_KDA_DM_SCOPE
+#define CCE_MEGA_KDA_DM_SCOPE 0
+#endif
+
+#if (CCE_MEGA_KDA_GATE_MODE == 0) && (CCE_MEGA_KDA_WEIGHT_ND == 0) && (CCE_MEGA_KDA_WEIGHT_MXFP8 == 0) && (CCE_MEGA_KDA_TU_ROLE == 0)
+#define CCE_MEGA_KDA_DEFINE_COMMIT_KERNEL 1
+#endif
+
+#include "mega_kda_kernel.h"
+
+extern "C" aclError CCE_MEGA_KDA_LAUNCHER_NAME(
+    const megakda::MegaKdaParams *params,
+    aclrtStream stream)
+{
+    if (params == nullptr || stream == nullptr) {
+        return ACL_ERROR_INVALID_PARAM;
+    }
+    (void)aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+    constexpr bool kHasExtGate     = (CCE_MEGA_KDA_GATE_MODE == 1);
+    constexpr bool kWeightND       = (CCE_MEGA_KDA_WEIGHT_ND != 0);
+    constexpr bool kHasLowRankGate = (CCE_MEGA_KDA_GATE_MODE == 2);
+    constexpr bool kWeightMXFP8    = (CCE_MEGA_KDA_WEIGHT_MXFP8 != 0);
+#if CCE_MEGA_KDA_TU_ROLE == 2
+    if constexpr (kWeightMXFP8 && (kHasExtGate || kHasLowRankGate)) {
+#if CCE_MEGA_KDA_DM_SCOPE == 1
+        static_assert(kHasLowRankGate, "CCE_MEGA_KDA_DM_SCOPE==1 (m8v44_b16) requires GATE_MODE=2");
+        if (megakda::should_launch_m8v44_b16(*params, kWeightND)) {
+            megakda::mega_kda_m8v44_b16_kernel<kWeightND>
+                <<<params->num_cores, nullptr, stream>>>(*params);
+            return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+        }
+        return ACL_ERROR_INVALID_PARAM;
+#elif CCE_MEGA_KDA_DM_SCOPE == 2
+        if (!megakda::should_launch_n12_mg(*params)) {
+            megakda::mega_kda_stream_g1_dual_m_kernel<kHasExtGate, kWeightND, kHasLowRankGate>
+                <<<params->num_cores, nullptr, stream>>>(*params);
+            return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+        }
+        return ACL_ERROR_INVALID_PARAM;
+#elif CCE_MEGA_KDA_DM_SCOPE == 3
+        if (megakda::should_launch_n12_mg(*params)) {
+            megakda::mega_kda_n12_mg_kernel<kHasExtGate, kWeightND, kHasLowRankGate>
+                <<<params->num_cores, nullptr, stream>>>(*params);
+            return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+        }
+        return ACL_ERROR_INVALID_PARAM;
+#else
+        if constexpr (kHasLowRankGate) {
+            if (megakda::should_launch_m8v44_b16(*params, kWeightND)) {
+                megakda::mega_kda_m8v44_b16_kernel<kWeightND>
+                    <<<params->num_cores, nullptr, stream>>>(*params);
+                return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+            }
+        }
+        if (!megakda::should_launch_n12_mg(*params)) {
+            megakda::mega_kda_stream_g1_dual_m_kernel<kHasExtGate, kWeightND, kHasLowRankGate>
+                <<<params->num_cores, nullptr, stream>>>(*params);
+            return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+        }
+        megakda::mega_kda_n12_mg_kernel<kHasExtGate, kWeightND, kHasLowRankGate>
+            <<<params->num_cores, nullptr, stream>>>(*params);
+        return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+#endif
+    }
+    return ACL_ERROR_INVALID_PARAM;
+#else
+#if CCE_MEGA_KDA_TU_ROLE == 0
+    static_assert(!kWeightMXFP8, "CCE_MEGA_KDA_TU_ROLE==0 is BF16-only; build MXFP8 variants with TU_ROLE=1 or 2");
+#endif
+    if (megakda::should_launch_stream_g1(*params)) {
+        megakda::mega_kda_stream_g1_kernel<kHasExtGate, kWeightND, kHasLowRankGate, kWeightMXFP8>
+            <<<params->num_cores, nullptr, stream>>>(*params);
+    } else {
+        megakda::mega_kda_cce_kernel<kHasExtGate, kWeightND, kHasLowRankGate, kWeightMXFP8>
+            <<<params->num_cores, nullptr, stream>>>(*params);
+    }
+    return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+#endif
+}
+
+#ifdef CCE_MEGA_KDA_DEFINE_COMMIT_KERNEL
+extern "C" aclError cce_launch_commit_kda_replayssm_kernel(
+    const megakda::CommitReplaySsmParams *params,
+    aclrtStream stream)
+{
+    if (params == nullptr || stream == nullptr) {
+        return ACL_ERROR_INVALID_PARAM;
+    }
+    (void)aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+    megakda::commit_kda_replayssm_cce_kernel<<<params->num_cores, nullptr, stream>>>(*params);
+    return aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+}
+#endif

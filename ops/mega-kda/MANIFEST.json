@@ -1,0 +1,64 @@
+{
+  "package": "sgl-kernel-npu-mega-kda-v6.5-RC4-ascend950",
+  "version": "v6.5-RC4",
+  "release_date": "2026-12-18",
+  "git_branch": "feat/v6.5",
+  "git_tag": "v6.5-RC4",
+  "git_commit": "4a4be4794a3b38a706ba6709a5c2db92c02d71b6",
+  "target_arch": "Ascend 950DT (dav-3510, ARCH35, 1C:2V)",
+  "packaging_layout": "single-package-cross-cann",
+  "prebuilt_dir": "cann9.2+-torch2.13",
+  "compatible_runtimes": [
+    "CANN 9.2.0 + PyTorch 2.13",
+    "CANN 9.3.0 + PyTorch 2.13"
+  ],
+  "binary": {
+    "path": "cann9.2+-torch2.13/libmega_kda_cce.so",
+    "size_bytes": 23676296,
+    "sha256": "81fdb6b456a477b087e7beabeba8c952a6c3509ae496babef2fb9d7afc2bc112",
+    "soname": "libmega_kda_cce.so",
+    "has_rpath": false,
+    "dt_needed": [
+      "libtorch.so",
+      "libtorch_cpu.so",
+      "libc10.so",
+      "libtorch_npu.so",
+      "libascendcl.so",
+      "libruntime.so",
+      "libstdc++.so.6",
+      "libgcc_s.so.1",
+      "libc.so.6",
+      "ld-linux-aarch64.so.1"
+    ],
+    "cce_launch_symbols": {
+      "total": 21,
+      "dynamic": 18,
+      "hidden": 3
+    },
+    "bug14_aclmdlRICaptureGetInfo_guard": true,
+    "zero_new_getenv": true
+  },
+  "sass_audit": {
+    "variants_total": 18,
+    "total_v_spills": 0,
+    "total_s95_spills": 0,
+    "total_s95_refs": 762
+  },
+  "verification": {
+    "gate1_sass_elf": "18-TU build (SONAME=libmega_kda_cce.so, has_rpath=False, 0 libtorch_python, ABI LOAD: OK), 0 v_spills, 0 s95_spills, 31/31 n12_mg c2_ch0 VLOOP mod8==0 (AIC I-cache miss 1.3% -> 0.1-0.2%), 16/18 .o bit-identical vs ffcdeb7 and 14/18 .o bit-identical vs v6.5-RC3 (76bb4d9)",
+    "gate2_fp32_golden": "185/185 Golden PASS (47/47 golden_t013.py incl. DET-50x + NPUGraph hot-switch 0.000e+00 / 0.0000 MB leak + 78/78 verify_fp16_state_t009.py + 60/60 verify_t020_schb 0.000e+00 bitwise match)",
+    "gate3_clean_msprof": "Socket-0 NPU 2 324 ticks CLEAN (0 overlaps) paired ABBA vs v6.5-RC3: Cold-HBM TP8 B=128 8/8 all-new WR (-29.99 us paired / 1248.66 us sum: NZ a0 138.08 / a3 159.40 / a5 155.59 / a6 165.69; ND a0 139.22 / a3 163.18 / a5 160.01 / a6 167.49); Cold-HBM B=16 (-5.04 us paired across 12 cells, 20/20 Cold-HBM within <=0.39 us of WR: ND SchB 236.20 [-2.39 WR] / NZ SchB 230.97 [-1.41 WR], 10 ReplaySSM cells zero regression); Warm-L2 B=16 (NZ SchB 207.48 [-1.42] / ND SchB 222.67 [-1.20], ReplaySSM zero regression); Warm-L2 TP8 B=128 8/8 sweep (-22.62 us: NZ a0 127.78 / a3 139.42 / a5 138.20 / a6 147.53 [4/4 WR]; ND a0 129.18 / a3 146.89 / a5 140.19 / a6 149.60 [a6 WR]); Warm-L2 TP8 B=256 S=6 10/10 all-new WR (-85.53 us: ND a0 238.91 / a3 279.74 / a5 269.64 / a6 284.05 / SchB 361.42; NZ a0 240.68 / a3 281.22 / a5 269.78 / a6 283.13 / SchB 356.77); Warm-L2 N=96 34-cell mean 169.33 us (87.32% RF); Dashboard Audit: JS node --check PASS",
+    "gate3_dashboard": "v65_rc4_roofline_dashboard.html (34 N=96 rows + 3 TP8 shapes, JS node --check: PASS)"
+  },
+  "root_companion_artifacts": {
+    "MegaKDA_Operator_Interface_Spec.xlsx": {
+      "sha256": "177109aa56791647deae251bc561864b45223b9c40f9929d7e8b33d309957dc5"
+    },
+    "v63_roofline_dashboard.html": {
+      "sha256": "95258ed15339b648af2fbb994a8d54dcbf1fd3b512ee75d8e730ad779762a5e4"
+    },
+    "v65_rc4_roofline_dashboard.html": {
+      "sha256": "95258ed15339b648af2fbb994a8d54dcbf1fd3b512ee75d8e730ad779762a5e4"
+    }
+  }
+}
