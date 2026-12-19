@@ -1397,6 +1397,8 @@ class Envs:
     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
+    # MegaKDA Mode B rank-order HCCS AllGather + KDA + ReduceScatter.
+    SGLANG_NPU_MEGAKDA_TP_FUSION = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Give the LM head its own TP communication group of this width instead of
     # reusing the model TP group. 1 disables it (the LM head follows tp_group).

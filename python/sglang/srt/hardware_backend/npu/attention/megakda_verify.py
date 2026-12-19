@@ -77,19 +77,23 @@ def _convert_projection_nz_(weight: torch.Tensor) -> torch.Tensor:
     """
     import torch_npu
 
-    if torch_npu.get_npu_format(weight) == torch_npu.Format.FRACTAL_NZ:
+    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+    if _projection_in_nz(weight):
         return weight
     source = weight.detach()
     if not source.is_contiguous():
         source = source.contiguous()
-    return torch_npu.npu_format_cast(source, torch_npu.Format.FRACTAL_NZ)
+    return torch_npu.npu_format_cast(source, NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
 
 
 def _projection_in_nz(weight: torch.Tensor) -> bool:
     """Whether a projection is already FRACTAL_NZ (no conversion needed)."""
     import torch_npu
 
-    return torch_npu.get_npu_format(weight) == torch_npu.Format.FRACTAL_NZ
+    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+    return torch_npu.get_npu_format(weight) == NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
 
 
 def _load_mega_module():
@@ -437,7 +441,15 @@ def prepare_megakda_layer_weights(modules) -> int:
     converted = 0
     if not _weight_nz_enabled():
         return converted
+    from sglang.srt.environ import envs
+
     for module in modules:
+        if (
+            getattr(module, "kda_layout", None) is not None
+            and envs.SGLANG_NPU_MEGAKDA_TP_FUSION.get()
+        ):
+            # Mode B builds its bundle after ModelSlim transposes the projections.
+            continue
         for attr in ("qkv_proj", "fused_qkvbfg_a_proj", "fused_bfg_a_proj"):
             linear = getattr(module, attr, None)
             weight = getattr(linear, "weight", None) if linear is not None else None
@@ -465,7 +477,9 @@ def prepare_megakda_layer_weights(modules) -> int:
     return converted
 
 
-def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
+def _build_weights(
+    model_layer, *, require_mxfp8=False
+) -> list[MegaKDAWeights] | None:
     """Extract and convert one layer's TP-local weights (may return None)."""
     n = int(model_layer.local_num_heads)
     d = int(model_layer.head_dim)
@@ -492,6 +506,11 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
         return None
     # Mixed cube projections share the BF16 kernel. Decode FP8 weights once.
     use_fp8 = all(_linear_is_mxfp8(proj) for proj in projections)
+    if require_mxfp8 and not use_fp8:
+        raise ValueError(
+            f"MegaKDA Mode B requires MXFP8 QKV, beta, decay A, gate A and O "
+            f"projections on layer {model_layer.layer_idx}"
+        )
     read_weight = _linear_weight_any if use_fp8 else _linear_weight_bf16
 
     def read_scale(proj):
@@ -608,12 +627,14 @@ def _build_weights(model_layer) -> Optional[list[MegaKDAWeights]]:
     # as stored and keeps the full FP32 mantissa.
     conv1d_weight = model_layer.qkv_conv1d.weight.detach()  # [3P, 1, K]
 
-    # Nothing is repacked here. The four cube-pipe projections must agree on a
-    # layout, and the kernel reads it off qkv_weight; ND is what the checkpoint
-    # loads as, and NZ is packed once by prepare_megakda_layer_weights from the
-    # post-load hook. Building the bundles must stay allocation free -- it runs
-    # inside the first captured verify forward.
+    # Mode B builds bundles before memory profiling. Pack the final logical
+    # projections together, including the separate beta and output weights.
+    # Other paths can build during capture and must not allocate here.
     nz = _weight_nz_enabled()
+    if require_mxfp8 and nz:
+        wqkv, beta, decay_a, gate_a, output_weight = map(
+            _convert_projection_nz_, (wqkv, beta, decay_a, gate_a, output_weight)
+        )
     if nz and not _projection_in_nz(wqkv):
         raise ValueError(
             "MegaKDA NZ was requested but the projections are still ND; "
@@ -758,7 +779,7 @@ def _kda_modules(model):
     return [m for m in model.modules() if getattr(m, "kda_layout", None) is not None]
 
 
-def prepare_kda_tp_weights(model, width):
+def prepare_kda_tp_weights(model, width, *, fused=False):
     """Materialize mixed-dtype CCE projections before profiling free KV memory."""
     from sglang.srt.hardware_backend.npu.attention import mega_kda_cce
 
@@ -769,7 +790,7 @@ def prepare_kda_tp_weights(model, width):
     n, d, h = first.local_num_heads, first.head_dim, first.hidden_size
     native = (
         _megakda_enabled()
-        and kda_tp_cce_shape(8, width, n, 8 * width)
+        and (n == 12 if fused else kda_tp_cce_shape(8, width, n, 8 * width))
         and h == 7168
         and d == 128
         and mega_kda_cce.megakda_backend() == "cce"
@@ -779,11 +800,17 @@ def prepare_kda_tp_weights(model, width):
     for module in modules:
         module.attn._megakda_weights = None
         if native and module.attn.lower_bound is not None:
-            bundles = _build_weights(module)
+            bundles = _build_weights(module, require_mxfp8=fused)
             if not bundles or len(bundles) != 1 or bundles[0].n_heads != n:
                 raise ValueError("KDA TP lazy CCE requires one local head bundle")
             module.attn._megakda_weights = bundles
+            if fused:
+                module._derived_weight_cache_error = (
+                    "MegaKDA Mode B caches derived projections across NPU graph replays. "
+                    "Restart the server to load new weights."
+                )
         module.attn._megakda_prepared = True
+    return modules
 
 
 def prepare_kda_tp_modules(model, pool, width):

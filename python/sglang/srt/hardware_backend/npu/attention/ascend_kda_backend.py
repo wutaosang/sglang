@@ -360,6 +360,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
 
             self.kda_group = get_kda_tp_group()
+            self.kda_tp_comm = self.kda_group.kda_tp_comm
             self.kda_batches: dict[int, KdaTPBatch] = {}
             self.kda_width = get_spec().speculative_num_draft_tokens or 1
             prepare_kda_tp_modules(model_runner.model, self.state_pool, self.kda_width)
@@ -374,8 +375,20 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             return
         if bs not in self.kda_batches:
             self.kda_batches[bs] = KdaTPBatch(
-                self.kda_group, self.state_pool, bs, self.kda_width
+                self.kda_group,
+                self.state_pool,
+                bs,
+                self.kda_width,
+                fused=(
+                    self.kda_tp_comm is not None
+                    and bs * self.kda_width <= self.kda_tp_comm.max_local_tokens
+                ),
             )
+        if self.kda_batches[bs].fused:
+            # Mode B resolves slots inside the first KDA layer. Its commit reads
+            # those descriptors, never a potentially stale planning-time view.
+            self.forward_metadata = None
+            return
         requests = batch.req_pool_indices[:bs]
         slots = self.req_to_token_pool.get_mamba_indices(requests)
         self.forward_metadata = ForwardMetadata(
@@ -416,6 +429,17 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 req, self.req_to_token_pool.get_mamba_indices(req), batch.seq_lens[:bs]
             )
         return rows
+
+    def forward_megakda_tp(self, layer, rows, hidden_states):
+        from sglang.srt.hardware_backend.npu.attention.megakda_tp import run_megakda_tp
+
+        return run_megakda_tp(
+            self.kda_tp_comm,
+            layer,
+            self.state_layer_cache(layer.layer_id),
+            rows,
+            hidden_states,
+        )
 
     def commit_kda_tp(self, bucket, accept_lens, width):
         if width != self.kda_width or bucket not in self.kda_batches:

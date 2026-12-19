@@ -536,6 +536,7 @@ class GroupCoordinator:
         self.qr_comm: Optional[QuickAllReduce] = None
 
         self.pcie_ipc_comm: Optional[Any] = None
+        self.kda_tp_comm: Any | None = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
             PcieIpcCommunicator,
             eligible_group,
@@ -3504,12 +3505,27 @@ def get_lm_head_tensor_parallel_rank():
     return get_lm_head_tp_group().rank_in_group
 
 
+def close_kda_tp_comm() -> None:
+    """Drain TP8 readers before releasing the local symmetric HBM arena."""
+    if _KDA_TP is None or _KDA_TP.kda_tp_comm is None:
+        return
+    torch.npu.synchronize()
+    # A late rank can still be reading our arena after local completion.
+    # On timeout propagate the failure without explicitly freeing peer memory.
+    torch.distributed.monitored_barrier(
+        group=_KDA_TP.cpu_group, timeout=timedelta(seconds=10)
+    )
+    _KDA_TP.kda_tp_comm.close()
+    _KDA_TP.kda_tp_comm = None
+
+
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
     from sglang.srt.platforms import current_platform
 
     # Release platform buffers tied to the process groups before they die.
+    close_kda_tp_comm()
     current_platform.on_destroy_model_parallel()
     reset_parallel_initialised()
     get_parallel().clear_stamp()

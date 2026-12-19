@@ -770,6 +770,8 @@ class Glm5NextLinearAttention(nn.Module):
                 raise RuntimeError("KDA TP cannot combine independent token reductions")
             backend = active_megakda_backend()
             rows = backend.kda_tp_batch(forward_batch, self.layer_idx)
+            if rows.fused:
+                return backend.forward_megakda_tp(self.attn, rows, hidden_states)
             return rows.forward(hidden_states, forward_batch, self.forward_local_heads)
         if forward_batch.forward_mode.is_idle():
             return hidden_states
