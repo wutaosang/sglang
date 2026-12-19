@@ -184,7 +184,7 @@ tl_out/
 
 # personnal
 work_dirs/
-*.csv
+# *.csv
 
 !logo.png
 !docs/images/*.png
