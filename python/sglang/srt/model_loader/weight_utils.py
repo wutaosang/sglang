@@ -1892,6 +1892,14 @@ def sharded_weight_loader(
 
     def loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
         shard_size = param.data.shape[shard_axis]
+        if parallel_group == "kda_tp":
+            full_shape = list(param.shape)
+            full_shape[shard_axis] *= tp_size
+            if tuple(loaded_weight.shape) != tuple(full_shape):
+                raise ValueError(
+                    f"KDA checkpoint requires full logical shape {full_shape} "
+                    f"on axis {shard_axis}, got {tuple(loaded_weight.shape)}"
+                )
         start_idx = tp_rank * shard_size
 
         if (

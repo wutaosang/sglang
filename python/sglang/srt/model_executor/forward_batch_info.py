@@ -77,7 +77,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
-    is_cuda,
     is_hip,
     is_mlu,
     is_npu,
@@ -93,6 +92,7 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.attention.glm_csa_backend import GlmCsaMetadata
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
     from sglang.srt.layers.engram_staging import StagedRows
@@ -832,6 +832,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # wrapper plans and view-context plans must keep this False — a
     # forward-path re-plan would clobber their metadata.
     forward_metadata_replan_equivalent: bool = False
+    # NEXTN preplans the page table once before the proposal loop. Its
+    # per-step dataclasses.replace views must retain that same metadata.
+    glm_csa_metadata: Optional[GlmCsaMetadata] = None
 
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.
@@ -1457,6 +1460,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         from sglang.srt.layers.layer_boundary import batch_gathers_over_moe_cp
         from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
 
+        # A CP extend whose FFN/MoE input is gathered over the attention-CP
+        # group (DSA / MLA / GLM-CSA) holds one concatenated, interleaved row
+        # block per rank.  This rank's shard count is not a prefix bound for
+        # that buffer, so it must not take the DP-local shortcut below.
+        if (
+            self.attn_cp_metadata is not None
+            and self.forward_mode.is_context_parallel_extend()
+            and get_parallel().attn_cp_size > 1
+            and self._moe_input_gathered_across_cp()
+        ):
+            return None
+
         if (
             is_moe_input_scattered_across_dp_ranks()
             and self.attn_cp_metadata is not None
@@ -1494,7 +1509,21 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
         from sglang.srt.layers.cp.utils import is_mla_cp_active
 
-        return dsa_use_prefill_cp(self) or is_mla_cp_active(self)
+        if dsa_use_prefill_cp(self) or is_mla_cp_active(self):
+            return True
+
+        # GLM-5.5 (GLM-CSA): prefill CP shares the attention-TP group and the
+        # MoE gathers the FFN input over it, exactly like DSA/MLA CP, even
+        # though the CSA backend is not the MLA backend.  Only an actually
+        # CP-sharded extend gathers: the model-level predicate is also true for
+        # decode and for a prefill too short to activate CP, where the FFN
+        # input is not gathered and the padded token count is still meaningful.
+        from sglang.srt.layers.cp.utils import is_cp_active
+        from sglang.srt.layers.layer_boundary.layout import (
+            cp_shards_attn_tp_group,
+        )
+
+        return cp_shards_attn_tp_group() and is_cp_active(self)
 
     def mamba_track_aligned_lens(self) -> Optional[torch.Tensor]:
         """Tokens of this extend chunk covered by the tracked mamba state,

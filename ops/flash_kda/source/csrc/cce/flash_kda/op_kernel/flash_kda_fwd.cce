@@ -1,0 +1,115 @@
+// Single-source multi-variant CCE kernel unit for FlashKDA forward on Ascend 950 (dav-3510).
+// Compiled once per (CCE_KDA_HAS_STATE_IN, CCE_KDA_HAS_STATE_OUT, CCE_KDA_STATE_FP32,
+// CCE_KDA_IS_VARLEN) combination with CCE_KDA_LAUNCHER_NAME macro-renamed per variant.
+// SPDX-License-Identifier: BSD-3-Clause AND MIT
+
+#define CCE_KDA_EXTERNAL_RECURRENT 1
+
+#ifndef FLASH_KDA_IS_BUILD_ON_ASCEND
+#define FLASH_KDA_IS_BUILD_ON_ASCEND 1
+#endif
+
+#ifndef CCE_KDA_HAS_STATE_IN
+#define CCE_KDA_HAS_STATE_IN 1
+#endif
+
+#ifndef CCE_KDA_HAS_STATE_OUT
+#define CCE_KDA_HAS_STATE_OUT 1
+#endif
+
+#ifndef CCE_KDA_STATE_FP32
+#define CCE_KDA_STATE_FP32 1
+#endif
+
+#ifndef CCE_KDA_IS_VARLEN
+#define CCE_KDA_IS_VARLEN 0
+#endif
+
+#ifndef CCE_KDA_OUTPUT_H
+#define CCE_KDA_OUTPUT_H 0
+#endif
+
+#ifndef CCE_KDA_LAUNCHER_NAME
+#define CCE_KDA_LAUNCHER_NAME cce_launch_flash_kda_in1_out1_fp32_fixed
+#endif
+
+#include "../op_host/flash_kda_dispatch.h"
+
+// CANN 9.2+/9.3+ marks legacy overload signatures of asc_mmad / asc_copy_l0c2ub /
+// asc_float2bfloat16_rn deprecated while keeping their exact ISA lowering.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+#include "fwd_launch.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+static_assert(CCE_FLASH_KDA_FLAG_HAS_STATE_INDICES == kda_ascend::KDA_FLAG_HAS_STATE_INDICES, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_STATE_IDX_I64 == kda_ascend::KDA_FLAG_STATE_IDX_I64, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_HAS_INIT_MASK == kda_ascend::KDA_FLAG_HAS_INIT_MASK, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_STRIDED_STATE == kda_ascend::KDA_FLAG_STRIDED_STATE, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_CU_SEQLENS_I32 == kda_ascend::KDA_FLAG_CU_SEQLENS_I32, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_OUT_L2_NORMAL == kda_ascend::KDA_FLAG_OUT_L2_NORMAL, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_STATE_L2_NORMAL == kda_ascend::KDA_FLAG_STATE_L2_NORMAL, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_BETA_PREACTIVATED == kda_ascend::KDA_FLAG_BETA_PREACTIVATED, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_GATE_PREACTIVATED == kda_ascend::KDA_FLAG_GATE_PREACTIVATED, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_SKIP_QK_L2NORM == kda_ascend::KDA_FLAG_SKIP_QK_L2NORM, "flag mismatch");
+static_assert(CCE_FLASH_KDA_FLAG_OUTPUT_H_FP32 == kda_ascend::KDA_FLAG_OUTPUT_H_FP32, "flag mismatch");
+
+extern "C" aclError CCE_KDA_LAUNCHER_NAME(const CceFlashKdaLaunchParams *in)
+{
+    if (in == nullptr) {
+        return ACL_ERROR_INVALID_PARAM;
+    }
+
+    KdaAscendParams params{};
+    params.B = in->batch;
+    params.H = in->num_heads;
+    params.D = in->head_dim;
+    params.N = in->num_seqs;
+    params.T_total = in->total_tokens;
+    params.total_tiles = in->total_tiles;
+    params.workspace_bytes = in->workspace_bytes;
+    params.num_ai_cores = in->num_ai_cores;
+    params.t_seq = in->t_seq;
+    params.t_seq_tiles = in->t_seq_tiles;
+    params.scale = in->scale;
+    params.lower_bound = in->lower_bound;
+    params.q = static_cast<const bf16 *>(in->q);
+    params.k = static_cast<const bf16 *>(in->k);
+    params.v = static_cast<const bf16 *>(in->v);
+    params.g = static_cast<const bf16 *>(in->g);
+    params.beta = static_cast<const bf16 *>(in->beta);
+    params.A_log = in->a_log;
+    params.dt_bias = in->dt_bias;
+    params.initial_state = in->initial_state;
+    params.final_state = in->final_state;
+    params.out = static_cast<bf16 *>(in->out);
+    params.cu_seqlens = in->cu_seqlens;
+    params.workspace = in->workspace;
+    params.exec_path = in->exec_path;
+    params.runtime_flags = in->runtime_flags;
+    params.stream = in->stream;
+    params.state_indices = in->state_indices;
+    params.has_initial_state = in->has_initial_state;
+    params.init_state_slot_stride = in->init_state_slot_stride;
+    params.final_state_slot_stride = in->final_state_slot_stride;
+    params.output_h = in->output_h;
+    params.track_state = in->track_state;
+    params.track_chunk_idx = in->track_chunk_idx;
+    params.seq_chunk_offsets = in->seq_chunk_offsets;
+
+    // Drain any stale thread-level ACL error left by unrelated prior ops so post-launch
+    // KDA_ACLRT_CHECK reports only errors produced by this FlashKDA launch.
+    (void)aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+
+    try {
+        launch_kda_ascend<128, (CCE_KDA_HAS_STATE_IN != 0), (CCE_KDA_HAS_STATE_OUT != 0), (CCE_KDA_STATE_FP32 != 0),
+                          (CCE_KDA_IS_VARLEN != 0), (CCE_KDA_OUTPUT_H != 0)>(params);
+    } catch (...) {
+        return ACL_ERROR_INTERNAL_ERROR;
+    }
+    return ACL_SUCCESS;
+}

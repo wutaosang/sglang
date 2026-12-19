@@ -75,6 +75,8 @@ class CacheInitParams:
     # Draft KV pools that share the target KV slots but are stored apart from it.
     sidecar_draft_device_pools: tuple[object, ...] = ()
     mtp_draft_mamba_pools: tuple[object, ...] = ()
+    # A joint state checkpoint at depth N also depends on prompt token N+1.
+    state_key_lookahead: bool = False
 
     @property
     def tree_components(self) -> Optional[tuple[ComponentType, ...]]:

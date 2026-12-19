@@ -1659,8 +1659,8 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
-            # Ascend: the fused gate computes the MC2 dispatch's routing in one kernel,
-            # with the same padded-row contract as the regular router below.
+            # Ascend: the fused gate computes the dispatch's routing in one kernel, for
+            # prefill as for decode, with the padded-row contract of the regular router below.
             mega_gate = self._mega_gate_topk_output(
                 hidden_states, forward_batch, input_ids_global
             )
@@ -1700,6 +1700,12 @@ class DeepseekV2MoE(nn.Module):
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
             )
+
+        valid = getattr(forward_batch, "kda_valid_rows", None)
+        if valid is not None:
+            from sglang.srt.model_executor.kda_batch import mask_kda_routing
+
+            mask_kda_routing(valid, topk_output.topk_ids, topk_output.topk_weights)
 
         if sbo_overlap_dispatch_flag:
             shared_output = None

@@ -482,7 +482,24 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
             actual_room = metadata_buffers.bootstrap_room[
                 decode_req.metadata_buffer_index, 0
             ].item()
-            if actual_room == 0:
+            receiver = getattr(decode_req, "kv_receiver", None)
+            manager = getattr(receiver, "kv_mgr", None)
+            if getattr(manager, "kda_direct", False) is True:
+                # Direct DONE follows the synchronous AUX write. A stale or
+                # empty sentinel at this point must fail before group COMMIT.
+                route = receiver._kda_published
+                room = decode_req.req.bootstrap_room
+                if (
+                    route is None
+                    or actual_room != room
+                    or route.room != room
+                    or route.aux != decode_req.metadata_buffer_index
+                ):
+                    manager.record_failure(room, "KDA direct AUX lease mismatch")
+                    manager.update_status(room, KVPoll.Failed)
+                    receiver.conclude_state = KVPoll.Failed
+                    polls[i] = int(KVPoll.Failed)
+            elif actual_room == 0:
                 polls[i] = int(KVPoll.Transferring)
 
 
@@ -2039,6 +2056,7 @@ def setup_state_kv_args(
     empty_draft_kv_ring: bool = False,
     corrector_context: Optional[CorrectorContext] = None,
     empty_corrector_context: bool = False,
+    kda_direct: bool = False,
 ) -> None:
     """Register the storage's state entries in its wire order, and the flags
     peers read from its token KV layout. ``window_tails`` gives the tail each
@@ -2126,6 +2144,12 @@ def setup_state_kv_args(
         (window_tails or {}).get(sub_pool) if sub_pool is not None else None
         for sub_pool in kv_args.state_sub_pools
     ]
+    if kda_direct:
+        from sglang.srt.disaggregation.mooncake.kda_direct import local_layout
+
+        kv_args.kda_layout = local_layout(
+            kv_args, storage.requests.mamba_pool, draft_token_to_kv_pool
+        )
     # MLA token KV beside recurrent state.
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types

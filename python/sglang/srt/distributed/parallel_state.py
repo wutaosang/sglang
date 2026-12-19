@@ -2367,6 +2367,13 @@ _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
 _LM_HEAD_TP: Optional[GroupCoordinator] = None
+_KDA_TP: Optional[GroupCoordinator] = None
+
+
+def get_kda_tp_group() -> GroupCoordinator:
+    if _KDA_TP is None:
+        raise RuntimeError("A dedicated KDA TP group has not been initialized")
+    return _KDA_TP
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2473,7 +2480,7 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP, _KDA_TP):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -3153,6 +3160,20 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _KDA_TP
+    if parallel.kda_tp_size > 1:
+        from sglang.srt.kda_layout import kda_rank_groups
+
+        if recovered_rank or rank_offset:
+            raise ValueError("KDA direct does not support elastic reconfiguration")
+        _KDA_TP = init_model_parallel_group(
+            kda_rank_groups(world_size, parallel.kda_tp_size),
+            get_world_group().local_rank,
+            backend,
+            use_custom_allreduce=False,
+            group_name="kda_tp",
+        )
+
     # Build the pipeline model-parallel groups.
     num_pipeline_model_parallel_groups: int = world_size // pipeline_model_parallel_size
     global _PP
@@ -3498,8 +3519,9 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP, _LM_HEAD_TP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_TP, _KDA_TP
     _destroy_groups_once(
+        _KDA_TP,
         _SHARED_EXPERTS_TP,
         _TP,
         _PP,
@@ -3513,7 +3535,11 @@ def destroy_model_parallel():
     )
     _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
-    _LM_HEAD_TP = None
+    _LM_HEAD_TP = _KDA_TP = None
+    from sglang.srt.distributed.kda_parallel import plan_kda_batch, register_kda_buckets
+
+    register_kda_buckets(())
+    plan_kda_batch(())
 
 
 def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:

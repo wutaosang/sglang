@@ -25,7 +25,7 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export TASK_QUEUE_ENABLE=0
 
 # WorkSpace
-export PYTHONPATH=/mnt/share/zhouyiwen/sglang/python:$PYTHONPATH
+export PYTHONPATH=/mnt/share/zhouyiwen/sglang_new/python:$PYTHONPATH
 MODEL_PATH=/mnt/zai/GLM_5_MXFP4
 
 # MoonCake TE
@@ -34,6 +34,8 @@ PYTHON_SITEPACK="/usr/local/python3.12.16/lib/python3.12/site-packages"
 export LD_LIBRARY_PATH="${PYTHON_SITEPACK}/memfabric_hybrid/lib:${PYTHON_SITEPACK}/mooncake:${LD_LIBRARY_PATH}"
 export PYTHONPATH="${PYTHON_SITEPACK}:${PYTHONPATH}"
 export MF_PROTOCOL=device_urma
+export MF_LOG_LEVEL=2
+export ASCEND_MF_LOG_LEVEL=2
 export MC_USE_TENT=1
 export MOONCAKE_PROTOCOL=ascend
 export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
@@ -49,15 +51,25 @@ ATTN_TP_SIZE=1
 PER_RANK_BS=16
 VERIFY_TOKENS=6
 NODE_IPS=(
-    172.27.9.101
-    172.27.9.102
-    172.27.9.103
-    172.27.9.104
-    172.27.9.105
-    172.27.9.106
-    172.27.9.107
-    172.27.9.108
+   172.27.9.101
+   172.27.9.102
+   172.27.9.103
+   172.27.9.104
+   172.27.9.105
+   172.27.9.106
+   172.27.9.107
+   172.27.9.108
 )
+# NODE_IPS=(
+#     172.27.2.101
+#     172.27.2.102
+#     172.27.2.103
+#     172.27.2.104
+#     172.27.2.105
+#     172.27.2.106
+#     172.27.2.107
+#     172.27.2.108
+# )
 export SGLANG_ADMIN_API_KEY=123
 export SGLANG_SET_CPU_AFFINITY=1
 export SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0
@@ -65,29 +77,36 @@ export SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0
 export SGLANG_NPU_MEGAKDA_VERIFY=1
 export SGLANG_NPU_MEGAKDA_BACKEND=cce
 export SGL_MEGA_KDA_CCE_SO=/mnt/zai/sgl/pkgs/libmega_kda_cce.so
-# export SGLANG_NPU_MEGAKDA_LAZY_REPLAY=1
+export SGLANG_NPU_MEGAKDA_LAZY_REPLAY=1
 # CSA
 export SGLANG_GLM_CSA_GRAPH_MAX_NBLK=262144
 export SGLANG_GLM_CSA_SFA_DIR=/workspace/opentile
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8_DIR=/workspace/sfaop
-export SGLANG_GLM_CSA_SFA_DECODE_MXFP8_DIR=/workspace/sfaop
+#export SGLANG_GLM_CSA_SFA_DECODE_MXFP8_DIR=/workspace/sfaop
+export SGLANG_GLM_CSA_SFA_DECODE_MXFP8_DIR=/mnt/share/zhouyiwen/sfa_decode
 export SGLANG_GLM_CSA_SFA_PREFILL=1
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8=1
 export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang
 export SGLANG_GLM_CSA_INDEXER_P128=1
 export SGLANG_GLM_PRE_COMPRESS_UNIT_NORM_SO=/mnt/zai/sgl/pkgs/libsgl_kernel_npu_rmsnorm_quant.so
+# export SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH=1
+# export SGLANG_GLM_CSA_Q_PROLOG_SO=/mnt/zai/sgl/pkgs/libglm_csa_q_prolog_cce.so
 # HC
-export SGLANG_GLM_MHC_IHC_SO=/workspace/mhc_post_ihc_pre/libmhc_ihc_cce.so
+#export SGLANG_GLM_MHC_IHC_SO=/workspace/mhc_post_ihc_pre/libmhc_ihc_cce.so
+# export SGLANG_GLM_MHC_IHC_SO=/mnt/share/zhouyiwen/sglang/libmhc_ihc_cce_1214_quant.so
+export SGLANG_GLM_MHC_IHC_SO=/mnt/zai/sgl/pkgs/libmhc_ihc_cce_1216.so
 export SGLANG_GLM_IHC_SO=/workspace/ihc_post_pre/build/libihc_post_pre_cce.so
 export SGLANG_GLM_MHC_FULL_SO=/mnt/zai/sgl/pkgs/libmhc_post_pre_full_cce.so
+export SGLANG_GLM_FLASH_KDA_SO=/mnt/zai/sgl/pkgs/libflash_kda_cce.so
 export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
+# export SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE=1
 # MoE
 # export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$((PER_RANK_BS * VERIFY_TOKENS))  # 2 *
 export SGLANG_NPU_ENABLE_MEGA_GATE=1
-export SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY=/mnt/zai/sgl/pkgs/pod-ep16-topology.json
+# export SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY=/mnt/zai/sgl/pkgs/pod-ep16-topology.json
 # Misc
-# export ASCEND_FAKE_TOPK=1
+export ASCEND_FAKE_TOPK=1
 export AVOID_NAN=1
 export SGLANG_LM_HEAD_TP=8
 
@@ -132,11 +151,10 @@ for i in "${!NODE_IPS[@]}"; do
             --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens $VERIFY_TOKENS \
             --weight-loader-prefetch-checkpoints \
             --weight-loader-prefetch-num-threads 8 \
-            --skip-server-warmup \
             --kv-cache-dtype mxfp8 \
             --mamba-full-memory-ratio 36 \
             --page-size 256 \
-            --tokenizer-worker-num 16 \
+            --tokenizer-worker-num 8 \
             --mamba-ssm-dtype bfloat16 2>&1 | tee run_glmx_prefill_node${i}.log
 
     fi

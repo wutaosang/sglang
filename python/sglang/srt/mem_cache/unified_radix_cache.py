@@ -260,6 +260,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.disable = params.disable
+        self.state_key_lookahead = params.state_key_lookahead
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -1785,9 +1786,16 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        # The draft at row N-1 consumed prompt[N]. Only the key spans
+        # this extra token; the KV row and all state remain at depth N.
+        if self.state_key_lookahead and effective_cache_len:
+            assert effective_cache_len < len(req.origin_input_ids)
+            key_tokens = req.full_untruncated_fill_ids[: effective_cache_len + 1]
+        else:
+            key_tokens = token_ids[:effective_cache_len]
         radix_key = RadixKey.from_req(
             req,
-            token_ids[:effective_cache_len],
+            key_tokens,
             is_bigram=self.tree_core.is_eagle,
         )
 

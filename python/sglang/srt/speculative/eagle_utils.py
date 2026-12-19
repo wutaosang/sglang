@@ -940,11 +940,11 @@ def _tree_accept(
     target_predict = None
     accept_lens = None
     if greedy:
-        target_predict = (
-            sampling_argmax(next_token_logits)
-            if sharded_predict is None
-            else sharded_predict
-        )
+        target_predict = sharded_predict
+        if target_predict is None:
+            target_predict = getattr(sampling_info, "verify_greedy_ids", None)
+        if target_predict is None:
+            target_predict = sampling_argmax(next_token_logits)
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         if fused_verify:
             accept_lens, accept_index = _chain_accept(

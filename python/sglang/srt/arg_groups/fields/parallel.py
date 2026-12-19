@@ -256,6 +256,13 @@ class Parallel(msgspec.Struct):
         bool,
         "Shard dense MLP weights across the attention TP group under DP attention.",
     ] = False
+    kda_tp_size: A[
+        int,
+        Arg(
+            help="Local tensor-parallel width for GLM-CSA target KDA heads. "
+            "Use 8 on Mooncake direct decode and 1 on prefill."
+        ),
+    ] = 1
     kda_dwdp_size: A[
         Optional[int],
         "DWDP for Kimi-K3 KDA projection and shared-expert weights on PD prefill "

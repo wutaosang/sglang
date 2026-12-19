@@ -656,6 +656,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _required_admission_tokens(
         self, req: Req, allocated_tokens: int, prefix_len: int, retractable_tokens: int
     ) -> int:
+        if (
+            getattr(getattr(self, "transfer_queue", None), "kda_control", None)
+            is not None
+        ):
+            # Worst-case output and overlap pages are already reserved by
+            # _kda_credit. The allocator checks just the real prompt pages.
+            return allocated_tokens
         return max(
             allocated_tokens + self.num_reserved_decode_tokens,
             pre_alloc_fill_len(req)
@@ -960,6 +967,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
             corrector_context=self.corrector_context,
             empty_corrector_context=self.corrector_on_wire,
+            kda_direct=get_disagg().kda_direct,
         )
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool
@@ -1290,6 +1298,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for req in list(self.held_rebootstrap_reqs):
             self.add(req, is_rebootstrap=True)
 
+    def _kda_credit(self, req: Req) -> int:
+        from sglang.srt.disaggregation.kda_control import page_credit
+        from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
+
+        return page_credit(
+            len(req.origin_input_ids),
+            req.sampling_params.max_new_tokens,
+            self.scheduler.model_config.context_len,
+            get_decode_ahead(),
+            self.token_to_kv_pool_allocator.page_size,
+        )
+
     def _check_if_req_exceed_kv_capacity(self, req: Req) -> bool:
         """Whether the request can never fit; one that cannot is finished."""
         message = None
@@ -1317,7 +1337,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if self.scheduler.enable_hisparse
                 else self.max_total_num_tokens
             )
-            input_len = pre_alloc_fill_len(req)
+            input_len = (
+                self._kda_credit(req)
+                if getattr(self.transfer_queue, "kda_control", None) is not None
+                else pre_alloc_fill_len(req)
+            )
             if input_len > capacity:
                 message = f"Request {req.rid} exceeds the maximum number of tokens: {input_len} > {capacity}"
             elif self._uses_swa_tail_prealloc():
@@ -1846,6 +1870,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if hisparse_req_budget <= 0:
                 break
 
+            control = getattr(self.transfer_queue, "kda_control", None)
+            if control is not None:
+                # Admit before locking or reclaiming. Each request must be
+                # able to finish even if all owners cross a page at once.
+                credit = self._kda_credit(decode_req.req)
+                if control.tokens_reserved + credit > self.max_total_num_tokens:
+                    break
+
             # Memory estimation: don't add if the projected memory cannot be met
             # TODO: add new_token ratio
             fill_len = pre_alloc_fill_len(decode_req.req)
@@ -1985,6 +2017,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefill_info is not None and prefill_info.stores_to_linker
                 else 0
             )
+            if control is not None:
+                control.reserve(decode_req.req, credit)
             dst_kv_indices = self._pre_alloc(
                 decode_req.req,
                 prefix_indices,
@@ -2170,11 +2204,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         seq_len = fill_len
 
         state_types = self.kv_manager.kv_args.state_types
+        # A direct destination already waits for the readback event before
+        # PREPARE. Queue both copies instead of synchronizing twice per request.
+        direct = getattr(self.transfer_queue, "kda_control", None) is not None
         non_blocking_metadata = (
-            self.transfer_queue.enable_staging
-            and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+            (
+                direct
+                or (
+                    self.transfer_queue.enable_staging
+                    and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+                    and torch.cuda.is_available()
+                )
+            )
             and not self.scheduler.enable_hisparse
-            and torch.cuda.is_available()
             and set(state_types) <= {StateType.MAMBA}
             and not _is_fake_transfer(decode_req.req)
         )
@@ -2446,11 +2488,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 [to_host(indices) for indices in payload] for payload in state_indices
             ]
             # Fence both the D2H and the prior forward before exposing reused pages.
+            readback_device = (
+                self.scheduler.device_module
+                if getattr(self.transfer_queue, "kda_control", None) is not None
+                else torch.cuda
+            )
             if get_schedule().launches_before_result:
                 forward_done = self.scheduler.device_module.Event()
                 forward_done.record(stream=self.scheduler.forward_stream)
-                torch.cuda.current_stream().wait_event(forward_done)
-            readback_ready = torch.cuda.Event()
+                readback_device.current_stream().wait_event(forward_done)
+            readback_ready = readback_device.Event()
             readback_ready.record()
         else:
             page_indices = self._transfer_page_indices(
@@ -2497,6 +2544,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req.bootstrap_room, decode_req
             )
         args = (page_indices, decode_req.metadata_buffer_index, state_indices)
+        if (
+            getattr(self.transfer_queue, "kda_control", None) is not None
+            and ready is None
+        ):
+            # Even non-overlap publishes wait for the group PREPARE fence.
+            ready = self.scheduler.device_module.Event()
+            ready.record()
         if ready is not None:
             decode_req.pending_metadata = (ready, args, metadata_kwargs)
         else:
@@ -2839,6 +2893,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         reserved_tokens: Optional[int] = None,
         hicache_reserved_tokens: int = 0,
     ) -> int:
+        if (
+            getattr(getattr(self, "transfer_queue", None), "kda_control", None)
+            is not None
+        ):
+            return self.token_to_kv_pool_allocator.available_size()
         need_space_for_single_req = self._need_space_for_single_req(retractable_tokens)
         if reserved_tokens is None:
             reserved_tokens = self._active_reserved_tokens(
@@ -3386,6 +3445,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
         self.tree_cache = tree_cache
         self.spec_algorithm = scheduler.spec_algorithm
+        self.kda_control = None
+        if get_disagg().kda_direct:
+            from sglang.srt.disaggregation.kda_control import KdaDecodeControl
+            from sglang.srt.distributed.parallel_state import get_kda_tp_group
+
+            requests = tree_cache.req_to_token_pool
+            self.kda_control = requests.kda_control = KdaDecodeControl(
+                requests.mamba_pool, get_kda_tp_group()
+            )
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -3682,6 +3750,27 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
         for decode_req, publish in zip(pending, ready):
             if publish:
+                control = getattr(self, "kda_control", None)
+                if control is not None:
+                    req = decode_req.req
+                    probe = _is_fake_transfer(req)
+                    # The only state entry is the MAMBA payload shared with
+                    # the owner CSA rings. Reuse its completed host readback.
+                    _, _, state_ids = decode_req.pending_metadata[1]
+                    [[owner_slot]] = state_ids
+                    prepared = control.prepare(req, probe=probe, slot=owner_slot.item())
+                    if prepared is None:
+                        continue
+                    if not probe:
+                        slot, generation = prepared
+                        from sglang.srt.disaggregation.kda_control import prompt_digest
+
+                        decode_req.kv_receiver.prepare_kda_direct(
+                            request_key=prompt_digest(req.origin_input_ids),
+                            prefix_len=len(req.origin_input_ids),
+                            owner_slot=slot,
+                            generation=generation,
+                        )
                 _, args, kwargs = decode_req.pending_metadata
                 decode_req.pending_metadata = None
                 if decode_req.pending_receive is not None:
@@ -3778,7 +3867,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     decode_req.req.return_logprob,
                 )
                 requires_host_drain = self._is_host_destination(decode_req)
-                deferred_release_enabled = (
+                direct = getattr(
+                    self, "kda_control", None
+                ) is not None and not _is_fake_transfer(decode_req.req)
+                deferred_release_enabled = direct or (
                     self.enable_deferred_kv_release
                     and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
                 )
@@ -3802,13 +3894,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         i,
                         decode_req,
                         requires_host_drain
-                        or (deferrable and decode_req.kv_receiver.abort_notified),
+                        or (deferrable and (direct or decode_req.kv_receiver.abort_notified)),
                     )
                 )
                 indices_to_remove.add(i)
                 self._record_transfer_failure(failure_reason)
                 continue
             elif poll == KVPoll.Success:
+                control = getattr(self, "kda_control", None)
+                if control is not None and (
+                    decode_req.awaiting_publish
+                    or decode_req.pending_metadata is not None
+                    or not control.commit(decode_req.req)
+                ):
+                    continue
                 if self._is_host_destination(decode_req):
                     if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
                         self.scheduler.output_streamer.stream_output(
@@ -3987,6 +4086,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # release proves the remote writer stopped, so the network waiter can
         # let rows be moved or reused while a late write still lands in them.
         receiver = decode_req.kv_receiver
+        if getattr(self, "kda_control", None) is not None:
+            if decode_req.awaiting_publish or decode_req.pending_metadata is not None:
+                return True
+            return receiver.is_abort_release_safe()
         if not (
             self.enable_deferred_kv_release
             and receiver.kv_mgr.enable_deferred_decode_kv_release
@@ -4059,7 +4162,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         ready = []
         releases = list(self._deferred_releases.items())
         for decode_req, _, deadline, _, required_acks in releases:
-            if self._is_host_destination(decode_req):
+            if self._is_host_destination(decode_req) or getattr(self, "kda_control", None) is not None:
                 # A timeout cannot prove that a remote write has stopped.
                 is_drained = decode_req.kv_receiver.is_abort_release_safe()
                 is_ready = is_drained

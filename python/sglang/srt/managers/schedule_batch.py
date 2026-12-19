@@ -216,6 +216,8 @@ def set_mamba_track_indices_from_reqs(
 
 def unresumable_abort_message() -> str:
     if get_disagg().disaggregation_mode == "decode":
+        if getattr(get_disagg(), "kda_direct", False) is True:
+            return "Distributed KDA state cannot be retracted. Please retry."
         return (
             "Retracted request aborted: the rebootstrap recomputes the KV from "
             "token ids, which cannot rebuild multimodal inputs or embeds. Retry later."
@@ -236,6 +238,14 @@ def release_req(
 ) -> bool:
     """Returns whether the request can be resumed."""
     resumable = request_retirer.retract(req, offload_kv=offload_kv)
+    if not resumable:
+        control = getattr(
+            getattr(tree_cache, "req_to_token_pool", None), "kda_control", None
+        )
+        if control is not None and control.holds(req) is True:
+            # A forced KDA abort still owns its pages until the TP group
+            # acknowledges RETIRE. Never reset a live row or count it as free.
+            return False
     # NOTE(lsyin): we should use the newly evictable memory instantly.
     num_tokens = remaing_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
     evict_from_tree_cache(tree_cache, num_tokens)
@@ -1163,6 +1173,28 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
+        # The GLM-CSA backend snapshots the rings *after* the extend.
+        # KDA's intermediate state would describe a different prefix. NextN
+        # also consumes one token ahead, so only a known prompt token (not
+        # the sampled root) closes a reusable draft checkpoint.
+        csa_end_only = (
+            getattr(self.model_config.hf_text_config, "is_csa", False)
+            and get_disagg().kda_direct
+            and get_disagg().disaggregation_mode == "prefill"
+        )
+        if csa_end_only:
+            mask = (
+                mask
+                and mamba_track_seqlen_aligned == seq_end
+                and seq_end % checkpoint_grid == 0
+                and (
+                    self.spec_algorithm.is_none()
+                    or (
+                        req is self.chunked_req
+                        and self.chunked_req_next_prompt_token is not None
+                    )
+                )
+            )
         track_position = req.kv.mamba_next_track_idx
         mamba_track_seqlen = -1
         if mask:
@@ -1192,7 +1224,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_seqlen,
                 cache_chunk_size,
             )
-            if branch is not None:
+            if branch is not None and not csa_end_only:
                 # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 # See _force_track_h() for more details.

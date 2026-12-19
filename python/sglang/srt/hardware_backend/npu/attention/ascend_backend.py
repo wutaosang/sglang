@@ -1217,6 +1217,17 @@ class AscendAttnBackend(AttentionBackend):
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
+        elif (
+            forward_mode.is_target_verify()
+            and not self.dense_mla_dcp_target
+            and (
+                getattr(get_parallel(), "kda_tp_size", 1) > 1
+                or getattr(self.token_to_kv_pool, "csa_ring_pool", None) is not None
+            )
+        ):
+            # FIA needs P + T. Keep P in the graph input for the CSA snapshot
+            # at every TP size and for the sharded KDA descriptor.
+            metadata.seq_lens = torch.empty_like(seq_lens)
         else:
             metadata.seq_lens = seq_lens
         if self.dense_mla_dcp_target and forward_mode.is_target_verify():
@@ -4813,6 +4824,11 @@ class AscendAttnMultiStepDraftBackend:
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
 
+        self._csa_draft = (
+            self.backend_cls is AscendAttnBackend
+            and topk == 1
+            and getattr(model_runner.model, "uses_csa_draft_metadata", False) is True
+        )
         self.attn_backends = []
         for step_id in range(self.speculative_num_steps):
             self.attn_backends.append(
@@ -4831,6 +4847,13 @@ class AscendAttnMultiStepDraftBackend:
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        # GLM NextN's only attention layer reads CSA metadata. EAGLE records
+        # its request table at step zero and refreshes positions/lengths at
+        # each subsequent step. Keep capture initialization, but don't refill
+        # unused generic Ascend block tables on every graph replay.
+        if self._csa_draft and not in_capture:
+            return
+
         from sglang.srt.model_executor.forward_batch_info import build_inner_fb_view
 
         inner_fb = build_inner_fb_view(

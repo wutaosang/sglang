@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.distributed.kda_parallel import get_kda_batch_size
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
@@ -65,12 +66,6 @@ def resolve_draft_extend_seq_len_fill_value(
     dsa_index_kpool = getattr(full_attn_backend, "dsa_index_kpool", 1)
     if dsa_index_kpool > 1:
         fill_value = max(fill_value, captured_req_width + dsa_index_kpool)
-    # GLM-CSA's draft-extend graph runs its compressor through the q<=6 decode
-    # kernel's ``full_segments`` variant, which rejects an all-ghost batch
-    # (``seq_lens == 0`` -> ``start_pos = -1``, ``seqused = 0``) with aclError
-    # 107030 while capturing.  A non-zero fill makes the capture forward a
-    # normal (non-ghost) extend; replay still overwrites ``seq_lens`` with the
-    # real per-request values before the graph runs.
     return fill_value
 
 
@@ -130,6 +125,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.device_module = torch.get_device_module(self.device)
         self.attn_dp_size = deployment_attn_dp_size()
         self.pp_size = get_parallel().pp_size
+        self._kda_tp = getattr(get_parallel(), "kda_tp_size", 1) > 1
         self.enable_torch_compile = get_flags().capture.enable_torch_compile
         self.disable_padding = get_exec().graph.disable_cuda_graph_padding
         self.require_gathered_buffer = require_gathered_buffer()
@@ -204,31 +200,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if _hidden_size is not None
                 else None
             )
-            # GLM-CSA detection from config (``compress_ratio`` is CSA-only);
-            # backend-attribute probing proved unreliable for the wrapped
-            # draft-extend backend.
-            def _hf_get(_o, _n):
-                if _o is None:
-                    return None
-                if isinstance(_o, dict):
-                    return _o.get(_n)
-                return getattr(_o, _n, None)
-
-            try:
-                _hf = self.model_runner.model_config.hf_config
-                _tc = _hf_get(_hf, "text_config") or _hf
-                self._is_csa_model = (
-                    _hf_get(_tc, "compress_ratio") is not None
-                    or _hf_get(_hf, "compress_ratio") is not None
-                )
-            except Exception:
-                self._is_csa_model = False
+            pool = getattr(self.model_runner, "token_to_kv_pool", None)
+            self._is_csa_model = getattr(pool, "csa_ring_pool", None) is not None
             self.seq_len_fill_value = resolve_draft_extend_seq_len_fill_value(
                 self.draft_extend_attn_backend, self.captured_req_width
             )
             if self._is_csa_model:
-                # Non-zero synthetic history: the capture forward must be a
-                # normal (non-ghost) extend; replay overwrites ``seq_lens``.
+                # The generic extend planner subtracts the full teacher
+                # width. CSA validity comes from req_pool_indices.
                 self.seq_len_fill_value = max(
                     self.seq_len_fill_value, self.captured_req_width
                 )
@@ -427,7 +406,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             return False
 
-        if self.require_mlp_tp_gather:
+        planned = get_kda_batch_size() if getattr(self, "_kda_tp", False) else 0
+        if planned:
+            if planned not in self.capture_bs:
+                return False
+            cuda_graph_bs = planned
+        elif self.require_mlp_tp_gather:
             # Raw sync values are per-rank request counts on decode-family rounds.
             cuda_graph_bs = max(forward_batch.original_global_num_tokens_cpu)
         else:
@@ -487,19 +471,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             else None
         )
         num_correct_drafts = buffers.num_correct_drafts[:bs]
-        # GLM-CSA: the graph-recorded indexer feeds its scores to the
-        # Ascend ``deep_select.topk`` kernel, which errors (107030) when the
-        # captured causal cut is all zero -- the capture buffers hold
-        # ``positions == 0``.  Give the capture forward a non-zero, per-request
-        # periodic position pattern; replay overwrites the buffer with the
-        # real positions before the graph runs.
-        if getattr(self, "_is_csa_model", False):
-            positions.copy_(
-                torch.arange(
-                    num_tokens, dtype=positions.dtype, device=positions.device
-                )
-                % self.captured_req_width
-            )
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
         next_token_logits_buffer = buffers.next_token_logits_buffer[:bs]
@@ -682,7 +653,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         raw_bs = forward_batch.batch_size
         num_tokens = forward_batch.input_ids.shape[0]
-        if self.require_mlp_tp_gather:
+        planned = get_kda_batch_size() if getattr(self, "_kda_tp", False) else 0
+        if planned:
+            bs = planned
+            if bs < raw_bs or bs not in self.capture_bs:
+                raise RuntimeError(f"Stale KDA graph plan {bs=} for {raw_bs=}")
+        elif self.require_mlp_tp_gather:
             max_num_tokens = max(forward_batch.global_num_tokens_cpu)
             max_batch_size = (
                 max_num_tokens // self.captured_req_width
@@ -693,6 +669,17 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         else:
             bs = self._pad_to_bucket(raw_bs, self.capture_bs)
 
+        csa_replay = planned and getattr(self, "_is_csa_model", False)
+        if csa_replay and raw_bs:
+            hidden = forward_batch.spec_info.hidden_states
+            if (
+                hidden is None
+                or hidden.shape != buffers.hidden_states[:num_tokens].shape
+            ):
+                raise ValueError(
+                    "NEXTN teacher requires current per-token hidden states"
+                )
+
         if bs * self.captured_req_width != num_tokens:
             buffers.seq_lens.fill_(self.seq_len_fill_value)
             buffers.out_cache_loc.zero_()
@@ -700,8 +687,22 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             # Pair with seq_lens fill: padded rows must point at reserved
             # req_pool slot 0 (req_to_token[0, :] is all zeros from init).
             buffers.req_pool_indices.zero_()
-            buffers.num_correct_drafts.fill_(self.captured_req_width)
-            buffers.num_accept_tokens.fill_(self.captured_req_width)
+            if getattr(self, "_is_csa_model", False):
+                buffers.input_ids[num_tokens : bs * self.captured_req_width].zero_()
+                if buffers.hidden_states is not None:
+                    buffers.hidden_states[
+                        num_tokens : bs * self.captured_req_width
+                    ].zero_()
+                buffers.num_correct_drafts.zero_()
+                buffers.num_accept_tokens.zero_()
+                # Each dummy seed reads its own isolated, zero-filled row.
+                buffers.select_index[raw_bs:bs].copy_(
+                    torch.arange(raw_bs, bs, device=buffers.select_index.device)
+                    * self.captured_req_width
+                )
+            else:
+                buffers.num_correct_drafts.fill_(self.captured_req_width)
+                buffers.num_accept_tokens.fill_(self.captured_req_width)
             buffers.extend_seq_lens.fill_(self.captured_req_width)
 
         # Batch the small per-field device copies into a grouped foreach copy
@@ -770,6 +771,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)
             buffers.global_num_tokens_for_logprob_gpu.fill_(bs)
 
+        # CSA reads the fixed device buffers in graph. The owner's spec_info
+        # is shared with ScheduleBatch and must retain its unpadded tensors.
+        if csa_replay:
+            return self._replay_teacher(forward_batch, bs, raw_bs)
+
         if forward_batch.seq_lens_cpu is not None:
             if bs != raw_bs:
                 buffers.seq_lens_cpu.fill_(self.seq_len_fill_value)
@@ -803,8 +809,10 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             forward_mode=self.forward_mode,
             ragged_verify_layout=None,
             input_ids=getattr(forward_batch, "input_ids", None),
-            req_pool_indices=buffers.req_pool_indices,
-            seq_lens=buffers.seq_lens,
+            req_pool_indices=buffers.req_pool_indices[:bs],
+            seq_lens=buffers.seq_lens[:bs],
+            num_padding=bs - raw_bs,
+            positions=buffers.positions[: bs * self.captured_req_width],
             seq_lens_sum=seq_lens_sum,
             # Mirror absence must survive replay (stale buffer defeats None-guards).
             seq_lens_cpu=(
@@ -823,6 +831,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         )
         self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
 
+        return self._replay_teacher(forward_batch, bs, raw_bs)
+
+    def _replay_teacher(self, forward_batch, bs, raw_bs):
         # Draft extend is the last shared reader. UNKNOWN must discard any
         # earlier phase's event so the scheduler uses its whole-forward fence.
         self.model_runner.shared_read_done_event = None

@@ -23,7 +23,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import get_parallel, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -282,7 +282,12 @@ def prepare_for_draft_extend(
     can_run_decode_cuda_graph = cuda_graph_runner and cuda_graph_runner.can_run_graph(
         forward_batch
     )
-    if not batch.forward_mode.is_idle() and not can_run_decode_cuda_graph:
+    # The D eager runner plans once against the group's padded owner batch.
+    if (
+        not batch.forward_mode.is_idle()
+        and not can_run_decode_cuda_graph
+        and (not is_npu() or get_parallel().kda_tp_size == 1)
+    ):
         draft_model_runner.attn_backend.init_forward_metadata(forward_batch)
         # Planned pre-pad; do NOT opt into post-pad re-plan. DSA's indexer
         # cannot rebuild its deep_gemm schedule_meta on a DP-padded batch
@@ -486,7 +491,7 @@ def build_eagle_verify_input(
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
     if (
-        batch.seq_lens.is_cuda
+        (batch.seq_lens.is_cuda or (_is_npu and get_parallel().kda_tp_size > 1))
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)
@@ -698,6 +703,12 @@ def run_eagle_verify(
         ),
     )
 
+    # Bind the epoch before the replay view or eager padding copies the
+    # verify input. The acceptance callback still sees this owner object.
+    pool = target_worker.model_runner.token_to_kv_pool
+    if getattr(pool, "csa_ring_pool", None) is not None:
+        verify_input.csa_epoch = pool.next_csa_epoch()
+
     # Batch 1: Target verify
     # Prepare for target verify in a separate stream
     with plan_stream_ctx:
@@ -771,7 +782,16 @@ def run_eagle_verify(
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
 
     logits, sampling_info = verify.adjust(
-        logits_output, host_tree=host_tree, barrier=sampling_barrier
+        logits_output,
+        host_tree=host_tree,
+        barrier=sampling_barrier,
+        fuse_npu_argmax=(
+            _is_npu
+            and host_tree is not None
+            and not sparse_bonus_argmax
+            and target_worker.model_runner.canary_manager is None
+            and envs.SGLANG_NPU_FUSED_MASKED_ARGMAX.get()
+        ),
     )
     # The post-verify graphs skip the c128 cleanup below. They replay only rounds
     # no stage edits, so commit never cuts their accept.

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.distributed.kda_parallel import get_kda_batch_size
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
 from sglang.srt.layers.dp_attention import (
@@ -136,6 +137,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.device_module = torch.get_device_module(self.device)
         self.attn_dp_size = deployment_attn_dp_size()
         self.pp_size = get_parallel().pp_size
+        self._kda_tp = getattr(get_parallel(), "kda_tp_size", 1) > 1
+        pool = getattr(self.model_runner, "token_to_kv_pool", None)
+        self._is_csa_model = getattr(pool, "csa_ring_pool", None) is not None
         self.enable_torch_compile = get_flags().capture.enable_torch_compile
         self.disable_padding = get_exec().graph.disable_cuda_graph_padding
         self.require_gathered_buffer = require_gathered_buffer()
@@ -386,7 +390,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             return False
 
-        if self.require_mlp_tp_gather:
+        planned = get_kda_batch_size() if getattr(self, "_kda_tp", False) else 0
+        if planned:
+            if planned not in self.capture_bs:
+                return False
+            cuda_graph_bs = planned
+        elif self.require_mlp_tp_gather:
             # Raw sync values are per-rank request counts on decode-family rounds.
             cuda_graph_bs = max(forward_batch.original_global_num_tokens_cpu)
         else:
@@ -673,7 +682,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         raw_num_token = raw_bs * self.captured_req_width
 
         # Pad to nearest captured shape
-        if self.require_mlp_tp_gather:
+        planned = get_kda_batch_size() if getattr(self, "_kda_tp", False) else 0
+        if planned:
+            bs = planned
+            if bs < raw_bs or bs not in self.capture_bs:
+                raise RuntimeError(f"Stale KDA graph plan {bs=} for {raw_bs=}")
+        elif self.require_mlp_tp_gather:
             max_num_tokens = max(forward_batch.global_num_tokens_cpu)
             max_batch_size = (
                 max_num_tokens // self.captured_req_width
@@ -684,6 +698,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             bs = self._pad_to_bucket(int(max_batch_size), self.capture_bs)
         else:
             bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+
+        csa_replay = planned and getattr(self, "_is_csa_model", False)
+        if csa_replay and raw_bs and self.speculative_num_steps > 1:
+            hidden = forward_batch.spec_info.hidden_states
+            if hidden is None or hidden.shape != buffers.hidden_states[:raw_bs].shape:
+                raise ValueError(
+                    "NEXTN proposal requires current per-request hidden states"
+                )
 
         if bs != raw_bs:
             buffers.seq_lens.fill_(self.seq_len_fill_value)
@@ -794,6 +816,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 bs * self.captured_req_width
             )
 
+        # The KDA NEXTN graph builds CSA metadata from device inputs. No FIA
+        # page tables or padded aliases on the owner batch are needed.
+        if csa_replay:
+            return self._replay_draft(forward_batch, bs, raw_bs)
+
         # Save the raw seq_lens_sum; it is restored after replay. While the graph
         # runs it must reflect the padded fake rows (set below), since draft decode
         # backends read seq_lens_sum to size/slice kv_indices.
@@ -835,22 +862,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.draft_attn_backend.init_forward_metadata_out_graph(
             SimpleNamespace(**vars(forward_batch), num_padding=bs - raw_bs)
         )
-        self.raw_bs = raw_bs
-        self.bs = bs
-
-        # Replay via backend
-        shape_key = self._make_graph_key(
-            bs,
-            variant_label=self._sampling_variant(forward_batch),
-            attention_variant=self._resolve_attention_variant(forward_batch, bs),
-        )
-        with device_timer_ctx(self.model_runner.device_timer, "eagle_draft"):
-            out = self._replay_graph(shape_key, forward_batch)
-        if self.buffers.dsa_seed_topk is not None:
-            forward_batch.spec_info.dsa_topk_indices = None
-
+        out = self._replay_draft(forward_batch, bs, raw_bs)
         if bs != raw_bs:
-            out = self._postprocess_output_to_raw_bs(out, raw_bs)
             forward_batch.batch_size = raw_bs
             forward_batch.positions = buffers.positions[:raw_num_token]
             forward_batch.seq_lens = buffers.seq_lens[:raw_bs]
@@ -869,4 +882,23 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.seq_lens_sum = raw_seq_lens_sum
             forward_batch.out_cache_loc = raw_out_cache_loc
 
+        return out
+
+    def _replay_draft(self, forward_batch, bs, raw_bs):
+        self.raw_bs = raw_bs
+        self.bs = bs
+
+        # Replay via backend
+        shape_key = self._make_graph_key(
+            bs,
+            variant_label=self._sampling_variant(forward_batch),
+            attention_variant=self._resolve_attention_variant(forward_batch, bs),
+        )
+        with device_timer_ctx(self.model_runner.device_timer, "eagle_draft"):
+            out = self._replay_graph(shape_key, forward_batch)
+        if self.buffers.dsa_seed_topk is not None:
+            forward_batch.spec_info.dsa_topk_indices = None
+
+        if bs != raw_bs:
+            out = self._postprocess_output_to_raw_bs(out, raw_bs)
         return out

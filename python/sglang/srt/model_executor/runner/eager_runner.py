@@ -225,6 +225,64 @@ class EagerRunner(BaseRunner):
                 )
             raise ValueError(f"Invalid forward mode for eager runner: {mode}")
 
+    def execute_kda(self, owner: ForwardBatch, bucket: int, pp_proxy_tensors=None):
+        from sglang.srt.layers.dp_attention import (
+            set_dp_buffer_len_from_batch,
+            set_is_extend_in_batch,
+        )
+        from sglang.srt.model_executor.kda_batch import (
+            build_kda_eager_batch,
+            trim_kda_eager_output,
+        )
+
+        mr = self.model_runner
+        with self.model_context():
+            batch = build_kda_eager_batch(
+                owner,
+                bucket,
+                is_draft=mr.is_draft_worker,
+                verify_width=get_spec().speculative_num_draft_tokens or 1,
+            )
+            set_dp_buffer_len_from_batch(batch)
+            set_is_extend_in_batch(False)
+            with (
+                device_timer_ctx(mr.device_timer, batch.forward_mode.name.lower()),
+                get_forward().scoped(forward_batch=batch),
+                forward_context(get_forward_context(), forward_batch=batch),
+            ):
+                if mr.is_draft_worker:
+                    from sglang.srt.layers.attention.glm_csa_backend import (
+                        GlmCsaAttnBackend,
+                    )
+
+                    if batch.spec_info.hidden_states is None and owner.batch_size == 0:
+                        from sglang.srt.speculative.eagle_utils import (
+                            get_draft_input_from_target_hidden_dim,
+                        )
+
+                        batch.spec_info.hidden_states = torch.zeros(
+                            (
+                                batch.input_ids.shape[0],
+                                get_draft_input_from_target_hidden_dim(mr),
+                            ),
+                            dtype=mr.model_config.dtype,
+                            device=batch.input_ids.device,
+                        )
+                    # NEXTN's only layer is CSA. Each proposal has its own
+                    # attention context, installed by the worker before forward.
+                    GlmCsaAttnBackend.prepare_graph_metadata(batch, batch.positions)
+                else:
+                    mr.attn_backend.init_forward_metadata(batch)
+                kwargs = (
+                    mr._pp_kwargs(pp_proxy_tensors)
+                    if batch.forward_mode.is_decode()
+                    else mr._extend_forward_kwargs(batch, pp_proxy_tensors)
+                )
+                output = mr.model.forward(
+                    batch.input_ids, batch.positions, batch, **kwargs
+                )
+                return trim_kda_eager_output(output, owner.batch_size, batch)
+
     def _execute_decode(
         self,
         forward_batch: ForwardBatch,
@@ -262,7 +320,7 @@ class EagerRunner(BaseRunner):
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
         import os as _os
         if _os.environ.get("SGLANG_GLM_CSA_DEBUG_FORWARD"):
-            import datetime, torch as _t
+            import datetime
             try:
                 _seq = forward_batch.seq_lens.tolist() if hasattr(forward_batch.seq_lens, "tolist") else None
             except Exception:

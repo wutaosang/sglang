@@ -132,12 +132,12 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     if forward_batch is None:
         return False
     if _is_npu:
-        # Ascend: opt-in through SGLANG_NPU_ENABLE_MEGA_GATE. The fused gate serves the batches
-        # of the MC2 dispatch path (decode and target-verify); prefill keeps the regular router.
+        # Ascend: opt-in through SGLANG_NPU_ENABLE_MEGA_GATE. Prefill, decode and target-verify
+        # (the same batches as below); draft extend keeps the regular router.
         if not envs.SGLANG_NPU_ENABLE_MEGA_GATE.get():
             return False
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
+        if not (mode.is_decode() or mode.is_extend()):
             return False
         # Once asked for, the gate has to run: a MoE it does not serve, or a DeepGEMM build
         # that does not import, is an error rather than a silent regular router.
@@ -265,7 +265,10 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
             return hit[2], hit[3]
     valid = None
     draft = getattr(forward_batch, "_draft_gate_rows", None)
-    if draft is not None and draft[0] is bound and draft[1].numel() == num_tokens:
+    owner_rows = getattr(forward_batch, "kda_valid_rows", None)
+    if owner_rows is not None:
+        valid = owner_rows
+    elif draft is not None and draft[0] is bound and draft[1].numel() == num_tokens:
         valid = draft[1]
     elif bound is not None:
         valid = (
@@ -331,7 +334,9 @@ def run_mega_gate(
             routed_scaling_factor if in_buffer or fused_in_topk else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
-        scoring_func=moe.topk.topk_config.scoring_func,
+        scoring_func=(
+            moe.topk.score_func if moe.is_hash else moe.topk.topk_config.scoring_func
+        ),
         bias=moe.gate.e_score_correction_bias,
         image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
         image_token_mask=image,

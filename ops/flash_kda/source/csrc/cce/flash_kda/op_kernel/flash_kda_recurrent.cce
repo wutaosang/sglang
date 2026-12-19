@@ -1,0 +1,78 @@
+// Standalone CCE translation unit for FlashKDA Recurrent fast path (T <= 4,
+// both Fixed and Varlen, with optional initial/final state and OutputH/track_state).
+// Isolated from the 18 Fused/Split variants so Recurrent never perturbs their
+// device ELF alignment or I-cache layout.
+// SPDX-License-Identifier: BSD-3-Clause AND MIT
+
+#ifndef FLASH_KDA_IS_BUILD_ON_ASCEND
+#define FLASH_KDA_IS_BUILD_ON_ASCEND 1
+#endif
+
+#include "../op_host/flash_kda_dispatch.h"
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+#include "recurrent_kda_kernel.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+extern "C" aclError cce_launch_flash_kda_recurrent(const CceFlashKdaLaunchParams *in, bool state_fp32)
+{
+    if (in == nullptr) {
+        return ACL_ERROR_INVALID_PARAM;
+    }
+    if (in->total_tokens <= 0 || in->num_heads <= 0 || in->num_seqs <= 0) {
+        return ACL_SUCCESS;
+    }
+
+    KdaAscendParams params{};
+    params.B = in->batch;
+    params.H = in->num_heads;
+    params.D = in->head_dim;
+    params.N = in->num_seqs;
+    params.T_total = in->total_tokens;
+    params.total_tiles = in->total_tiles;
+    params.workspace_bytes = in->workspace_bytes;
+    params.num_ai_cores = in->num_ai_cores;
+    params.t_seq = in->t_seq;
+    params.t_seq_tiles = in->t_seq_tiles;
+    params.scale = in->scale;
+    params.lower_bound = in->lower_bound;
+    params.q = static_cast<const bf16 *>(in->q);
+    params.k = static_cast<const bf16 *>(in->k);
+    params.v = static_cast<const bf16 *>(in->v);
+    params.g = static_cast<const bf16 *>(in->g);
+    params.beta = static_cast<const bf16 *>(in->beta);
+    params.A_log = in->a_log;
+    params.dt_bias = in->dt_bias;
+    params.initial_state = in->initial_state;
+    params.final_state = in->final_state;
+    params.out = static_cast<bf16 *>(in->out);
+    params.cu_seqlens = in->cu_seqlens;
+    params.workspace = in->workspace;
+    params.exec_path = in->exec_path;
+    params.runtime_flags = in->runtime_flags;
+    params.stream = in->stream;
+    params.state_indices = in->state_indices;
+    params.has_initial_state = in->has_initial_state;
+    params.init_state_slot_stride = in->init_state_slot_stride;
+    params.final_state_slot_stride = in->final_state_slot_stride;
+    params.output_h = in->output_h;
+    params.track_state = in->track_state;
+    params.track_chunk_idx = in->track_chunk_idx;
+    params.seq_chunk_offsets = in->seq_chunk_offsets;
+
+    try {
+        if (state_fp32) {
+            kda_ascend::launch_recurrent_kda_ascend<true>(params);
+        } else {
+            kda_ascend::launch_recurrent_kda_ascend<false>(params);
+        }
+    } catch (...) {
+        return ACL_ERROR_INTERNAL_ERROR;
+    }
+    return ACL_SUCCESS;
+}

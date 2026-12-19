@@ -177,6 +177,7 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    kda_pending: Optional[bool] = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -208,6 +209,7 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                *([] if self.kda_pending is None else [int(self.kda_pending)]),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -231,6 +233,7 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                *([] if self.kda_pending is None else [0]),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -734,7 +737,12 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    control = None
+    if getattr(parallel, "kda_tp_size", 1) > 1:
+        control = model_runner.req_to_token_pool.kda_control
+
     mlp_sync_info = MLPSyncBatchInfo(
+        kda_pending=control.pending if control is not None else None,
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
         cp_size=parallel.attn_cp_size,
@@ -777,6 +785,19 @@ def prepare_mlp_sync_batch_raw(
                 mlp_sync_info.tp0_info_cpu[:, 4:6],
             )
         )
+    if control is not None:
+        from sglang.srt.distributed.kda_parallel import plan_kda_batch
+
+        if not metadata_ready:
+            raise RuntimeError("KDA TP requires the global owner counts from DP sync")
+        # Use all owner counts before _update_gather_batch narrows them for EP.
+        plan_kda_batch(mlp_sync_info.global_num_tokens)
+        control.advance(
+            mlp_sync_info.tp0_info_cpu[:, -2].tolist(),
+            torch.get_device_module(model_runner.device),
+            model_runner.forward_stream,
+        )
+
     # Decide whether to emit idle batch
     if skip_all_gather:
         # Skip idle batch when attn-dp=1 (and always under DWDP: ranks run independently)

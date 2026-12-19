@@ -220,6 +220,18 @@ class GenerationBatchResult:
     # ForwardObserver output, copied together with the sampling observer's.
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
+    kda_failures: Optional[torch.Tensor] = None
+    kda_descriptor_detail: Optional[torch.Tensor] = None
+
+    def check_kda_failures(self) -> None:
+        from sglang.srt.kda_layout import KdaCheck
+
+        # The same event covers the forward-stream status and all result
+        # copies. Consume it here instead of waiting again in the mode handler.
+        if self.copy_done is not None:
+            self.copy_done.synchronize()
+            self.copy_done = None
+        KdaCheck.validate(self.kda_failures, self.kda_descriptor_detail)
 
     @property
     def has_sampled_token_ids(self) -> bool:

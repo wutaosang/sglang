@@ -42,6 +42,8 @@ class EagleVerifyInput(SpecInput):
 
     # Shape info for padding
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
+    # CSA owns a single serialized target ring snapshot per KV pool.
+    csa_epoch: Optional[int] = None
 
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_VERIFY)

@@ -24,7 +24,11 @@ from sglang.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
     is_dsa_enable_prefill_cp,
 )
-from sglang.srt.layers.cp.utils import is_mla_cp_active, is_mla_cp_enabled
+from sglang.srt.layers.cp.utils import (
+    is_cp_active,
+    is_mla_cp_active,
+    is_mla_cp_enabled,
+)
 from sglang.srt.layers.dp_attention import (
     get_moe_cp_size,
     is_dp_attention_enabled,
@@ -199,8 +203,35 @@ def token_axis_sizes(*, cp_active: bool = False) -> Dict[TokenAxis, int]:
 def _cp_gathers_over_attn_cp() -> bool:
     """Whether a CP extend gathers the FFN input over the attention-CP group in
     equal shards and takes the output back with a reduce-scatter there: DSA and
-    MLA CP. GQA prefill CP gathers over the MoE-CP group instead."""
-    return is_dsa_enable_prefill_cp() or is_mla_cp_enabled()
+    MLA CP, and GLM-5.5's CSA full-attention layers. GQA prefill CP gathers over
+    the MoE-CP group instead."""
+    return (
+        is_dsa_enable_prefill_cp()
+        or is_mla_cp_enabled()
+        or cp_shards_attn_tp_group()
+    )
+
+
+def cp_shards_attn_tp_group() -> bool:
+    """Whether a prefill CP's CP group is also the TP group for a model whose
+    full-attention layers do not run the MLA backend: GLM-5.5 (GLM-CSA) serves
+    those layers from the CSA backend, so ``is_mla_cp_enabled`` says no even
+    though the configured CP strategy is interleave and its KDA layers, MoE and
+    residual stream gather and reduce-scatter exactly like GLM-5.3-Flash's.
+
+    Asked while stages are constructed and on every CP extend, so it reads the
+    configured model, not the pool the enclosing forward happens to use.
+    """
+    from sglang.srt.configs.hybrid_arch import glm_csa_config
+    from sglang.srt.runtime_context import process_model_config
+
+    if not get_parallel().enable_prefill_cp:
+        return False
+    try:
+        model_config = process_model_config()
+    except (AssertionError, AttributeError, RuntimeError):
+        return False
+    return glm_csa_config(model_config) is not None
 
 
 def _batch_shards_over_cp(forward_batch: ForwardBatch) -> bool:
@@ -209,6 +240,10 @@ def _batch_shards_over_cp(forward_batch: ForwardBatch) -> bool:
     never read the CP predicates."""
     if not forward_batch.forward_mode.is_context_parallel_extend():
         return False
+    if cp_shards_attn_tp_group():
+        # GLM-5.5: the configured strategy is interleave and the batch is an
+        # extend, which is exactly when the runner shards it (is_cp_active).
+        return is_cp_active(forward_batch)
     if _cp_gathers_over_attn_cp():
         return dsa_use_prefill_cp(forward_batch) or is_mla_cp_active(forward_batch)
     return moe_cp_gathered_rows(forward_batch) is not None

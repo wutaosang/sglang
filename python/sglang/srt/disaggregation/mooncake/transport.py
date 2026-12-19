@@ -48,7 +48,8 @@ class MooncakeTransport(Transport):
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
     """
 
-    def __init__(self, *, engine):
+    def __init__(self, *, engine, strict_registration=False):
+        self._strict_registration = strict_registration
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
         # (ptr, length) each key is registered with. Keys sharing a region share
@@ -67,6 +68,16 @@ class MooncakeTransport(Transport):
     def register_all(self, registrations: Sequence[Registration]) -> None:
         """Register in one batch_register call: Ascend's MemFabric merges
         overlapping 2 MiB aligned ranges only within one batch."""
+        if self._strict_registration:
+            # Direct views stay pinned for the engine lifetime. Never tear
+            # down old addresses to publish an unconfirmed replacement.
+            expected = self._registrations.copy()
+            for r in registrations:
+                region = (r.ptr, r.length)
+                if r.ptr <= 0 or r.length <= 0 or r.ptr + r.length > 1 << 64:
+                    raise RuntimeError("Invalid KDA registration span")
+                if expected.setdefault(r.key, region) != region:
+                    raise RuntimeError("Cannot replace a live KDA registration")
         self.deregister(
             [
                 r.key
@@ -75,6 +86,7 @@ class MooncakeTransport(Transport):
                 != (r.ptr, r.length)
             ]
         )
+        staged = self._registrations.copy()
         registered_regions = set(self._registrations.values())
         new_regions = []
         for r in registrations:
@@ -86,19 +98,27 @@ class MooncakeTransport(Transport):
             if region not in registered_regions:
                 registered_regions.add(region)
                 new_regions.append(region)
-            self._registrations[r.key] = region
+            staged[r.key] = region
         if new_regions:
             ptrs, lens = zip(*new_regions)
-            self._engine.batch_register(list(ptrs), list(lens))
+            if self._strict_registration:
+                self._engine.batch_register(list(ptrs), list(lens), strict=True)
+            else:
+                self._engine.batch_register(list(ptrs), list(lens))
+        self._registrations = staged
 
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
-        released_regions = {
-            self._registrations.pop(key) for key in keys if key in self._registrations
-        }
-        unused_regions = released_regions - set(self._registrations.values())
+        if not keys:
+            return
+        staged = self._registrations.copy()
+        released_regions = {staged.pop(key) for key in keys if key in staged}
+        unused_regions = released_regions - set(staged.values())
         if unused_regions:
-            self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            result = self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            if self._strict_registration and result != 0:
+                raise RuntimeError("Cannot prove KDA memory was deregistered")
+        self._registrations = staged
 
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]

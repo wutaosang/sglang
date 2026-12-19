@@ -3944,6 +3944,12 @@ class KVCacheConfigurator:
         )
         if replayssm_active:
             record_len = get_exec().mamba.linear_replayssm_cache_len
+            if get_parallel().kda_tp_size > 1:
+                from sglang.srt.kda_layout import kda_record_length
+
+                record_len = kda_record_length(
+                    record_len, max_speculative_num_draft_tokens() or 1
+                )
             replayssm_ring_per_req = (
                 config.mamba2_cache_params.replayssm_ring_bytes_per_req(
                     record_len=record_len
@@ -3990,11 +3996,56 @@ class KVCacheConfigurator:
             has_spec_dec
             and not replayssm_active
             and not _pd_prefill_skips_mamba_spec_state()
+            and not (get_disagg().kda_direct and get_disagg().disaggregation_mode == "prefill")
             and self.allocate_intermediate_ssm
         )
         if has_spec_dec:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
+
+        if get_parallel().kda_tp_size > 1:
+            # Only the per-head state and replay ring are replicated across
+            # owners. The request table, CSA rings and allocator retain C rows.
+            from sglang.srt.kda_layout import KdaPoolLayout
+
+            schedule = get_schedule()
+            running = max(1, schedule.max_running_requests // self.attn_dp_size)
+            layout = KdaPoolLayout.for_decode(
+                (schedule.max_mamba_cache_size or 0) // self.attn_dp_size,
+                running,
+                self._req_pool_pre_alloc_size(),
+                get_mamba_tracking_slots(
+                    extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
+                    overlap=not schedule.disable_overlap_schedule,
+                ),
+            )
+            if (
+                request_scoped
+                or reserves_spec_state
+                or not config.mamba2_cache_params.is_kda
+            ):
+                raise ValueError(
+                    "KDA direct requires slot-indexed KDA state and lazy verify"
+                )
+            get_context().override(
+                "mamba_pool.per_dp_shard", max_mamba_cache_size=layout.capacity
+            )
+            owner_bytes = int(self.extra_mamba_cache_bytes_per_req * pp_layer_scale)
+            physical_bytes = stage_per_req + extra_per_slot - owner_bytes
+            rows = layout.physical_slots + 1
+            total_bytes = (
+                rows * (physical_bytes + 8)  # generation
+                + (rows + 1) * 4 * int(replayssm_active)  # pending + sink
+                + (layout.capacity + 1) * (owner_bytes + 3 * 8)  # owner binding
+                + fixed_state_bytes
+            )
+            logger.info(
+                "KDA TP pool: owner slots=%d, shard slots=%d, state=%.3f GiB",
+                layout.capacity,
+                layout.physical_slots,
+                total_bytes / (1 << 30),
+            )
+            return total_rest_memory - total_bytes / (1 << 30)
 
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size

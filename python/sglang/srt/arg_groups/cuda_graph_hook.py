@@ -30,6 +30,15 @@ from sglang.srt.utils.common import (
 
 logger = logging.getLogger(__name__)
 
+# GLM-5-Next stack architectures whose KDA + sparse-attention layers were
+# validated under the breakable prefill graph (GLM-5.3-Flash, GLM-5.5).
+_GLM_BCG_ARCHS = frozenset(
+    {
+        "Glm5NextForConditionalGeneration",
+        "GlmCsaForConditionalGeneration",
+    }
+)
+
 
 def parse_cuda_graph_config(server_args: Any):
     """Resolve cuda_graph_config from explicit JSON, per-phase
@@ -185,11 +194,13 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
     rules = [
         (
             "KDA hybrid linear attention",
-            # GLM-5.3 Flash is BCG-validated; other KDA models stay off by default.
+            # GLM-5.3 Flash and GLM-5.5 are BCG-validated; other KDA models
+            # stay off by default.
             lambda: (
                 uses_kda_attention(model_config_of(server_args).hf_config)
-                and "Glm5NextForConditionalGeneration"
-                not in model_config_of(server_args).hf_config.architectures
+                and not _GLM_BCG_ARCHS.intersection(
+                    model_config_of(server_args).hf_config.architectures
+                )
             ),
         ),
         # DSV4 is BCG-compatible but introduces heavy memory pressure: the

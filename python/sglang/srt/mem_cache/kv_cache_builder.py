@@ -480,6 +480,12 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
+        state_key_lookahead=(
+            get_disagg().kda_direct
+            and get_disagg().disaggregation_mode == "prefill"
+            and spec_algorithm.is_eagle()
+            and not disable_radix_cache
+        ),
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,

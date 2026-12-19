@@ -16,14 +16,38 @@ from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
 )
+from sglang.srt.layers.attention.linear.kda_tp import KdaTPBatch, lazy_kda_verify
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.runtime_context import get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
 
 _LOG2_E = math.log2(math.e)
 
 _CCE_LOAD_ATTEMPTED = False
+
+# Default shared-library candidates for the CCE FlashKDA v19 prefill operator.
+# The shared drop directory mirrors the layout of the other NPU CCE operators
+# in this tree (see mega_kda_cce._DEFAULT_SO_CANDIDATES). The library is
+# intentionally NOT resolved from the ``sgl_kernel_npu`` install tree.
+_DEFAULT_SO_CANDIDATES = (
+    "/mnt/share/fy/flash-kda-ascend-cce/libflash_kda_cce.so",
+    "/Workspace/flash-kda-ascend-cce/libflash_kda_cce.so",
+)
+
+
+def _search_paths() -> list[str]:
+    """Candidate ``libflash_kda_cce.so`` paths to load, in priority order.
+
+    The drop-in ``.so`` is resolved only from ``_DEFAULT_SO_CANDIDATES``; there
+    is no environment-variable override for this operator.
+    """
+    candidate = os.environ.get("SGLANG_GLM_FLASH_KDA_SO", "").strip()
+    if candidate:
+        return [candidate]
+    return list(_DEFAULT_SO_CANDIDATES)
 
 
 def _has_cce_flash_kda() -> bool:
@@ -40,19 +64,19 @@ def _has_cce_flash_kda() -> bool:
         return False
     _CCE_LOAD_ATTEMPTED = True
     try:
-        import sgl_kernel_npu
-
-        so_path = os.path.join(
-            os.path.dirname(sgl_kernel_npu.__file__),
-            "lib",
-            "libflash_kda_cce.so",
-        )
-        if os.path.isfile(so_path):
-            torch.ops.load_library(so_path)
+        for so_path in _search_paths():
+            if not os.path.isfile(so_path):
+                continue
+            try:
+                torch.ops.load_library(so_path)
+            except Exception:
+                continue
+            cce_ns = getattr(torch.ops, "cce", None)
+            if cce_ns is not None and hasattr(cce_ns, "flash_kda_fwd"):
+                return True
     except Exception:
         return False
-    cce_ns = getattr(torch.ops, "cce", None)
-    return cce_ns is not None and hasattr(cce_ns, "flash_kda_fwd")
+    return False
 
 
 def _cce_flash_kda_extend(
@@ -326,6 +350,77 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
         )
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel()
+        self.kda_tp_enabled = (
+            not self.is_draft_worker and get_parallel().kda_tp_size > 1
+        )
+        if self.kda_tp_enabled:
+            from sglang.srt.distributed.parallel_state import get_kda_tp_group
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                prepare_kda_tp_modules,
+            )
+
+            self.kda_group = get_kda_tp_group()
+            self.kda_batches: dict[int, KdaTPBatch] = {}
+            self.kda_width = get_spec().speculative_num_draft_tokens or 1
+            prepare_kda_tp_modules(model_runner.model, self.state_pool, self.kda_width)
+
+    def _prepare_kda_owner(self, batch: ForwardBatch):
+        # Neither touch CSA request ids nor infer padding from sequence length:
+        # P=1 is legal. Replay plans may carry a fresh request in the same row.
+        bs = batch.batch_size
+        if bs == 0:
+            # A planning pass can precede padding. The model sees only B > 0.
+            self.forward_metadata = None
+            return
+        if bs not in self.kda_batches:
+            self.kda_batches[bs] = KdaTPBatch(
+                self.kda_group, self.state_pool, bs, self.kda_width
+            )
+        requests = batch.req_pool_indices[:bs]
+        slots = self.req_to_token_pool.get_mamba_indices(requests)
+        self.forward_metadata = ForwardMetadata(
+            mamba_cache_indices=slots,
+            query_start_loc=torch.arange(bs + 1, device=slots.device, dtype=torch.int32)
+            * self.kda_width,
+        )
+
+    def init_forward_metadata_out_graph(self, forward_batch, in_capture=False):
+        if self.kda_tp_enabled:
+            return self._prepare_kda_owner(forward_batch)
+        return super().init_forward_metadata_out_graph(forward_batch, in_capture)
+
+    def init_forward_metadata(self, forward_batch):
+        if self.kda_tp_enabled:
+            return self._prepare_kda_owner(forward_batch)
+        return super().init_forward_metadata(forward_batch)
+
+    def kda_tp_batch(self, batch: ForwardBatch, layer_id: int) -> KdaTPBatch:
+        # Resolve u inside the graph. A replay can change every request without
+        # changing B, including the preplanned replay path.
+        bs = batch.batch_size
+        rows = self.kda_batches[bs]
+        if self.state_layer_indices[layer_id] == 0:
+            if self.kda_width > 1:
+                if (
+                    not batch.forward_mode.is_target_verify()
+                    or batch.spec_info.draft_token_num != self.kda_width
+                    or batch.spec_info.topk != 1
+                ):
+                    raise ValueError(
+                        "KDA lazy replay requires the configured NEXTN chain"
+                    )
+            elif not batch.forward_mode.is_decode():
+                raise ValueError("Non-speculative KDA TP requires single-token decode")
+            req = batch.req_pool_indices[:bs]
+            rows.refresh(
+                req, self.req_to_token_pool.get_mamba_indices(req), batch.seq_lens[:bs]
+            )
+        return rows
+
+    def commit_kda_tp(self, bucket, accept_lens, width):
+        if width != self.kda_width or bucket not in self.kda_batches:
+            raise RuntimeError("No matching KDA verify bucket for acceptance")
+        self.kda_batches[bucket].commit(accept_lens)
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -358,8 +453,9 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
-        query_start_loc = self.forward_metadata.query_start_loc
-        cache_indices = self.forward_metadata.mamba_cache_indices
+        metadata = getattr(forward_batch, "kda_rows", self.forward_metadata)
+        query_start_loc = metadata.query_start_loc
+        cache_indices = metadata.mamba_cache_indices
 
         # setting activation_mode to 1 means using SiLU activation after conv.
         qkv = causal_conv1d(
@@ -471,21 +567,27 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 mixed_qkv_to_track
             )
 
-        kernel_size = layer.conv_weights.shape[-1]
-        conv_states_for_prefill = conv_states[:, -(kernel_size - 1) :, :].contiguous()
-        mixed_qkv = causal_conv1d(
-            mixed_qkv.contiguous(),
-            self._get_conv_weights_t(layer, mixed_qkv.dtype),
-            conv_states=conv_states_for_prefill,
-            bias=layer.bias,
-            query_start_loc=query_start_loc,
-            cache_indices=cache_indices,
-            has_initial_state=has_initial_state,
-            activation_mode=1,
-            pad_slot_id=-1,
-            run_mode=0,
+        from sglang.srt.hardware_backend.npu.attention.kda_prefill_state import (
+            prefill_conv_window,
         )
-        conv_states[:, -(kernel_size - 1) :, :] = conv_states_for_prefill
+
+        kernel_size = layer.conv_weights.shape[-1]
+        with prefill_conv_window(conv_states, cache_indices, kernel_size - 1) as (
+            conv_states_for_prefill,
+            conv_indices,
+        ):
+            mixed_qkv = causal_conv1d(
+                mixed_qkv.contiguous(),
+                self._get_conv_weights_t(layer, mixed_qkv.dtype),
+                conv_states=conv_states_for_prefill,
+                bias=layer.bias,
+                query_start_loc=query_start_loc,
+                cache_indices=conv_indices,
+                has_initial_state=has_initial_state,
+                activation_mode=1,
+                pad_slot_id=-1,
+                run_mode=0,
+            )
         q, k, v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
@@ -611,7 +713,21 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         a: torch.Tensor,
         b: torch.Tensor,
     ) -> torch.Tensor:
-        """Run fixed-width DSpark verify with Ascend-native state snapshots."""
+        """Keep arbitrary NEXTN widths on the same lazy ring as native CCE."""
+        rows = getattr(forward_batch, "kda_rows", None)
+        if rows is not None:
+            cache = self.state_layer_cache(layer.layer_id)
+            return lazy_kda_verify(
+                layer,
+                cache,
+                rows.slots,
+                rows.pending,
+                rows.width,
+                mixed_qkv,
+                a,
+                b,
+                indices=rows.replay_gather(cache.replayssm_rawk),
+            )
         metadata = self.forward_metadata
         seq_len = mixed_qkv.shape[0]
         query_start_loc = metadata.query_start_loc

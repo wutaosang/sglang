@@ -25,16 +25,20 @@ _KIMI_LINEAR_MODELS: set[str] = {
     "KimiK3LinearForCausalLM",
     "KimiK3ForConditionalGeneration",
 }
-_SUPPORTED_MODELS: set[str] = {
+# The GLM-5-Next stack: GLM-5.3-Flash's DSA layers and GLM-5.5 (GLM-CSA)'s
+# compressed-sparse full-attention layers share its layer boundaries.
+_GLM_MODELS: set[str] = {
     "Glm5NextForConditionalGeneration",
+    "GlmCsaForConditionalGeneration",
+}
+_SUPPORTED_MODELS: set[str] = {
     "Qwen4ExpForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
-} | _KIMI_LINEAR_MODELS
+} | _KIMI_LINEAR_MODELS | _GLM_MODELS
 # Models whose DSA layers run interleave CP; the others use zigzag.
 _INTERLEAVE_MODELS: set[str] = {
-    "Glm5NextForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
-}
+} | _GLM_MODELS
 
 
 def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
@@ -49,12 +53,24 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
         return
     is_kimi_linear = arch in _KIMI_LINEAR_MODELS
-    # Attention DP or attention TP would leave the CP group narrower than TP.
-    if view.attn_cp_size != cfg.tp_size:
+    # The CP group is the TP group of one attention-DP replica: attention TP
+    # is one rank wide, so that replica's TP width is attn_cp_size *
+    # attn_dp_size and attention DP replicates it over the full TP group.
+    # Without attention DP this is the original attn_cp_size == tp_size.
+    attn_dp_size = view.attn_dp_size or 1
+    if (
+        attn_dp_size <= 0
+        or view.attn_cp_size <= 0
+        or cfg.tp_size % attn_dp_size
+        or view.attn_cp_size * attn_dp_size != cfg.tp_size
+    ):
         raise ValueError(
-            "CP-TP group sharing requires --attn-cp-size == --tp-size, got "
-            f"attn_cp_size={view.attn_cp_size}, tp_size={cfg.tp_size}."
+            "CP-TP group sharing requires --attn-cp-size * --attn-dp-size == "
+            "--tp-size, got "
+            f"attn_cp_size={view.attn_cp_size}, "
+            f"attn_dp_size={attn_dp_size}, tp_size={cfg.tp_size}."
         )
+    replica_tp_size = cfg.tp_size // attn_dp_size
     strategy = "interleave" if arch in _INTERLEAVE_MODELS else "zigzag"
     if cfg.cp_strategy != strategy:
         raise ValueError(f"CP-TP group sharing requires --cp-strategy {strategy}.")
@@ -70,7 +86,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                     "Kimi-K3.1 CP-TP group sharing only supports "
                     "--speculative-algorithm DFLASH."
                 )
-        elif arch != "Glm5NextForConditionalGeneration":
+        elif arch not in _GLM_MODELS:
             raise ValueError(
                 "--speculative-algorithm is not supported with CP-TP group sharing."
             )
@@ -109,7 +125,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 "attn-dp-size > 1": view.attn_dp_size > 1,
                 "disaggregation-mode != null": cfg.disaggregation_mode != "null",
             }
-    elif arch == "Glm5NextForConditionalGeneration":
+    elif arch in _GLM_MODELS:
         if cfg.disaggregation_mode != "null":
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
@@ -126,6 +142,14 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
                 "ep-size > 1": view.ep_size > 1 and not get_platform().is_npu,
+            }
+        if arch == "GlmCsaForConditionalGeneration":
+            # GLM-5.5 keeps its CSA full-attention layers on this rank's CP
+            # rows (see GlmCsaAttention), which rules out the two KV layouts
+            # that redistribute those rows between ranks.
+            unsupported |= {
+                "enable-dsa-cache-layer-split": cfg.enable_dsa_cache_layer_split,
+                "cp-kv-layout": cfg.cp_kv_layout is not None,
             }
     elif arch == "KimiK31ForConditionalGeneration":
         # Prefill only: the decode node serves TP (+ DCP).
@@ -168,11 +192,14 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         }
     else:
         heads = {"num_heads": linear_config.linear_attn_config["num_heads"]}
-    # Linear attention keeps its TP head partition over the whole TP group.
+    # Linear attention keeps its head partition over the TP group of one
+    # attention-DP replica (the CP group), not the whole TP group.
     for name, count in heads.items():
-        if count % cfg.tp_size:
+        if count % replica_tp_size:
             raise ValueError(
-                f"{name}={count} must be divisible by --tp-size={cfg.tp_size}."
+                f"{name}={count} must be divisible by the per-replica TP width "
+                f"{replica_tp_size} (--tp-size={cfg.tp_size}, "
+                f"--attn-dp-size={view.attn_dp_size})."
             )
 
     fields = {"enable_cp_tp_group_sharing": True}

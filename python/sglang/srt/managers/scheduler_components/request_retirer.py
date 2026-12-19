@@ -93,8 +93,18 @@ class RequestRetirer:
 
     def release(self, req: Req, *, checkpoint: bool) -> None:
         """Give back what an ended request holds; the caller finishes and streams it."""
+        sender = getattr(req, "disagg_kv_sender", None)
         _leave_owner_list(req)
+        if getattr(sender, "_kda_owner", False) is True and sender.hold_kda_source(
+            req, release=lambda: self._release_resources(req, checkpoint=checkpoint)
+        ):
+            # A failed Mooncake write can still read its source after returning.
+            record_exit(req, "kda_quarantine")
+            return
         record_exit(req, "release")
+        self._release_resources(req, checkpoint=checkpoint)
+
+    def _release_resources(self, req: Req, *, checkpoint: bool) -> None:
         if self.release_observer is not None:
             self.release_observer(req)
         self.sampling_params_pool.release(req)
@@ -112,12 +122,28 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+            if not self._retire_kda(req):
+                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+
+    def _retire_kda(self, req: Req) -> bool:
+        pool = getattr(self.tree_cache, "req_to_token_pool", None)
+        control = getattr(pool, "kda_control", None)
+        if control is None or control.holds(req) is not True:
+            return False
+        control.retire(
+            req, lambda: release_kv_cache(req, self.tree_cache, checkpoint=False)
+        )
+        return True
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
+
+        # No single lane can checkpoint the eight distributed head slices.
+        # A forced retract must abort and retire through the group fence.
+        if self._retire_kda(req):
+            return False
 
         # PD decode backs the KV up to host to restore it without recompute; a caller
         # that will rebootstrap passes offload_kv=False to skip the copy.

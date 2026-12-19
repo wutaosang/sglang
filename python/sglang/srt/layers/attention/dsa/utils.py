@@ -202,17 +202,20 @@ def should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend: bool) -> bool:
     )
 
 
-def is_dsa_enable_prefill_cp():
+def is_dsa_enable_prefill_cp(hf_config=None):
     if is_musa():
         return False
 
     # Generic prefill CP derives activation from the runtime topology and model
-    # architecture.
+    # architecture. The caller may pass its own model config: a draft's config
+    # is rewritten to its NextN architecture, while the process config still
+    # describes the target.
     if get_parallel().attn_cp_size <= 1:
         return False
     from sglang.srt.configs.model_config import is_deepseek_dsa, is_deepseek_v4
 
-    hf_config = process_model_config().hf_config
+    if hf_config is None:
+        hf_config = process_model_config().hf_config
     if is_hip():
         return is_deepseek_v4(hf_config)
     return is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config)
@@ -306,13 +309,18 @@ def dsa_use_prefill_cp(forward_batch, dsa_enable_prefill_cp=None):
     if dsa_enable_prefill_cp is None:
         dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
     if (
-        forward_batch.attn_cp_metadata is not None
-        and dsa_enable_prefill_cp
-        and forward_batch.forward_mode.is_context_parallel_extend()
+        forward_batch.attn_cp_metadata is None
+        or not forward_batch.forward_mode.is_context_parallel_extend()
     ):
-        return True
-    else:
         return False
+    if dsa_enable_prefill_cp:
+        return True
+    # The runner has already split this batch across CP (the metadata exists),
+    # so an MLA/DSA forward that reaches here must rebuild the CP KV even when
+    # the target's static classification does not know its draft model.
+    from sglang.srt.layers.cp.utils import is_cp_active
+
+    return is_cp_active(forward_batch)
 
 
 def _dsa_split_row_bound(forward_batch: "ForwardBatch") -> Optional[int]:

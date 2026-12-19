@@ -712,8 +712,171 @@ def active_replayssm_hooks():
     return None
 
 
+def validate_kda_scale(scale, rows: int, columns: int):
+    """MXFP8 scales must cover only the local projection, without tile padding."""
+    if (
+        columns % 32
+        or scale is None
+        or scale.element_size() != 1
+        or not scale.is_contiguous()
+        or not (
+            tuple(scale.shape) == (rows, columns // 32)
+            or (columns % 64 == 0 and tuple(scale.shape) == (rows, columns // 64, 2))
+        )
+    ):
+        raise ValueError(
+            f"Invalid KDA MXFP8 scale layout for logical [{rows}, {columns}]"
+        )
+
+
+def _validate_kda_projection(linear, rows, columns):
+    quantized = _linear_is_mxfp8(linear)
+    weight = _linear_weight_any(linear) if quantized else linear.weight
+    if weight.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        raise ValueError(f"Unsupported KDA projection dtype {weight.dtype}")
+    if tuple(weight.shape) != (rows, columns):
+        raise ValueError(
+            f"Invalid KDA weight layout {tuple(weight.shape)}, expected {(rows, columns)}"
+        )
+    if quantized:
+        validate_kda_scale(_linear_scale(linear), rows, columns)
+
+
+def kda_tp_cce_shape(batch_size, width, local_heads, token_rows):
+    """The CCE launch sees all physical requests, including the zero-length tail."""
+    return (
+        local_heads == 12
+        and _kernel_head_cap() >= local_heads
+        and width in (4, 6, 8)
+        and 0 < batch_size <= 256
+        and batch_size % 8 == 0
+        and token_rows == batch_size * width
+    )
+
+
+def _kda_modules(model):
+    return [m for m in model.modules() if getattr(m, "kda_layout", None) is not None]
+
+
+def prepare_kda_tp_weights(model, width):
+    """Materialize mixed-dtype CCE projections before profiling free KV memory."""
+    from sglang.srt.hardware_backend.npu.attention import mega_kda_cce
+
+    modules = _kda_modules(model)
+    if not modules:
+        raise ValueError("No target KDA layers found")
+    first = modules[0]
+    n, d, h = first.local_num_heads, first.head_dim, first.hidden_size
+    native = (
+        _megakda_enabled()
+        and kda_tp_cce_shape(8, width, n, 8 * width)
+        and h == 7168
+        and d == 128
+        and mega_kda_cce.megakda_backend() == "cce"
+        and mega_kda_cce.megakda_cce_enabled()
+        and mega_kda_cce._load_op()[0] is not None
+    )
+    for module in modules:
+        module.attn._megakda_weights = None
+        if native and module.attn.lower_bound is not None:
+            bundles = _build_weights(module)
+            if not bundles or len(bundles) != 1 or bundles[0].n_heads != n:
+                raise ValueError("KDA TP lazy CCE requires one local head bundle")
+            module.attn._megakda_weights = bundles
+        module.attn._megakda_prepared = True
+
+
+def prepare_kda_tp_modules(model, pool, width):
+    """Check final post-quantization weights and real pool strides before capture."""
+    modules = _kda_modules(model)
+    cache = pool.mamba_cache
+    num_slots = pool.kda_owner_capacity * 8 + 1
+    if not modules or len(modules) != cache.temporal.shape[0]:
+        raise ValueError("GLM target KDA layer count does not match the pool")
+    first = modules[0]
+    n, d, h = first.local_num_heads, first.head_dim, first.hidden_size
+    p = n * d
+    if (
+        tuple(cache.temporal.shape[1:]) != (num_slots, n, d, d)
+        or tuple(cache.conv[0].shape) != (len(modules), num_slots, width + 2, 3 * p)
+        or not cache.temporal.is_contiguous()
+        or not cache.conv[0].is_contiguous()
+        or cache.temporal.dtype not in _STATE_DTYPES
+        or cache.conv[0].dtype != torch.bfloat16
+        or first.conv_size != 4
+    ):
+        raise ValueError("GLM KDA TP requires local [V,K] state and a T+2 Conv4 window")
+    if width > 1:
+        ring = _replayssm_ring(cache)
+        if (
+            ring is None
+            or pool.megakda_lazy_pending is None
+            or pool.megakda_lazy_pending.numel() < num_slots + 1
+            or pool.replayssm_request_ring
+        ):
+            raise ValueError("KDA TP verify requires lazy, state-indexed ReplaySSM")
+        length = ring[0].shape[-2]
+        for i, tensor in enumerate(ring):
+            shape = (len(modules), num_slots, n, length)
+            if i != 3:
+                shape = (*shape, d)
+            dtype = torch.bfloat16 if i < 2 else torch.float32
+            if (
+                length < width
+                or tuple(tensor.shape) != shape
+                or tensor.dtype != dtype
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(f"Incompatible KDA TP ReplaySSM ring {i}")
+    for module in modules:
+        if module.o_proj.reduce_results or module.o_proj.use_decode_attn_tp:
+            raise ValueError("GLM KDA TP output projection must be a local partial")
+        _validate_kda_projection(module.o_proj, h, p)
+        if module.do_fuse_qkvbfg:
+            _validate_kda_projection(module.fused_qkvbfg_a_proj, 3 * p + n + 2 * d, h)
+        else:
+            _validate_kda_projection(module.qkv_proj, 3 * p, h)
+            if module.fuse_bfg:
+                _validate_kda_projection(module.fused_bfg_a_proj, n + 2 * d, h)
+            else:
+                _validate_kda_projection(module.b_proj, n, h)
+                for a, b in (
+                    (module.f_a_proj, module.f_b_proj),
+                    (module.g_a_proj, module.g_b_proj),
+                ):
+                    _validate_kda_projection(a, d, h)
+                    _validate_kda_projection(b, p, d)
+        if (
+            tuple(module.qkv_conv1d.weight.shape) != (3 * p, 1, 4)
+            or tuple(module.A_log.shape) != (1, 1, n, 1)
+            or tuple(module.dt_bias.shape) != (p,)
+            or tuple(module.o_norm.weight.shape) != (d,)
+            or (
+                (module.do_fuse_qkvbfg or module.fuse_bfg)
+                and tuple(module.fused_fg_b_proj.weight.shape) != (2, p, d)
+            )
+        ):
+            raise ValueError(
+                f"Incompatible GLM KDA layer {module.layer_idx} head layout"
+            )
+        if not getattr(module.attn, "_megakda_prepared", False):
+            raise RuntimeError(
+                "KDA weights must be finalized before sizing the KV pool"
+            )
+    native = sum(bool(module.attn._megakda_weights) for module in modules)
+    logger.info(
+        "GLM KDA TP layers=%d heads=%d width=%d owner_capacity=%d CCE layers=%d",
+        len(modules),
+        n,
+        width,
+        pool.kda_owner_capacity,
+        native,
+    )
+
+
 def megakda_verify_eligible(model_layer, forward_batch, hidden_states) -> bool:
-    if not _megakda_enabled() or hidden_states.device.type != "npu":        return False
+    if not _megakda_enabled() or hidden_states.device.type != "npu":
+        return False
     if not forward_batch.forward_mode.is_target_verify() or forward_batch.spec_info is None:
         return False
     from sglang.srt.runtime_context import get_forward, get_lora
@@ -730,6 +893,15 @@ def megakda_verify_eligible(model_layer, forward_batch, hidden_states) -> bool:
             or hidden_states.dtype != torch.bfloat16):
         return False
     batch_size = int(forward_batch.batch_size)
+    rows = getattr(forward_batch, "kda_rows", None)
+    if rows is not None and (
+        not kda_tp_cce_shape(
+            batch_size, rows.width, local_heads, hidden_states.shape[0]
+        )
+        or rows.query_start_loc.numel() != batch_size + 1
+        or not getattr(model_layer.attn, "_megakda_weights", None)
+    ):
+        return False
     if not 1 <= batch_size <= 256:
         return False
     # The kernel validates model_batch against tp = 96 // N; pad to the same
@@ -741,7 +913,8 @@ def megakda_verify_eligible(model_layer, forward_batch, hidden_states) -> bool:
     if padded_batch % tp != 0 or padded_batch > 32 * tp:
         return False
     backend = active_megakda_backend()
-    if not hasattr(backend, "forward_megakda_verify"):        return False
+    if not hasattr(backend, "forward_megakda_verify"):
+        return False
     if getattr(backend.forward_metadata, "retrieve_next_sibling", None) is not None:
         # The recurrence processes a linear candidate chain, not a branch tree.
         return False
@@ -1022,10 +1195,18 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     launch = getattr(module, "run_megakda_cce", None) or module.mega_recurrent_kda
     if not weights:
         raise ValueError("MegaKDA verify has no weight bundles")
-    metadata = backend.forward_metadata
+    rows = getattr(forward_batch, "kda_rows", None)
+    metadata = rows if rows is not None else backend.forward_metadata
     query_start_loc = metadata.query_start_loc
     seq_len = int(forward_batch.spec_info.draft_token_num)
     batch_size = int(query_start_loc.numel() - 1)
+    if rows is not None and (
+        batch_size != forward_batch.batch_size
+        or not kda_tp_cce_shape(
+            batch_size, seq_len, weights[0].n_heads, raw_hidden.shape[0]
+        )
+    ):
+        raise ValueError("KDA TP CCE requires a dense physical [8B * T, H] input")
     if not module.supports_verify_tokens(seq_len):
         raise ValueError(
             f"MegaKDA {module.megakda_backend()} does not support {seq_len} verify tokens"
@@ -1120,69 +1301,86 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
     # ReplaySSM sizes the ring from the pool, not from a snapshot grid.
     steps = seq_len if replayssm is not None else intermediate.shape[1]
     pending = getattr(getattr(backend, "state_pool", None), "megakda_lazy_pending", None)
-    # Linear layers execute in order on the same stream. Share staging and
-    # gather pending counts once per forward, including during graph capture.
-    scratch = _verify_scratch(
-        backend if pending is not None else layer,
-        padded_batch,
-        seq_len,
-        steps,
-        conv_len,
-        hidden_size,
-        n_full,
-        d,
-        raw_hidden.dtype,
-        device,
-        replayssm=replayssm is not None,
-        state_dtype=cache.temporal.dtype,
-    )
-    mega_hidden = scratch["mega_hidden"]
-    mega_hidden[:batch_size].copy_(dense_hidden)
-    batch_rows = scratch["batch_rows"][:batch_size]
-    # Nothing is clamped, filled or selected here any more. The kernel guards
-    # every pool slot itself (`is_valid_pool_slot`, v5.9), and it derives which
-    # rows are live from `query_start_loc`: a row whose length is zero gets
-    # `eff_s == 0` and is skipped before its slot is even read. So the two index
-    # tables are handed over raw -- a stale entry in a padding row is never
-    # looked at -- and that is what removes the Sub/Greater/SelectV2/Fill/
-    # ClipByValue/BroadcastTo chain that used to run ahead of each launch.
-    conv_indices = scratch["conv_indices"]
-    if pending is None:
-        conv_indices[:batch_size] = cache_indices
-    ssm_indices = scratch["ssm_indices"]
-    seq_lens = scratch["seq_lens"]
-    # Snapshot-All replays nothing, so a constant works. ReplaySSM needs each
-    # request's previous-round accept count, published by the commit hook.
-    accepted = scratch["accepted"] if replayssm is None else scratch["pending_accepted"]
-    conv_accepted = accepted
-    if pending is not None:
-        from .megakda_lazy import prepare_verify
-
-        if (
-            replayssm is None
-            or len(weights) != 1
-            or conv_len != seq_len + 2
-        ):
-            raise RuntimeError(
-                "Lazy MegaKDA requires single-group ReplaySSM and a fixed "
-                "verify length matching the convolution window"
-            )
-        conv_accepted = seq_lens
-        # State-scoped rings use the same physical index for SSM and Conv.
-        ssm_indices = conv_indices
-        if backend.state_layer_indices[layer.layer_id] == 0:
-            prepare_verify(
-                pending, cache_indices, query_start_loc, conv_indices,
-                accepted, conv_accepted, seq_len,
-            )
-    elif replayssm is not None:
-        hooks = active_replayssm_hooks()
-        pending_accept = None if hooks is None else hooks.megakda_pending_accept
-        if pending_accept is None:
-            # First round after prefill: nothing to replay yet.
-            accepted[:batch_size].zero_()
+    if rows is not None:
+        if pending is None or replayssm is None or len(weights) != 1:
+            raise RuntimeError("KDA TP CCE requires one local lazy ReplaySSM bundle")
+        # The input was already packed as [8B,T,H]. Indices and both accepted
+        # counts were frozen before the first KDA layer, even on a mixed
+        # native/portable run. No per-token state scratch is needed.
+        mega_hidden = dense_hidden
+        conv_indices = ssm_indices = rows.slots
+        accepted, conv_accepted = rows.pending, rows.history
+    else:
+        # Linear layers execute in order on the same stream. Share staging and
+        # gather pending counts once per forward, including during graph capture.
+        scratch = _verify_scratch(
+            backend if pending is not None else layer,
+            padded_batch,
+            seq_len,
+            steps,
+            conv_len,
+            hidden_size,
+            n_full,
+            d,
+            raw_hidden.dtype,
+            device,
+            replayssm=replayssm is not None,
+            state_dtype=cache.temporal.dtype,
+        )
+        # The kernel only reads hidden_states. Dense aligned inputs already
+        # have the launch shape, including during graph replay.
+        if dense and padded_batch == batch_size:
+            mega_hidden = dense_hidden
         else:
-            accepted[:batch_size].copy_(pending_accept[:batch_size])
+            mega_hidden = scratch["mega_hidden"]
+            mega_hidden[:batch_size].copy_(dense_hidden)
+        # Nothing is clamped, filled or selected here any more. The kernel guards
+        # every pool slot itself (`is_valid_pool_slot`, v5.9), and it derives which
+        # rows are live from `query_start_loc`: a row whose length is zero gets
+        # `eff_s == 0` and is skipped before its slot is even read. So the two index
+        # tables are handed over raw -- a stale entry in a padding row is never
+        # looked at -- and that is what removes the Sub/Greater/SelectV2/Fill/
+        # ClipByValue/BroadcastTo chain that used to run ahead of each launch.
+        conv_indices = scratch["conv_indices"]
+        if pending is None:
+            conv_indices[:batch_size] = cache_indices
+        ssm_indices = scratch["ssm_indices"]
+        seq_lens = scratch["seq_lens"]
+        # Snapshot-All replays nothing, so a constant works. ReplaySSM needs each
+        # request's previous-round accept count, published by the commit hook.
+        accepted = (
+            scratch["accepted"] if replayssm is None else scratch["pending_accepted"]
+        )
+        conv_accepted = accepted
+        if pending is not None:
+            from .megakda_lazy import prepare_verify
+
+            if replayssm is None or len(weights) != 1 or conv_len != seq_len + 2:
+                raise RuntimeError(
+                    "Lazy MegaKDA requires single-group ReplaySSM and a fixed "
+                    "verify length matching the convolution window"
+                )
+            conv_accepted = seq_lens
+            # State-scoped rings use the same physical index for SSM and Conv.
+            ssm_indices = conv_indices
+            if backend.state_layer_indices[layer.layer_id] == 0:
+                prepare_verify(
+                    pending,
+                    cache_indices,
+                    query_start_loc,
+                    conv_indices,
+                    accepted,
+                    conv_accepted,
+                    seq_len,
+                )
+        elif replayssm is not None:
+            hooks = active_replayssm_hooks()
+            pending_accept = None if hooks is None else hooks.megakda_pending_accept
+            if pending_accept is None:
+                # First round after prefill: nothing to replay yet.
+                accepted[:batch_size].zero_()
+            else:
+                accepted[:batch_size].copy_(pending_accept[:batch_size])
     # GLM's two-level gate stays in its low-rank form: the kernel projects it
     # from gate_a/gate_b below, which is what used to be two GEMM launches right
     # in front of this one.
@@ -1365,6 +1563,9 @@ def run_megakda_verify(backend, layer, forward_batch, raw_hidden, weights):
         padded = real.new_zeros((num_dense_tokens + 1, hidden_size))
         padded[:num_dense_tokens].copy_(real)
         real = padded.index_select(0, dense_token_indices.long())
+
+    if dense:
+        return real.reshape(raw_hidden.shape)
     result = raw_hidden.new_zeros(raw_hidden.shape)
     result[:tokens].copy_(real)
     return result

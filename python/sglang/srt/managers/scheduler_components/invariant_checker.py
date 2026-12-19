@@ -370,6 +370,10 @@ class SchedulerInvariantChecker:
     def _requests_owning_rows(self) -> List[Req]:
         reqs = [req for reqs in self.get_request_lists().values() for req in reqs]
 
+        control = getattr(self.req_to_token_pool, "kda_control", None)
+        if control is not None and control.busy is True:
+            reqs.extend(control.retiring_requests())
+
         # A request running on a session's record does not own that row.
         session_kvs = {id(kv) for kv in self.tree_cache.session_records().values()}
         owners, seen = [], set()

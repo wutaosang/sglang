@@ -27,6 +27,7 @@ from sglang.srt.eplb.expert_distribution import (
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
+from sglang.srt.layers.attention.linear.kda_tp import KdaHeadLayout
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
@@ -115,9 +116,8 @@ from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
 from sglang.srt.models.glm_mhc_ops import (
     dense_boundary_enabled,
     fused_boundary_enabled,
-    mhc_post_pre_full,
-    mhc_post_pre_full_available,
 )
+from sglang.kernels.ops.attention.csa.mhc_pre.mhc_pre import mhc_post_pre_full, mhc_post_pre_full_available
 from sglang.srt.models.glm_ihc_ops import ihc_post_pre, ihc_unavailable_reason
 from sglang.srt.models.glm_ocr import (
     GlmOcrRMSNorm,
@@ -435,8 +435,22 @@ class Glm5NextLinearAttention(nn.Module):
         **kwargs,
     ) -> None:
         super().__init__()
-        head_shard_size = linear_attn_tp_size()
-        head_parallel_group = linear_attn_parallel_group()
+        self.kda_layout = None
+        if get_parallel().kda_tp_size > 1:
+            from sglang.srt.distributed.parallel_state import get_kda_tp_group
+
+            if not getattr(config, "is_csa", False) or reduce_results:
+                raise ValueError("KDA TP requires GLM-CSA with a local O projection")
+            self.kda_layout = KdaHeadLayout.from_group(
+                get_kda_tp_group(),
+                config.linear_attn_config["num_heads"],
+                config.linear_layer_ids,
+            )
+            head_shard_size = self.kda_layout.tp
+            head_parallel_group = "kda_tp"
+        else:
+            head_shard_size = linear_attn_tp_size()
+            head_parallel_group = linear_attn_parallel_group()
 
         self.hidden_size = hidden_size
         self.config = config
@@ -746,9 +760,21 @@ class Glm5NextLinearAttention(nn.Module):
         forward_batch: ForwardBatch,
         **kwargs,
     ) -> torch.Tensor:
+        if self.kda_layout is not None:
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                active_megakda_backend,
+            )
+
+            if get_forward().sp_active or self.o_proj.use_decode_attn_tp:
+                raise RuntimeError("KDA TP cannot combine independent token reductions")
+            backend = active_megakda_backend()
+            rows = backend.kda_tp_batch(forward_batch, self.layer_idx)
+            return rows.forward(hidden_states, forward_batch, self.forward_local_heads)
         if forward_batch.forward_mode.is_idle():
             return hidden_states
+        return self.forward_local_heads(hidden_states, forward_batch)
 
+    def forward_local_heads(self, hidden_states, forward_batch):
         from sglang.srt.layers.cp.interleave import (
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
@@ -778,7 +804,10 @@ class Glm5NextLinearAttention(nn.Module):
                     output, forward_batch, gathered_rows
                 )
             pool = getattr(active_megakda_backend(), "state_pool", None)
-            if getattr(pool, "megakda_lazy_pending", None) is not None:
+            if (
+                self.kda_layout is None
+                and getattr(pool, "megakda_lazy_pending", None) is not None
+            ):
                 raise RuntimeError(
                     "Cannot fall back from MegaKDA with pending lazy replay. "
                     "Check MegaKDA eligibility or disable SGLANG_NPU_MEGAKDA_LAZY_REPLAY."
@@ -827,11 +856,15 @@ class Glm5NextLinearAttention(nn.Module):
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
         return cp_sequence_to_interleave_order(
-            self.o_proj(core_attn_out)[0], forward_batch, gathered_rows
+            self.o_proj(core_attn_out, skip_all_reduce=self.kda_layout is not None)[0],
+            forward_batch,
+            gathered_rows,
         )
 
 
 class Glm5NextDecoderLayer(nn.Module):
+    _kda_build_ep_mask = False
+
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -854,11 +887,24 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_nextn = is_nextn
         self.prefetch_first_csa_layer = False
+        self._kda_build_ep_mask = (
+            is_nextn or layer_id == 0
+        ) and get_parallel().kda_tp_size > 1
         # The MTP/NextN slot reuses the draft-local index 0, which is a KDA
         # layer in the target config. The checkpoint's MTP block is CSA, so the
         # draft must skip the KDA branch and take the CSA attention.
         self.is_linear_attn = (not is_nextn) and config.is_kda_layer(layer_id)
-        self.is_csa = bool(getattr(config, "is_csa", False))
+        # Layer-level for the target: in a hybrid stack only the non-KDA layers
+        # are CSA.  The NextN slot is the checkpoint's CSA block, so it takes
+        # the model-level answer.
+        self.is_csa = (
+            bool(getattr(config, "is_csa", False))
+            if is_nextn
+            else (
+                bool(getattr(config, "is_csa", False))
+                and not config.is_kda_layer(layer_id)
+            )
+        )
 
         if self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
@@ -1050,14 +1096,28 @@ class Glm5NextDecoderLayer(nn.Module):
         else:
             residual = PLAIN_RESIDUAL_OPS
         sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
+        # KDA heads follow the linear-attention parallel group.  Under CP-TP
+        # group sharing with attention DP that group is the per-replica CP
+        # group: the layer reads this replica's whole sequence (the stage
+        # boundary gathers the CP shards) and owes its sum over that group.
+        # NextN is CSA-only. Sharded decode already sums KDA partials
+        # when it returns each request to its attention-DP owner.
+        attn_group = SumGroup.ATTN_TP
+        if (
+            not is_nextn
+            and config.is_kda_layer(layer_id)
+            and get_parallel().kda_tp_size == 1
+        ):
+            head_group = linear_attn_parallel_group()
+            if head_group == "tp":
+                attn_group = SumGroup.TP
+            elif head_group == "attn_cp":
+                attn_group = SumGroup.ATTN_CP
         return (
             declare_attn(
                 read=residual.attn_readout,
                 update=residual.attn_update,
-                tp_group=SumGroup.TP
-                if config.is_kda_layer(layer_id)
-                and linear_attn_parallel_group() == "tp"
-                else SumGroup.ATTN_TP,
+                tp_group=attn_group,
             ),
             declare_ffn(
                 sparse=sparse,
@@ -1215,7 +1275,13 @@ class Glm5NextDecoderLayer(nn.Module):
         if out_norm is None:
             return None
         hc_mult = self.config.hc_mult
-        norm_weight = out_norm.weight.data
+        # The kernel reads the FFN-input norm gamma as fp32; the module stores it
+        # in the checkpoint dtype. ``_prepare_mhc_norm_weight_fp32`` caches the
+        # cast copy at load so the boundary does not convert the 7168-element
+        # weight on every launch.
+        norm_weight = getattr(out_norm, "_mhc_norm_weight_fp32", None)
+        if norm_weight is None:
+            norm_weight = out_norm.weight.data.float()
         norm_eps = out_norm.variance_epsilon
         limit = getattr(self.config, "layer_soft_clamp_limit", None)
         try:
@@ -1310,6 +1376,11 @@ class Glm5NextDecoderLayer(nn.Module):
             mix_a_unavailable_reason,
             quant_output_available,
         )
+        # from sglang.kernels.ops.attention.csa.fused_mhc_post_ihc_pre_norm.fused_mhc_post_ihc_pre_norm import (
+        #     mix_a_boundary,
+        #     mix_a_unavailable_reason,
+        #     quant_output_available,
+        # )
         from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
             _PENDING_ROUTE_ATTR,
             _UNSET_PENDING_ROUTE,
@@ -1474,6 +1545,14 @@ class Glm5NextDecoderLayer(nn.Module):
         # batch; the ForwardFlags contextvar is unset on the graph-runner paths,
         # so hand it over explicitly (host-side only, no device sync).
         self._mhc_forward_batch = forward_batch
+        if self._kda_build_ep_mask:
+            from sglang.srt.model_executor.kda_batch import kda_valid_rows
+
+            # Compute once inside the graph, from this replay's request ids
+            # and (for teacher) accepted counts.
+            forward_batch.kda_valid_rows = kda_valid_rows(
+                forward_batch, positions.shape[-1]
+            )
         hidden_states_orig = residual_access.buffer(hidden_states)
 
         hidden_states = self.attn_boundary.prepare(
@@ -1565,7 +1644,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
         def attn_on_full_rows(full_rows):
             nonlocal topk_indices
-            if not (self.is_linear_attn or self.is_csa):
+            if not (self.is_linear_attn or getattr(self, "is_csa", False)):
                 # MLA reads its QKV latent from the boundary's cached input, which
                 # holds this rank's rows; point it at the gathered rows instead.
                 get_attn_tp_context().set_attn_inputs(
@@ -2652,6 +2731,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
             self._prepare_ffn_fn_bf16_split()
+            self._prepare_mhc_norm_weight_fp32()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2676,6 +2756,38 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if not is_nextn:
             self._prepare_fused_decode_layers()
             self._prepare_ffn_fn_bf16_split()
+            self._prepare_mhc_norm_weight_fp32()
+
+    def _prepare_mhc_norm_weight_fp32(self) -> None:
+        """Cache each deferred-boundary layer's attention-input norm gamma in fp32.
+
+        ``mhc_post_pre_full`` reads ``rmsnorm_weight`` as fp32, but the norm
+        module holds it in the checkpoint dtype, so the boundary used to cast
+        the 7168-element weight on every launch. Weights are static across
+        decode steps, so one cast at load (after which the boundary passes the
+        cache) removes a Cast per layer per step. The cache is invalidated here
+        too, so a weight reload rebuilds it.
+        """
+        if self.model is None:
+            return
+        for layer in self.model.layers:
+            # ``hc_attn_post_pre`` is the attention stage's read, so the norm it
+            # applies is the layer's input norm (``CsaInputNorm`` on CSA layers).
+            norm = getattr(layer, "input_layernorm", None)
+            if norm is None or isinstance(layer, PPMissingLayer):
+                continue
+            norm._mhc_norm_weight_fp32 = None
+            if not getattr(layer, "_mhc_attn_read_fused", False):
+                continue
+            weight = norm.weight
+            if weight is None or weight.dtype == torch.float32:
+                norm._mhc_norm_weight_fp32 = weight.detach()
+                continue
+            # Match the boundary's fallback: cache a plain fp32 copy, and skip a
+            # non-finite weight so the per-call cast path stays the safe default.
+            if not torch.isfinite(weight).all():
+                continue
+            norm._mhc_norm_weight_fp32 = weight.detach().float().contiguous()
 
     def _prepare_ffn_fn_bf16_split(self) -> None:
         """Pre-split each mixed mHC/iHC layer's ``hc_ffn_fn`` for the mix_a boundary.
@@ -2730,6 +2842,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 # first eligible verify step (see megakda_verify_eligible).
                 layer.self_attn.attn._megakda_weights = None
                 layer.self_attn.attn._megakda_prepared = False
+                if layer.self_attn.kda_layout is not None:
+                    layer.self_attn.attn._conv_weights_t = None
+                    layer.self_attn.attn.refresh_conv_weights(
+                        layer.self_attn.qkv_conv1d.weight
+                    )
                 kda_attn.append(layer.self_attn)
         # The kernel-side weight fixups belong here too: this is the last point
         # where the weights are final and no decode graph holds them yet, and

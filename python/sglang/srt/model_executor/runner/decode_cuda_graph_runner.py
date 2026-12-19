@@ -38,6 +38,7 @@ import tqdm
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.distributed.kda_parallel import get_kda_batch_size, register_kda_buckets
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
@@ -181,24 +182,16 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
-def _track_csa_rings_after_replay(forward_batch: ForwardBatch) -> None:
-    """Publish GLM-CSA's ring checkpoints for a forward that ran as a replay.
-
-    A CSA ring is a slot sibling of the state pool, which the Mamba checkpoint
-    kernels do not write.  During an extend the backend copies it itself; during
-    a decode it cannot, because the forward is a captured graph, so the snapshot
-    is taken here instead.  A no-op for every other model (and for a decode with
-    nothing to track, the common case).
-    """
+def _track_csa_rings_after_replay(forward_batch: ForwardBatch, pool) -> None:
+    """Publish CSA decode rows to their slots before taking any checkpoints."""
+    if not hasattr(pool, "csa_layer_ids"):
+        return
     track = getattr(forward_batch, "mamba_track_indices", None)
-    if track is None or track.numel() == 0:
+    slots = getattr(pool, "_decode_raw_slots", None)
+    if slots is None and (track is None or track.numel() == 0):
         return
     from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
-    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
-    pool = get_token_to_kv_pool()
-    if pool is None or not hasattr(pool, "csa_layer_ids"):
-        return
     GlmCsaAttnBackend.track_csa_rings_after_replay(forward_batch, pool)
 
 
@@ -305,6 +298,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """
 
     _restage_skip = False
+    _kda_tp = False
     _staged_inputs = None
     # Unlimited-OCR v2 decode input/output relay; None for every other model.
     uocr_graph_io: Optional[UOCRDecodeGraphIO] = None
@@ -464,6 +458,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             gathered_buffer_required=self.require_gathered_buffer,
         )
         self.max_bs = max(self.capture_bs)
+        self._kda_tp = getattr(get_parallel(), "kda_tp_size", 1) > 1
+        if self._kda_tp and not model_runner.is_draft_worker:
+            register_kda_buckets(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
         # a target megakernel's verify variants, unless SGLang captures its own
@@ -723,9 +720,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 sorted(DSV41_EARLY_VERIFY_VARIANTS),
             )
 
-        # SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH: GLM-CSA builds its
-        # target-verify metadata outside the captured graph (the verify graph
-        # then reads the buffers without re-running the prep).
+        # GLM-CSA can stage verify metadata alongside draft. Sharded KDA
+        # keeps slot resolution and failure masking in the target graph.
         if (
             envs.SGLANG_GLM_CSA_VERIFY_METADATA_OUT_OF_GRAPH.get()
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
@@ -1077,7 +1073,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
 
-        if self.require_mlp_tp_gather:
+        if self._kda_tp and get_kda_batch_size():
+            cuda_graph_bs = get_kda_batch_size()
+            if cuda_graph_bs not in self.capture_bs:
+                return False
+        elif self.require_mlp_tp_gather:
             cuda_graph_bs = self._max_dp_batch_size(forward_batch)
         else:
             cuda_graph_bs = forward_batch.batch_size
@@ -1696,7 +1696,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # the slot, leaving the previous replay's value; the model masks DP pad
         # rows by this count, so write the real one on every replay.
         buf = self.buffers.num_token_non_padded
-        if buf is not None and _dp_tp_moe_masks_pad_rows():
+        if buf is not None and (self._kda_tp or _dp_tp_moe_masks_pad_rows()):
             buf.fill_(raw_num_token)
 
     def _set_dp_real_rows(self, forward_batch: ForwardBatch) -> None:
@@ -1819,7 +1819,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
             raw_num_token = raw_bs * self.captured_req_width
-            if self.require_mlp_tp_gather:
+            if self._kda_tp and get_kda_batch_size():
+                bs = get_kda_batch_size()
+                if bs < raw_bs or bs not in self.capture_bs:
+                    raise RuntimeError(f"Stale KDA graph plan {bs=} for {raw_bs=}")
+            elif self.require_mlp_tp_gather:
                 max_batch_size = self._max_dp_batch_size(forward_batch)
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
@@ -1845,6 +1849,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_tensors=pp_proxy_tensors,
             skip_slots=STAGED_SLOTS if early_staged else frozenset(),
         )
+        if self._kda_tp and bs > raw_bs:
+            # Request 0 is reserved on the decode allocator. The KDA and CSA
+            # backends both derive the per-row validity mask from this buffer.
+            self.buffers.req_pool_indices[raw_bs:bs].zero_()
+            self.buffers.positions[raw_num_token:padded_num_tokens].zero_()
+            self.buffers.seq_lens[raw_bs:bs].zero_()
         if self._restage_skip and not early_staged:
             self._staged_inputs = self._staged_signature(forward_batch)
         if self._skips_prefilled_inputs:
@@ -1974,7 +1984,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # tensors only) is captured per key; guards keep every python-visible
         # branch inside the backends constant for that key.
         glue_route = (
-            self._metadata_glue is not None
+            not self._kda_tp
+            and self._metadata_glue is not None
             and not self._metadata_glue.disabled
             and (raw_bs == bs or (self._padded_glue and 0 < raw_bs < bs))
             and not self.enable_two_batch_overlap
@@ -2292,10 +2303,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
             output = self._process_output_after_replay(output, forward_batch)
 
-            # GLM-CSA rings are slot siblings of the state pool, which no
-            # checkpoint kernel writes, so a decode's track-grid snapshot has to
-            # be copied out here: the replay cannot carry it.
-            _track_csa_rings_after_replay(forward_batch)
+            _track_csa_rings_after_replay(
+                forward_batch, getattr(self.model_runner, "token_to_kv_pool", None)
+            )
 
         if isinstance(output, LogitsProcessorOutput):
             if self.is_dllm:

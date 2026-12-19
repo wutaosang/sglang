@@ -1,41 +1,14 @@
-"""Fused wo_a + wo_b (wa->wo) output projection via DeepGEMM-Ascend ``v41f_wv_o_proj``.
+"""Fused CSA output projection with BF16 wo_a and MXFP8 wo_b.
 
-Replaces the small-op chain traced as ops #50-#58 in the CSA profile
-(Cast/Transpose/BatchMatMulV3/Transpose/Cast/Transpose/DynamicMxQuant/
-QuantBatchMatmulV3, ~63 us per layer) with a single fused JIT kernel:
-
-    y = mxfp8( einsum('lgd,grd->lgr', x, wo_a) ) @ wo_b^T   -> [T, hidden] bf16
-
-The kernel is shape-specialized for the GLM-5.x CSA constants:
-``o_groups`` in {8, 16}, ``o_lora_rank`` == 1024, K-grouped weight tiles of
-4096 along D, and an MXFP8 ``wo_b`` [hidden, groups*rank].  It therefore only
-covers the TP1 / full-group layout; callers fall back to the original chain
-otherwise (see ``GlmCsaAttention.forward``).
-
-Default ON. Disable with ``SGLANG_GLM_CSA_FUSED_WA_WO=0`` (or false/no).
-Requires the experimental deep_gemm build that ships
-``deep_gemm.experimental.v41f_wv_o_proj``; when deep_gemm is missing the
-path logs a warning and falls back to the small-op chain.
-
-Integration contract (framework default):
-- **Default ON**: the fused path is enabled whenever the kernel contract can
-  be satisfied.  Setting ``SGLANG_GLM_CSA_FUSED_WA_WO=0`` disables it
-  completely -- deep_gemm is never imported and the small-op chain runs
-  exactly as before.
-- The required bisheng include flags
-  (``-nostdinc++ -isystem /usr/include/c++/11
-  -isystem /usr/include/aarch64-linux-gnu/c++/11``) are configured here
-  via ``setdefault`` before the first deep_gemm import, so operators only
-  need the ``SGLANG_GLM_CSA_FUSED_WA_WO`` switch.  An explicit
-  ``DG_JIT_EXTRA_BISHENG_FLAGS`` supplied by the caller always takes
-  precedence.
-- Layouts that do not match the kernel contract (attention TP > 1, i.e.
-  sharded groups) log the reason once and fall back to the small-op chain.
+The local Ascend 950 TileLang kernel supports 16 groups and hidden size
+7168. A compatible standalone or DeepGEMM v41f kernel also supports 8
+groups and hidden size 5120. Other layouts use the model's unfused path.
+Set SGLANG_GLM_CSA_FUSED_WA_WO=0 or SGLANG_CSA_WOA_FP32=1 to disable fusion.
 """
 
 import logging
 import os
-from typing import Optional
+from functools import lru_cache
 
 import torch
 
@@ -47,6 +20,14 @@ _DEFAULT_BISHENG_FLAGS = (
 )
 
 _DISABLE_VALUES = ("0", "false", "no")
+_EXTENSION_ERRORS = (
+    ImportError,
+    OSError,
+    RuntimeError,
+    AttributeError,
+    TypeError,
+    ValueError,
+)
 
 
 def _switch_disabled() -> bool:
@@ -65,24 +46,27 @@ if not _switch_disabled():
 _O_LORA_RANK = 1024
 _K_TILE = 4096  # kernel's fixed wv input dim (per-group heads * head_dim)
 
-_ENABLED: Optional[bool] = None
-_V41F = None  # deep_gemm.experimental.v41f_wv_o_proj once resolved
 
+def _load_tilelang_v41f():
+    try:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-def fused_wa_wo_enabled() -> bool:
-    global _ENABLED
-    if _ENABLED is None:
-        # Default ON; explicit opt-out with 0/false/no.
-        _ENABLED = not _switch_disabled()
-        if _ENABLED and _load_v41f() is None:
-            logger.warning(
-                "Fused wa->wo is on by default but deep_gemm.experimental."
-                "v41f_wv_o_proj is unavailable; falling back to the small-op "
-                "chain. Install the deep_gemm 0.1.6 wheel or set "
-                "SGLANG_GLM_CSA_FUSED_WA_WO=0 to silence this warning."
-            )
-            _ENABLED = False
-    return _ENABLED
+        if not is_npu_arch35():
+            return None
+        import tilelang
+
+        # The local kernel verifies the device argument ABI for this version.
+        if getattr(tilelang, "__version__", None) != "0.1.16":
+            return None
+        from sglang.kernels.ops.attention.csa import wv_o_proj
+
+        api = wv_o_proj.v41f_wv_o_proj
+        if callable(api):
+            return api, getattr(wv_o_proj, "prepare_for_tokens", None)
+        return None
+    except _EXTENSION_ERRORS as exc:
+        logger.debug("TileLang v41f unavailable: %s", exc)
+        return None
 
 
 def _load_standalone_v41f():
@@ -104,44 +88,71 @@ def _load_standalone_v41f():
         sys.path.insert(0, where)
     try:
         import v41f_wv_o_proj_ext as ext
-    except Exception as exc:  # pragma: no cover - optional dependency
+    except _EXTENSION_ERRORS as exc:
         logger.debug("standalone v41f extension import failed: %s", exc)
         return None
-    root = os.environ.get("SGLANG_GLM_CSA_V41F_EXT_ROOT", "").strip()
-    if not root:
-        root = os.path.dirname(os.path.realpath(ext.__file__))
     try:
+        root = os.environ.get("SGLANG_GLM_CSA_V41F_EXT_ROOT", "").strip()
+        if not root:
+            root = os.path.dirname(os.path.realpath(ext.__file__))
         ext.init("0.1.6", root)
-    except Exception as exc:  # pragma: no cover - optional dependency
+    except _EXTENSION_ERRORS as exc:
         logger.warning("standalone v41f extension init failed: %s", exc)
         return None
     logger.info("fused wa->wo: using standalone v41f extension %s", ext.__file__)
     return getattr(ext, "v41f_wv_o_proj", None)
 
 
+@lru_cache(maxsize=1)
 def _load_v41f():
-    global _V41F
-    if _V41F is None:
-        try:
-            api = _load_standalone_v41f()
-            if api is None:
-                from deep_gemm import experimental as exp
+    # Older builds only expose a tuple(FP8) overload.
+    def supports_bf16(api):
+        return callable(api) and "x: torch.Tensor" in (api.__doc__ or "")
 
-                api = getattr(exp, "v41f_wv_o_proj", None)
-            # The fused path calls the bf16 plain-tensor overload.  Older 0.1.6
-            # builds only expose the tuple(FP8) signature; calling those would
-            # raise TypeError mid-forward, so treat them as unavailable.
-            if api is not None and "x: torch.Tensor" not in (api.__doc__ or ""):
-                logger.warning(
-                    "v41f_wv_o_proj has no bf16 plain-tensor overload (old "
-                    "build); fused wa->wo disabled."
-                )
-                api = None
-            _V41F = api
-        except Exception as exc:  # pragma: no cover - environment dependent
-            logger.debug("v41f import failed: %s", exc)
-            _V41F = False
-    return _V41F or None
+    api = _load_standalone_v41f()
+    if supports_bf16(api):
+        return api
+    try:
+        from deep_gemm import experimental as exp
+
+        api = getattr(exp, "v41f_wv_o_proj", None)
+        if supports_bf16(api):
+            return api
+    except _EXTENSION_ERRORS as exc:
+        logger.debug("v41f import failed: %s", exc)
+    return None
+
+
+@lru_cache(maxsize=2)
+def _resolve_v41f(groups, hidden):
+    if _switch_disabled() or os.environ.get("SGLANG_CSA_WOA_FP32", "").strip() == "1":
+        return None
+    if (groups, hidden) == (16, 7168):
+        api = _load_tilelang_v41f()
+        if api is not None:
+            return api
+    elif (groups, hidden) != (8, 5120):
+        return None
+    api = _load_v41f()
+    return (api, None) if api is not None else None
+
+
+@lru_cache(maxsize=512)
+def _api_for_tokens(api, prepare, tokens):
+    # Failure before the first launch is recoverable. Never retry a kernel
+    # that may have already written part of the output.
+    if prepare is not None:
+        try:
+            prepare(tokens)
+        except _EXTENSION_ERRORS as exc:
+            logger.warning("TileLang wa->wo build failed for T=%d: %s", tokens, exc)
+            return _load_v41f()
+    return api
+
+
+def fused_wa_wo_enabled() -> bool:
+    """Whether a fused kernel is available for the full GLM-5.x layout."""
+    return _resolve_v41f(16, 7168) is not None
 
 
 class FusedWaWoProj:
@@ -153,7 +164,7 @@ class FusedWaWoProj:
 
     def __init__(self, attn) -> None:
         self.attn = attn
-        self._args: Optional[dict] = None
+        self._args: dict | None = None
         self._tried = False
 
     # -- weight preparation ------------------------------------------------
@@ -161,68 +172,51 @@ class FusedWaWoProj:
     def _pack_o_weight(wo_b_layer):
         """Return ``(fp8 [H,K], int16 sf view (H,K/64) strides (1,H))``.
 
-        ``NPUMXFP8LinearMethod.process_weights_after_loading`` leaves
-        ``layer.weight`` as a ``[K, H]`` transpose view of the checkpoint
-        ``[H, K]`` float8_e4m3fn tensor, and ``weight_scale_inv`` as
-        ``[K/64, H, 2]`` (uint8 pairs viewed as e8m0).  The fused kernel wants
-        the *original row-major* [H, K] payload plus its packed scales in
-        MN-major stride form; both are pure views, no copies.
+        NPUMXFP8LinearMethod leaves a transposed [K,H] payload with
+        [K/64,H,2] UE8M0 codes. Each int16 holds both codes for a single
+        output channel and a single 64-element slice of the reduction.
         """
-        w_kn = wo_b_layer.weight  # [K, H] transpose view of [H, K] storage
-        if not (w_kn.dtype == torch.float8_e4m3fn and w_kn.stride(0) == 1):
+        w_kn = getattr(wo_b_layer, "weight", None)
+        if w_kn is None or w_kn.ndim != 2 or w_kn.dtype != torch.float8_e4m3fn:
             return None
-        h = w_kn.size(1)
-        k = w_kn.size(0)
-        if k % 64:
+        k, h = w_kn.shape
+        if k % 64 or w_kn.stride() != (1, k):
             return None
-        if w_kn.stride(0) != 1 or w_kn.stride(1) != k:
+        scale = getattr(wo_b_layer, "weight_scale_inv", None)
+        if (
+            scale is None
+            or scale.shape != (k // 64, h, 2)
+            or scale.dtype not in (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
+            or scale.device != w_kn.device
+        ):
             return None
-        w_hk = w_kn.as_strided((h, k), (k, 1))  # back to checkpoint layout
-        scale_inv = wo_b_layer.weight_scale_inv  # [K/64, H, 2] (e8m0 or uint8)
-        if tuple(scale_inv.shape[:2]) != (k // 64, h) or scale_inv.size(2) != 2:
-            return None
-        codes = scale_inv.view(torch.uint8) if scale_inv.dtype != torch.uint8 else scale_inv
-        # int16 pairs along the last dim (little-endian: lo byte = even block, hi
-        # = odd block; matches quantize_mx_fp8 / the kernel).  Materialize on CPU
-        # first: torch_npu can mis-order permute+contiguous on exotic dtypes.
-        pairs_cpu = (
-            codes.detach().to("cpu").permute(2, 0, 1).contiguous().view(torch.int16).squeeze(0)
-        )
-        # pairs: [K/64, H] contiguous; kernel wants sizes (H, K/64), strides (1, H)
-        o_sf = pairs_cpu.to(codes.device).as_strided((h, k // 64), (1, h))
-        return (w_hk, o_sf)
+        # Pack the trailing byte pair before transposing the two logical
+        # dimensions. Splitting the byte planes would mix output channels.
+        codes = scale.detach().view(torch.uint8)
+        pairs = codes.to("cpu").contiguous().view(torch.int16).squeeze(-1)
+        return w_kn.T, pairs.to(w_kn.device).T
 
     def prepare(self):
         if self._tried:
             return self._args
         self._tried = True
         attn = self.attn
-        dev = torch.device(f"npu:{torch.npu.current_device()}")
-        if attn.o_groups not in (8, 16) or attn.o_lora_rank != _O_LORA_RANK:
-            return None
-        if attn.per_group_dim != _K_TILE:
-            logger.info(
-                "CSA layer %d: fused wa->wo not applicable (per_group_dim=%d, "
-                "kernel needs %d)", attn.layer_id, attn.per_group_dim, _K_TILE,
-            )
-            return None
-        # v41f kernel contract (host assert): G=16 pairs with hidden 7168,
-        # G=8 with hidden 5120. GLM-5.x (hidden 7168) therefore requires the
-        # full 16-group tile, i.e. attention TP size 1 (pure TP or attn-DP).
-        g = attn.n_local_groups
-        if not (
-            (g == 16 and attn.hidden_size == 7168)
-            or (g == 8 and attn.hidden_size == 5120)
+        g, hidden = attn.n_local_groups, attn.hidden_size
+        if (
+            g != attn.o_groups
+            or attn.o_lora_rank != _O_LORA_RANK
+            or attn.per_group_dim != _K_TILE
         ):
-            logger.info(
-                "CSA layer %d: fused wa->wo not applicable (local_groups=%d, "
-                "hidden=%d); v41f supports (16, 7168) or (8, 5120) per rank. "
-                "Falling back to the small-op chain.",
-                attn.layer_id, g, attn.hidden_size,
-            )
+            return None
+        api = _resolve_v41f(g, hidden)
+        if api is None:
             return None
         wa = attn._wo_a_native()
-        if tuple(wa.shape) != (attn.n_local_groups, attn.o_lora_rank, _K_TILE):
+        if (
+            wa.shape != (g, _O_LORA_RANK, _K_TILE)
+            or wa.dtype != torch.bfloat16
+            or not wa.is_contiguous()
+        ):
             return None
         packed = self._pack_o_weight(attn.wo_b)
         if packed is None:
@@ -233,62 +227,65 @@ class FusedWaWoProj:
             )
             return None
         o_data, o_sf = packed
-        hidden = attn.hidden_size
+        if o_data.shape != (hidden, g * _O_LORA_RANK) or wa.device != o_data.device:
+            return None
         bias = getattr(attn.wo_b, "bias", None)
         if bias is not None and bias.numel():
-            logger.info("CSA layer %d: fused wa->wo skipped (wo_b bias unsupported)", attn.layer_id)
+            logger.info(
+                "CSA layer %d: fused wa->wo skipped (wo_b bias unsupported)",
+                attn.layer_id,
+            )
             return None
-        args = dict(hidden=hidden)
-        args.update(wv_weight=wa.to(dev), o_weight=(o_data, o_sf))
-        self._args = args
+        self._args = {
+            "api": api,
+            "hidden": hidden,
+            "wv_weight": wa,
+            "o_weight": (o_data, o_sf),
+        }
         logger.info(
             "CSA layer %d: fused wa->wo enabled (G=%d R=%d K=%d H=%d)",
-            attn.layer_id, attn.o_groups,
-            attn.o_lora_rank, _K_TILE, hidden,
+            attn.layer_id,
+            attn.o_groups,
+            attn.o_lora_rank,
+            _K_TILE,
+            hidden,
         )
         return self._args
 
     # -- forward -----------------------------------------------------------
-    def project(self, x3d: torch.Tensor) -> Optional[torch.Tensor]:
-        """x3d: [T, G, D] bf16 contiguous attention output. Returns [T, H]."""
+    def project(self, out: torch.Tensor) -> torch.Tensor | None:
+        """Project a flat or grouped BF16 attention output to [T, H]."""
         args = self.prepare()
-        if args is None:
+        if args is None or out.device != args["wv_weight"].device:
             return None
-        t = x3d.size(0)
+        t = out.size(0)
+        api = _api_for_tokens(*args["api"], t)
+        if api is None:
+            return None
+        x3d = out.reshape(t, self.attn.n_local_groups, _K_TILE).contiguous()
         # Transient per-call output (FIA-style). Under graph capture this
         # allocation lands in the graph's private memory pool, so the captured
         # address is owned by the graph and never reused by a later eager call.
-        y = torch.empty(
-            (t, args["hidden"]), dtype=torch.bfloat16, device=x3d.device
-        )
-        api = _load_v41f()
-        if api is None:
-            return None
+        y = torch.empty((t, args["hidden"]), dtype=torch.bfloat16, device=x3d.device)
         api(x=x3d, wv_weight=args["wv_weight"], o_weight=args["o_weight"], y=y)
         return y
 
 
-def use_fused_output_proj(attn, out: torch.Tensor) -> Optional[torch.Tensor]:
+def use_fused_output_proj(attn, out: torch.Tensor) -> torch.Tensor | None:
     """Entry point used from ``GlmCsaAttention.forward``.
 
     ``out`` is the raw backend output shaped [T, n_local_heads, head_dim] or
     [T, G, D] (bf16).  Returns the projected [T, hidden] tensor, or ``None``
     when the fused path does not apply (caller keeps the eager chain).
     """
-    if not fused_wa_wo_enabled():
+    if out.device.type != "npu" or out.dtype != torch.bfloat16 or not out.numel():
         return None
-    if out.dim() == 2:
-        d = attn.n_local_groups * attn.per_group_dim
-        if out.size(-1) != d:
-            return None
-        out3 = out.view(out.size(0), attn.n_local_groups, attn.per_group_dim)
-    elif out.dim() == 3 and out.shape[1] * out.shape[2] == attn.n_local_groups * attn.per_group_dim:
-        out3 = out.reshape(out.size(0), attn.n_local_groups, attn.per_group_dim)
-    else:
+    if (
+        out.ndim not in (2, 3)
+        or out.numel() != out.size(0) * attn.n_local_groups * attn.per_group_dim
+    ):
         return None
     holder = getattr(attn, "_fused_wa_wo", None)
     if holder is None or holder.attn is not attn:
         holder = attn._fused_wa_wo = FusedWaWoProj(attn)
-    if not out3.is_contiguous():
-        out3 = out3.contiguous()
-    return holder.project(out3)
+    return holder.project(out)

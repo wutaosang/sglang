@@ -18,6 +18,7 @@ Speculative verify builds its own mask over the draft tree:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -28,6 +29,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
     GrammarRow,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -229,6 +231,43 @@ def _generate_token_bitmask(
     return allocate_token_bitmask, grammar
 
 
+# Each worker thread owns its event: a concurrent submitter must never
+# re-record it between this thread's record and wait.
+_verify_h2d = threading.local()
+
+
+def _copy_verify_mask(mask: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Overlap a fresh pinned host mask with the already queued target forward."""
+    if (
+        getattr(device, "type", None) != "npu"
+        or not envs.SGLANG_NPU_OVERLAP_VERIFY_MASK_H2D.get()
+        or mask.device.type != "cpu"
+        or not mask.is_pinned()
+        or not mask.is_contiguous()
+        or not hasattr(torch.npu, "is_current_stream_capturing")
+        or torch.npu.is_current_stream_capturing()
+    ):
+        return mask.to(device, non_blocking=True)
+
+    consumer = torch.npu.current_stream(device)
+    # Resolve an unindexed device to the actual NPU before caching the stream.
+    if getattr(_verify_h2d, "device", None) != consumer.device:
+        _verify_h2d.stream = torch.npu.Stream(device=consumer.device)
+        _verify_h2d.done = torch.npu.Event()
+        _verify_h2d.device = consumer.device
+
+    # Allocate on the copy stream. Nothing here depends on target logits, so
+    # waiting for the compute stream before the H2D would serialize the copy.
+    # The async copy tracks the source allocation in the pinned host allocator.
+    with torch.npu.stream(_verify_h2d.stream):
+        result = mask.to(device, non_blocking=True)
+        _verify_h2d.done.record()
+    consumer.wait_event(_verify_h2d.done)
+    # The mask can leave Python scope before masked argmax finishes reading it.
+    result.record_stream(consumer)
+    return result
+
+
 def build_verify_grammar_mask(
     *,
     grammars: List[Optional[BaseGrammarObject]],
@@ -247,6 +286,4 @@ def build_verify_grammar_mask(
     if vocab_mask is None:
         return None
 
-    # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.
-    vocab_mask = vocab_mask.to(device, non_blocking=True)
-    return GrammarMask(grammar, vocab_mask)
+    return GrammarMask(grammar, _copy_verify_mask(vocab_mask, device))

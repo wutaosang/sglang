@@ -22,7 +22,7 @@ under this package into the GLM-CSA attention backend
 * ``compressor-decode-q6-mxfp8/linear_compress_rmsnorm_decode.py`` -- a single
   launch decode / target-verify compressor (``build_kernel``); the
   pre-quantized (``weight_dtype=1, quant_mode=1``) path is validated on the
-  950DT.  Used for a true decode step.
+  950DT.  Also serves fixed-width verify and draft-extend windows.
 
 The backend's ``_compressor_v2`` branch runs the **main** compressor with an
 MXFP8 input and the **indexer** compressor with a BF16 input, both feeding
@@ -65,12 +65,8 @@ Implementation switches
   or ``tilelang``.
 * ``SGLANG_GLM_CSA_COMPRESSOR_TL_PATH`` -- ``auto`` (default), ``prefill`` or
   ``decode`` selects which delivered main kernel serves the request.  ``auto``
-  uses the single-launch decode kernel for a true decode step (every request
-  contributes exactly one token) and the full-in-kernel ``csa_compress``
-  everywhere else, including target-verify with a multi-token draft window (the
-  decode kernel is also valid for ``q <= 6`` verify, but the backend glue
-  routes it through the prefill path because a "verify" batch is
-  indistinguishable from a short prefill by geometry alone).
+  uses decode for fixed-width steps through the kernel's advertised limit
+  (up to eight rows per request). Prefill also handles wider windows.
 * ``SGLANG_GLM_CSA_COMPRESSOR_TL_MXFP8`` -- ``1`` feeds the main compressor an
   MXFP8 input (needs a linear-layout MXFP8 checkpoint: E4M3 + UE8M0), ``0``
   (default) keeps the BF16 input.  BF16 is the default so ``IMPL=tilelang``
@@ -107,7 +103,7 @@ _TL_STRICT_ENV = "SGLANG_GLM_CSA_COMPRESSOR_TL_STRICT"
 
 MX_BLOCK = 32            # UE8M0 scale group (projection and KV-cache packing)
 _PAGE = 128              # delivered kernels' compressed-cache page size
-_DECODE_MAX_Q = 6        # decode kernel validated q bound
+_DECODE_MAX_Q = 8        # largest fixed-width schedule supported by the glue
 _SCALE_PROBED = set()    # layer ids already scale-probed (debug)
 
 
@@ -224,9 +220,14 @@ def _prefill_build_kernel():
 
 
 @functools.lru_cache(maxsize=1)
-def _decode_build_kernel():
+def _decode_module():
     _ensure_subdir_on_path(_DECODE_DIR)
-    return importlib.import_module("linear_compress_rmsnorm_decode").build_kernel
+    return importlib.import_module("linear_compress_rmsnorm_decode")
+
+
+@functools.lru_cache(maxsize=1)
+def _decode_build_kernel():
+    return _decode_module().build_kernel
 
 
 # ---------------------------------------------------------------------------
@@ -460,13 +461,12 @@ def _as_paged(comp_cache: torch.Tensor, stride: int):
 
 
 def _select_path(is_decode: bool, max_q: int) -> str:
-    path = _tilelang_path()
-    decode_ok = is_decode and 1 <= max_q <= _DECODE_MAX_Q
-    if path == "auto":
-        return "decode" if decode_ok else "prefill"
-    if path == "decode" and not decode_ok:
-        return "prefill"  # the decode kernel is only valid for q <= 6 / decode
-    return path
+    if not is_decode or not 1 <= max_q <= _DECODE_MAX_Q or _tilelang_path() == "prefill":
+        return "prefill"
+    # Older deliveries only guarantee q <= 6. Keep the common path lazy.
+    if max_q > 6 and max_q > getattr(_decode_module(), "MAX_FIXED_Q", 6):
+        return "prefill"
+    return "decode"
 
 
 def _raw_ring(layer, geo: "_Geometry", max_q: int, pool, quant_mode: int):
