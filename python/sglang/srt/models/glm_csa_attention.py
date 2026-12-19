@@ -1373,6 +1373,30 @@ class GlmCsaAttention(nn.Module):
             self._attn_sink_fp32_cache = cache
         return cache
 
+    def _publish_csa_ring(self, forward_batch, pool) -> None:
+        """Publish this layer's CSA ring after the output projection.
+
+        Runs the checkpoint publish once the layer's result is final, so its
+        slot bookkeeping overlaps ``wv_fused`` instead of sitting between SFA
+        and the projection.  Decode/replay keeps its own hook
+        (``track_csa_rings_after_replay``), so it is skipped here.
+        """
+        from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        if (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+            or get_is_capture_mode()
+        ):
+            return
+        GlmCsaAttnBackend.track_csa_ring_for_layer_id(
+            self.layer_id, forward_batch, pool
+        )
+
     def _comp_cache_view(self, pool):
         """Cached ``pool.comp_cache_view(layer_id)`` view (layer constant)."""
         if self._comp_cache_view_pool is not pool:
@@ -1486,6 +1510,7 @@ class GlmCsaAttention(nn.Module):
 
         fused = use_fused_output_proj(self, out, ghost=ghost)
         if fused is not None:
+            self._publish_csa_ring(forward_batch, pool)
             return fused
 
         out = out.reshape(-1, self.n_local_heads * self.head_dim)
@@ -1523,4 +1548,5 @@ class GlmCsaAttention(nn.Module):
             except Exception as _e:  # noqa: BLE001
                 with open("/tmp/csa_nan.log", "a") as _f:
                     _f.write(f"ERR {_e}\n")
+        self._publish_csa_ring(forward_batch, pool)
         return out

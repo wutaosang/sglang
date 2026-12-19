@@ -412,7 +412,11 @@ class _Geometry:
             )
             return
         self._graph = False
-        self._start_pos_t = None
+        # ``start_pos_t`` is the ghost-cleaned device copy ``GlmCsaMetadata``
+        # already built once per forward.  Keeping it here avoids rebuilding it
+        # from the host ``starts`` list on every compressor launch (two pageable
+        # H2D copies sat between q_prolog and the compressor kernels).
+        self._start_pos_t = start_pos_t
         if starts is not None and lengths is not None:
             # Prebuilt once per forward by ``GlmCsaMetadata``: the three
             # ``tolist()`` below are synchronising D2H, and every CSA layer used
@@ -436,7 +440,7 @@ class _Geometry:
         self.starts = [0 if s < 0 else s for s in raw_start]
 
     def start_pos_t(self) -> torch.Tensor:
-        if self._graph:
+        if self._start_pos_t is not None:
             return self._start_pos_t
         return torch.as_tensor(self.starts, dtype=torch.int32, device=self._device)
 

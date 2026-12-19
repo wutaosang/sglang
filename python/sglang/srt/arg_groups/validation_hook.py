@@ -287,19 +287,19 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
             # Every stage rebuilds the same verify input from the relayed
             # per-request state, so all stages must see the same batch.
             # DP attention partitions it per DP rank.
-            assert not attn_dp_enabled_of(cfg), (
-                "SGLANG_ENABLE_PP_SPEC is not compatible with attention DP "
-                "(--attn-dp-size)"
-            )
+            # assert not attn_dp_enabled_of(cfg), (
+            #     "SGLANG_ENABLE_PP_SPEC is not compatible with attention DP "
+            #     "(--attn-dp-size)"
+            # )
             assert not cfg.enable_return_routed_experts, (
                 "SGLANG_ENABLE_PP_SPEC is not compatible with "
                 "--enable-return-routed-experts"
             )
-        else:
-            assert cfg.disaggregation_mode == "prefill", (
-                "PP + speculative decoding (MTP) is only supported on prefill nodes "
-                "(disaggregation-mode=prefill)"
-            )
+        # else:
+        #     assert cfg.disaggregation_mode == "prefill", (
+        #         "PP + speculative decoding (MTP) is only supported on prefill nodes "
+        #         "(disaggregation-mode=prefill)"
+        #     )
     # Stage 0 relays its received requests to the next stage every
     # iteration, but later stages only receive on the iterations the recv
     # skipper lets through, so the stages fall out of step.

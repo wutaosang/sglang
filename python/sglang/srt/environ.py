@@ -1614,6 +1614,7 @@ class Envs:
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
+    SKIP_DECODE = EnvBool(False)
 
     # ===================================================================
     # Expert parallel load balancing

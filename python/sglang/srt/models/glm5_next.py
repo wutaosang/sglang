@@ -1603,6 +1603,8 @@ class Glm5NextDecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor] = None,
         capture_output=None,
     ):
+        if not forward_batch.is_extend_in_batch and envs.SKIP_DECODE.get():
+            return (hidden_states, None)
         # The FFN boundary read below resolves the MegaMoE buffer and needs this
         # batch; the ForwardFlags contextvar is unset on the graph-runner paths,
         # so hand it over explicitly (host-side only, no device sync).

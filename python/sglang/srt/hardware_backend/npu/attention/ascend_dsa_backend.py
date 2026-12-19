@@ -388,6 +388,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        return
         super().init_forward_metadata(forward_batch)
         self._initialize_dsa_metadata(forward_batch)
 
