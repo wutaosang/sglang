@@ -1,4 +1,4 @@
-"""Local Ascend RMSNorm + MXFP8 cast for the CSA query projection."""
+"""Local Ascend RMSNorm + MXFP8 cast for CSA queries and NEXTN experts."""
 
 import logging
 import os
@@ -30,7 +30,7 @@ def _load_norm_cast():
     except (ImportError, OSError) as exc:
         logger.warning("CSA using separate RMSNorm and MXFP8 cast: %s", exc)
         return None
-    logger.info("CSA using local TileLang RMSNorm + MXFP8 for query projections")
+    logger.info("CSA using local TileLang RMSNorm + MXFP8")
     return fused_rmsnorm_mxfp8
 
 
@@ -116,3 +116,98 @@ class CsaInputNorm(RMSNorm):
                 outputs.append(result)
                 return result[0]
         return super().forward_npu(x, residual, post_residual_addition, quant_linear)
+
+
+_pending_moe = ContextVar("nextn_moe_cast", default=None)
+
+
+class NextNMoENorm(RMSNorm):
+    """Feed BF16 to MegaGate and write the same rows as MXFP8 into Stage4."""
+
+    def prepare_input(self, boundary, hidden, batch, moe):
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            _PENDING_ROUTE_ATTR,
+            _UNSET_PENDING_ROUTE,
+        )
+
+        experts = moe.experts
+        route = getattr(experts, "_stage4_route", None)
+        if route is None:
+            return boundary.prepare(hidden, batch)
+        experts._mega_moe_x_in_buffer = None
+        setattr(experts, _PENDING_ROUTE_ATTR, _UNSET_PENDING_ROUTE)
+        mode = batch.forward_mode
+        if not (mode.is_decode() or mode.is_draft_extend_v2()):
+            return boundary.prepare(hidden, batch)
+
+        outputs = []
+        token = _pending_moe.set((self, moe, batch, route, outputs))
+        try:
+            x = boundary.prepare(hidden, batch)
+        finally:
+            _pending_moe.reset(token)
+        # A TP/DP redistribution after the norm invalidates the local cast,
+        # even when the resulting tensor has the same number of rows.
+        if len(outputs) == 1 and outputs[0] is x:
+            setattr(experts, _PENDING_ROUTE_ATTR, (x.shape[0], route))
+            experts._mega_moe_x_in_buffer = x.shape[0]
+        return x
+
+    def forward_npu(
+        self, x, residual=None, post_residual_addition=None, quant_linear=None
+    ):
+        ctx = _pending_moe.get()
+        if (
+            ctx is not None
+            and ctx[0] is self
+            and post_residual_addition is None
+            and quant_linear is None
+        ):
+            _, moe, batch, route, outputs = ctx
+            result = self._stage_input(x, residual, moe, batch, route)
+            if result is not None:
+                y, residual_out = result
+                outputs.append(y)
+                return y if residual is None else result
+        return super().forward_npu(x, residual, post_residual_addition, quant_linear)
+
+    def _stage_input(self, x, residual, moe, batch, route):
+        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+            _select_pod_route,
+        )
+
+        buf = route.buffer
+        if (
+            x.ndim != 2
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or not 0 < x.shape[0] <= buf.cap
+            or x.shape[1] != buf.x.shape[1]
+            or x.shape[1] > 32768
+            or self.weight.dtype not in (torch.bfloat16, torch.float32)
+            or not self.weight.is_contiguous()
+        ):
+            return None
+        if residual is not None and (
+            residual.shape != x.shape
+            or residual.dtype != x.dtype
+            or not residual.is_contiguous()
+        ):
+            return None
+        rows = x.shape[0]
+        cast = _load_norm_cast()
+        if cast is None or _select_pod_route(moe, rows, batch) is not route:
+            return None
+
+        # The kernel stores one E8M0 byte per 32 channels. Stage4 reads two
+        # adjacent bytes as a single 16-bit word, with identical row strides.
+        residual_out = None if residual is None else torch.empty_like(residual)
+        _, _, y = cast(
+            x,
+            self.weight.data,
+            self.variance_epsilon,
+            out=(buf.x[:rows], buf.x_sf[:rows].view(torch.uint8)),
+            residual=residual,
+            residual_out=residual_out,
+        )
+        return y, residual_out

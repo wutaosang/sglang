@@ -27,15 +27,19 @@ BASE_CFLAGS = ['--cce-disable-vf-stack-reserved-ubuf', '-mllvm', '-cce-aicore-dc
 O3_CFLAGS = ['-O3'] + BASE_CFLAGS
 
 
-def host_args(count, x, a, z, sf, b, bs, y):
+def host_args(count, x, a, z, sf, b, bs, y, ghost=None):
     """Create aliases in native host TIR. No additional tensor allocations."""
     args = {k: [] for k in TYPES}
+    # The masked variant uses the duplicate x slot. Preserve every argument
+    # offset in the checked native 0.1.16 launch ABI.
+    if ghost is not None:
+        args['xa'] = []
     for i in range(count):
-        for k, src in zip(FIELDS, (a, b, bs, sf, x, x, y, z)):
+        for k, src in zip(FIELDS, (a, b, bs, sf, x, x if ghost is None else ghost, y, z)):
             addr = T.address_of(src[(0,) * len(src.shape)])
             buf = T.make_tensor_from_addr(addr, src.shape, src.dtype)
             IRBuilder.name(f'p{i:02}{k}', buf)
-            args['x' if k == 'xa' else k].append(buf)
+            args['x' if k == 'xa' and ghost is None else k].append(buf)
     return args
 
 
@@ -50,12 +54,13 @@ def load_argument(args, key, shape=None):
 
 
 @lru_cache(None)
-def slot_loads(count):
+def slot_loads(count, masked=False):
     assert count in (8, 16, 32, 64)
     source = ''
-    for field, ctype in TYPES.items():
+    types = dict(TYPES, xa='uint8_t') if masked else TYPES
+    for field, ctype in types.items():
         idx = FIELDS.index(field)
-        params = ','.join(f'__gm__ {ctype} *p{i}' for i in range(count * (2 if field == 'x' else 1)))
+        params = ','.join(f'__gm__ {ctype} *p{i}' for i in range(count * (2 if field == 'x' and not masked else 1)))
         source += f"""__aicore__ inline __gm__ {ctype} *wv_slot_{field}({params}) {{
     int worker=asc_get_block_idx();
     if ASC_IS_AIV {{worker=32+2*worker+asc_get_sub_block_id();}}
@@ -287,7 +292,7 @@ def quantize_pair_slice(source, output, scales, p0, n_pairs, rows):
 
 
 @T.macro
-def quantize_add_f16(src_a, a_row_base, src_b, b_row_base, n8_dst, dst_row_base, scales, p_idx, pl_start, n_pairs, pitch, fast_f16_add):
+def quantize_add_f16(src_a, a_row_base, src_b, b_row_base, n8_dst, dst_row_base, scales, p_idx, pl_start, n_pairs, pitch, fast_f16_add, masked=False, ghosts=None):
     """Fused Split-K FP16 partial-sum reduction + MXFP8 quantization (FP16 or FP32 add)."""
     with T.SimdVF():
         sf16 = T.view(scales, scales.shape, dtype='uint16')
@@ -299,6 +304,13 @@ def quantize_add_f16(src_a, a_row_base, src_b, b_row_base, n8_dst, dst_row_base,
         lane = T.simd.vand(lanes, T.simd.vdup(T.uint16(1), 'uint16'), full)
         offsets = T.simd.vadd(T.simd.vmuls(lane, T.uint16(16), full), T.simd.vshrs(lanes, 1, full), full)
         sign = T.simd.vdup(T.uint16(32767), 'uint16'); c254 = T.simd.vdup(T.uint16(254), 'uint16')
+        if masked:
+            # vld2 splits a pair of 128-element rows into even/odd vectors.
+            # Lanes 0..63 belong to the first row, 64..127 to the second.
+            pairs = T.simd.vld(T.view(ghosts, (128,), dtype='uint16')[0])
+            byte = T.simd.vsel(T.simd.vdup(T.uint16(255), 'uint16'),
+                                T.simd.vdup(T.uint16(65280), 'uint16'), mask64)
+            zero = T.simd.vdup(T.bfloat16(0.0), 'bfloat16')
         for qi in T.serial(n_pairs):
             pl = pl_start + qi
             ev_a, od_a = T.simd.vld2(src_a[a_row_base + pl * 2, 0])
@@ -315,6 +327,11 @@ def quantize_add_f16(src_a, a_row_base, src_b, b_row_base, n8_dst, dst_row_base,
                                               T.reinterpret(T.simd.vcvt(ev_f1, 'bfloat16', full32, part=1), 'uint16x128'), full), 'bfloat16x128')
                 od = T.reinterpret(T.simd.vor(T.reinterpret(T.simd.vcvt(od_f0, 'bfloat16', full32, part=0), 'uint16x128'),
                                               T.reinterpret(T.simd.vcvt(od_f1, 'bfloat16', full32, part=1), 'uint16x128'), full), 'bfloat16x128')
+            if masked:
+                pair_flags = T.simd.vselr(pairs, T.simd.vdup(T.uint16(pl), 'uint16'))
+                live = T.simd.vcmps(T.simd.vand(pair_flags, byte, full), T.uint16(0), op='eq')
+                ev = T.simd.vsel(ev, zero, live)
+                od = T.simd.vsel(od, zero, live)
             evabs = T.simd.vand(T.reinterpret(ev, 'uint16x128'), sign, full)
             odabs = T.simd.vand(T.reinterpret(od, 'uint16x128'), sign, full)
             mx = T.simd.vcgmax(T.simd.vmax(evabs, odabs, full), full)
@@ -605,21 +622,18 @@ def _fused_splitk_small(t):
 
 # --- kernel 2: Unified Split-K mid (65 <= T <= 96, merges splitk80 + joint96, native active=T) ---
 @lru_cache(None)
-def _fused_splitk_mid(t):
+def _fused_splitk_mid(t, masked=False):
+    assert not masked or t == 96
     assert 65 <= t <= 96
     m = (t + 15) // 16 * 16; active = t; is_96 = (m == 96)
     walk16 = 3 if is_96 else 5; y_l2m = 0 if is_96 else 1; fix_l2m = 0 if is_96 else 1
     as_idx = 304 if is_96 else 360; nz_rows = 2123 if is_96 else 2064
     k_ahead, n_iters = 2, 60; n_pairs = (active + 1) // 2; fp8, count = 'float8_e4m3fn', 32
     y_slice_elems = active * 112; y_slice_bytes = y_slice_elems * 2; y_zero_vecs = (y_slice_elems + 127) // 128
-    adapters = slot_loads(count) + COMMON_ADAPTERS
+    adapters = slot_loads(count, masked) + COMMON_ADAPTERS
 
-    @T.prim_func
-    def wv_fused(in_x: T.Tensor((t, 65536), 'bfloat16'), in_a: T.Tensor((16384, 4096), 'bfloat16'),
-                 in_z: T.Tensor((3, 512 * m, 32), fp8), in_sf: T.Tensor((256, m), 'int16'),
-                 in_b: T.Tensor((7168, 16384), fp8), in_bs: T.Tensor((256, 7168), 'int16'),
-                 in_y: T.Tensor((t, 7168), 'bfloat16')):
-        params = host_args(count, in_x, in_a, in_z, in_sf, in_b, in_bs, in_y)
+    @T.macro
+    def launch(params):
         with T.Kernel(32) as block:
             a = load_argument(params, 'a'); b = load_argument(params, 'b'); bs = load_argument(params, 'bs')
             sfstore = load_argument(params, 'sf', (128, 2 * m))
@@ -781,6 +795,13 @@ def _fused_splitk_mid(t):
                 T.ascend_wait_flag('M_MTE1', 0); T.ascend_wait_flag('M_MTE1', 1)
 
             with T.Vector() as sid:
+                if masked:
+                    # 96 bool bytes, aligned transfer. Only the first 48 pairs
+                    # of the vector are addressed by the quantization loop.
+                    ghost_src = load_argument(params, 'xa')
+                    ghosts = T.alloc_shared((256,), 'uint8')
+                    T.copy(ghost_src[:96], ghosts[:96])
+                    fence('MTE2_V', 0)
                 wid = block * 2 + sid
                 for slot in T.Unroll(2, explicit=True): T.ascend_set_flag('MTE3_V', slot + 1)
                 for prime in T.Unroll(4, explicit=True):
@@ -823,7 +844,10 @@ def _fused_splitk_mid(t):
                     T.ascend_cross_core_set_flag(4, 'PIPE_MTE3', 4 + it % 2 + sid * 16); T.ascend_set_flag('MTE3_V', nz_s_a + 1)
                     if it == 50:
                         T.ascend_wait_flag('MTE3_V', 2); T.ascend_cross_core_wait_flag(4, 'PIPE_V', 1)
-                        quantize_add_f16(ub_f16_2d, 0, ub_f16_2d, m, n8, 1032, scale, 0, 0, n_pairs, m + 1, not is_96)
+                        if masked:
+                            quantize_add_f16(ub_f16_2d, 0, ub_f16_2d, m, n8, 1032, scale, 0, 0, n_pairs, m + 1, not is_96, True, ghosts)
+                        else:
+                            quantize_add_f16(ub_f16_2d, 0, ub_f16_2d, m, n8, 1032, scale, 0, 0, n_pairs, m + 1, not is_96)
                         if not is_96: T.ascend_set_flag('V_MTE2', 5)
                         fence('V_MTE3', 2); ofs0 = (out_core * 16 + sid * 4) * active
                         T.evaluate(T.call_extern('void', 'wv_store_z_pitch_lv', T.access_ptr(z[0, ofs0, 0], 'w', 4 * active * 32), T.access_ptr(n8[1032, 0], 'r', 4 * (m + 1) * 32), active, m + 1))
@@ -834,7 +858,10 @@ def _fused_splitk_mid(t):
                 for slot in T.Unroll(2, explicit=True): T.ascend_cross_core_wait_flag(4, 'PIPE_MTE3', 4 + slot)
                 T.ascend_wait_flag('MTE2_V', 0 if is_96 else 5); T.ascend_cross_core_wait_flag(4, 'PIPE_V', 3)
                 if is_96:
-                    quantize_add_f16(ub_f16_2d, m, raw_f16_2d, 0, n8, 0, scale, 1, 0, n_pairs, m + 1, False)
+                    if masked:
+                        quantize_add_f16(ub_f16_2d, m, raw_f16_2d, 0, n8, 0, scale, 1, 0, n_pairs, m + 1, False, True, ghosts)
+                    else:
+                        quantize_add_f16(ub_f16_2d, m, raw_f16_2d, 0, n8, 0, scale, 1, 0, n_pairs, m + 1, False)
                     fence('V_MTE2', 0)
                     kb3 = _k2_even_first(k_off, lid, (3 + k_ahead) // 2, walk16); nb3 = n_base + (((3 + k_ahead) % 2) ^ dom) * 224 + sid * 112
                     T.copy(b[nb3:nb3 + 112, kb3 * 256:kb3 * 256 + 256], r8[0, :112, :], l2_cache_ctrl='NOTALLOC_KEEP'); T.ascend_set_flag('MTE2_V', 0)
@@ -882,6 +909,22 @@ def _fused_splitk_mid(t):
                 if not is_96:
                     for slot in T.Unroll(4, explicit=True): T.ascend_cross_core_wait_flag(4, 'PIPE_MTE3', 8 + slot)
 
+    if masked:
+        @T.prim_func
+        def wv_fused(in_x: T.Tensor((t, 65536), 'bfloat16'), in_a: T.Tensor((16384, 4096), 'bfloat16'),
+                     in_z: T.Tensor((3, 512 * m, 32), fp8), in_sf: T.Tensor((256, m), 'int16'),
+                     in_b: T.Tensor((7168, 16384), fp8), in_bs: T.Tensor((256, 7168), 'int16'),
+                     in_y: T.Tensor((t, 7168), 'bfloat16'), in_ghost: T.Tensor((96,), 'uint8')):
+            params = host_args(count, in_x, in_a, in_z, in_sf, in_b, in_bs, in_y, in_ghost)
+            launch(params)
+    else:
+        @T.prim_func
+        def wv_fused(in_x: T.Tensor((t, 65536), 'bfloat16'), in_a: T.Tensor((16384, 4096), 'bfloat16'),
+                     in_z: T.Tensor((3, 512 * m, 32), fp8), in_sf: T.Tensor((256, m), 'int16'),
+                     in_b: T.Tensor((7168, 16384), fp8), in_bs: T.Tensor((256, 7168), 'int16'),
+                     in_y: T.Tensor((t, 7168), 'bfloat16')):
+            params = host_args(count, in_x, in_a, in_z, in_sf, in_b, in_bs, in_y)
+            launch(params)
     return _compile_op(wv_fused, count, use_o3=is_96)
 
 
@@ -1760,7 +1803,7 @@ def allocate(x):
             torch.empty((256, rows), device=x.device, dtype=torch.int16))
 
 
-def v41f_wv_o_proj(x, wv_weight, o_weight, y):
+def v41f_wv_o_proj(x, wv_weight, o_weight, y, *, ghost=None):
     """Write BF16 y in place for ANY T >= 1 with zero host padding."""
     t = x.shape[0]
     if t < 1: raise ValueError(f'Expected T >= 1, got T={t}')
@@ -1776,6 +1819,13 @@ def v41f_wv_o_proj(x, wv_weight, o_weight, y):
     if x.device.type != 'npu' or any(a.device != x.device for a in (wv_weight, b, s, y)):
         raise ValueError('All tensors must reside on the same NPU')
     x2d = x.view(t, 65536); w2d = wv_weight.view(16384, 4096); s_t = s.T
+    if ghost is not None:
+        if (t != 96 or ghost.numel() != t or ghost.dtype != torch.bool
+                or not ghost.is_contiguous() or ghost.device != x.device):
+            raise ValueError('Masked v41f needs 96 contiguous bool flags on the input NPU')
+        _fused_splitk_mid(96, True)(x2d, w2d, *allocate(x2d), b, s_t, y,
+                                   ghost.view(torch.uint8).view(96))
+        return
     if t in _NATIVE_SET:
         build(t)(x2d, w2d, *allocate(x2d), b, s_t, y)
         return

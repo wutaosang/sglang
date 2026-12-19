@@ -40,15 +40,19 @@ def fused_boundary_enabled() -> bool:
     return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", False)
 
 
-def dense_boundary_enabled() -> bool:
-    """Whether dense layers may also defer their FFN write-back.
+def dense_boundary_enabled(*, next_sparse=False, identity_post=True) -> bool:
+    """Defer an iHC update only if the next attention can consume it."""
+    if not identity_post or not _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE", False):
+        return False
+    if not next_sparse:
+        return True
+    # A two-batch split needs materialized residuals at the dense exit.
+    from sglang.srt.runtime_context import get_exec
 
-    Off by default (dense layers keep the per-layer path); set
-    ``SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE=1`` to let a dense layer defer into
-    the next dense layer's attention read. The dense -> sparse edge keeps its
-    own restriction because it derives TBO exit rows.
-    """
-    return _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE", False)
+    return (
+        _env_flag("SGLANG_GLM_MHC_DENSE_TO_SPARSE", True)
+        and not get_exec().overlap.enable_two_batch_overlap
+    )
 
 
 def boundary_max_tokens() -> int:

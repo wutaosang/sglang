@@ -14,9 +14,11 @@ Design guarantees on the default hot path (``check_metadata=False``, preallocate
   cross-grid barriers (ACLGraph-capturable).
 """
 
-from functools import lru_cache
+import logging
 import math
+import os
 import struct
+from functools import lru_cache
 from importlib import import_module
 from numbers import Real
 
@@ -235,11 +237,23 @@ def _decode_q_per_req(rows, num_requests):
     return None
 
 
-def _decode_schedule_for_q(q_per_req):
+@lru_cache(maxsize=1)
+def _log_compute_fallback():
+    logging.getLogger(__name__).info(
+        "SGLANG_GLM_CSA_MQA_COMPUTEBOUND=0, using paged prefill scorer for Q3..8"
+    )
+
+
+def _decode_schedule_for_q(q_per_req, mode):
     if q_per_req is None:
         return None
     if q_per_req <= DECODE_MEMBOUND_MAX_Q:
         return "decode_membound"
+    # Choose before launch: an AI Core exception cannot be retried in the
+    # same context. Explicit decode remains available for isolated tests.
+    if mode == "auto" and os.getenv("SGLANG_GLM_CSA_MQA_COMPUTEBOUND", "1") == "0":
+        _log_compute_fallback()
+        return "prefill"
     return "decode_computebound"
 
 
@@ -259,9 +273,9 @@ def select_schedule(
             raise ValueError(
                 f"decode requires positive width and uniform q_per_req in [{DECODE_MIN_Q}, {DECODE_MAX_Q}]"
             )
-        return _decode_schedule_for_q(q_per_req)
+        return _decode_schedule_for_q(q_per_req, mode)
     if width > 0 and q_per_req is not None:
-        return _decode_schedule_for_q(q_per_req)
+        return _decode_schedule_for_q(q_per_req, mode)
     return _select_prefill(width)
 
 
@@ -422,6 +436,8 @@ def score_paged(
     Supports both BF16 (with host ``weight_scale``) and effective FP32 weights across
     Prefill and Decode, and generalized Decode query counts ``q_per_req`` in ``[1, 8]``
     (``[1, 2]`` -> ``decode_membound``, ``[3, 8]`` -> ``decode_computebound``).
+    In auto mode, SGLANG_GLM_CSA_MQA_COMPUTEBOUND=0 routes Q3..8 to the
+    general paged prefill kernel. Q1..2 and explicit modes are unchanged.
     Pass ``check_metadata=True`` for full tensor, aliasing, and host-side page/bounds checks.
     """
     if check_metadata:
@@ -492,11 +508,7 @@ def score_paged(
         q2 = q.view(rows * 64, 128)
         qs, qs_row_major = _scales_fast(q_scale, rows * 64)
         if is_decode:
-            schedule = (
-                "decode_membound"
-                if q_per_req <= DECODE_MEMBOUND_MAX_Q
-                else "decode_computebound"
-            )
+            schedule = _decode_schedule_for_q(q_per_req, mode)
         else:
             schedule = "prefill"
         _launch_paged(

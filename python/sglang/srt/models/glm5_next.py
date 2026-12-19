@@ -113,6 +113,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.glm4v import glm4v_vision_reduces_over_attn_tp
+from sglang.srt.models.glm_csa_norm_quant import NextNMoENorm
 from sglang.srt.models.glm_mhc_ops import (
     dense_boundary_enabled,
     fused_boundary_enabled,
@@ -966,6 +967,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 reduce_results=False,
             )
+            # The HF text config can carry a checkpoint-specific model_type.
+            self.mlp._glm_stage4 = True
         else:
             mlp_parallel_group = _dense_mlp_parallel_group()
             self.mlp = Glm5NextMLP(
@@ -981,11 +984,15 @@ class Glm5NextDecoderLayer(nn.Module):
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
+        ffn_norm = NextNMoENorm if is_nextn and is_npu() else RMSNorm
+        self.post_attention_layernorm = ffn_norm(
             config.hidden_size, eps=config.rms_norm_eps
         )
 
         self.attn_identity_res = not bool(getattr(config, "mhc", True))
+        self._dense_activation = None
+        self._dense_mhc = False
+        self._dense_staged = None
         self.ffn_identity_res = bool(getattr(config, "mhc_identity_res", False))
         # Pre-split hc_ffn_fn blocks for the NPU mix_a boundary, filled once after
         # weights load (see Glm5NextForConditionalGeneration._prepare_ffn_fn_bf16_split).
@@ -1016,12 +1023,8 @@ class Glm5NextDecoderLayer(nn.Module):
         next_layer_is_sparse = self._is_layer_sparse(
             config, layer_id + 1, is_nextn=False
         )
-        # The FFN -> attention boundary (iHC post + full mHC pre + norm) is
-        # fused when the producer defers its write-back to the next layer's
-        # attention read. Sparse producers always defer; dense producers only
-        # when SGLANG_GLM_MHC_FUSED_BOUNDARY_DENSE=1, and only into another
-        # dense layer: the dense -> sparse edge also derives TBO exit rows,
-        # which a deferred write-back cannot be combined with.
+        # Let the next attention consume the pending iHC update. The dense
+        # transition keeps its original exit contract when TBO splits the batch.
         self._mhc_fused_boundary = (
             bool(getattr(config, "mhc", False))
             and fused_boundary_enabled()
@@ -1029,8 +1032,14 @@ class Glm5NextDecoderLayer(nn.Module):
         )
         self._mhc_full_fused = (
             self._mhc_fused_boundary
-            and (is_sparse or (dense_boundary_enabled() and not next_layer_is_sparse))
             and not terminal
+            and (
+                is_sparse
+                or dense_boundary_enabled(
+                    next_sparse=next_layer_is_sparse,
+                    identity_post=self.ffn_identity_res,
+                )
+            )
             and mhc_post_pre_full_available()[0]
         )
         self._mhc_attn_read_fused = (
@@ -1049,7 +1058,14 @@ class Glm5NextDecoderLayer(nn.Module):
                 print_info_once(f"GLM mHC FFN->attn fusion unavailable: {why_full}")
         mhc = None
         if self.config.mhc:
+            post_contract = None
+            if terminal and is_npu() and not is_batch_invariant_mode_enabled():
+                from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+
+                if glm_csa_graph_ops.enabled("FUSE_LM_PRE"):
+                    post_contract = self.hc_post_contract
             mhc = MHCState(
+                hc_post_contract=post_contract,
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
                 hc_ffn_pre=self.hc_ffn_pre,
@@ -1262,7 +1278,7 @@ class Glm5NextDecoderLayer(nn.Module):
     def hc_attn_post_pre(self, hidden_states, residual, h_post, out_norm=None):
         """Fused iHC Post + full mHC Pre + RMSNorm for a deferred FFN output.
 
-        Runs in the next layer's attention read when the previous (sparse)
+        Runs in the next layer's attention read when the previous
         layer deferred its FFN write-back. Returns ``(layer_input, new_residual,
         h_res, h_post)`` or ``None`` to take the PyTorch path.
         """
@@ -1455,6 +1471,16 @@ class Glm5NextDecoderLayer(nn.Module):
                 ):
                     y_fp8 = buffer.x[:num_tokens]
                     y_sf = buffer.x_sf[:num_tokens]
+        elif self._dense_mhc and not get_forward().sp_active:
+            from sglang.srt.hardware_backend.npu.glm_dense import dense_decode
+
+            if dense_decode(hidden_states, forward_batch) and quant_output_available():
+                y_fp8 = hidden_states.new_empty(
+                    (num_tokens, hidden_size), dtype=torch.float8_e4m3fn
+                )
+                y_sf = hidden_states.new_empty(
+                    (num_tokens, hidden_size // 64), dtype=torch.int16
+                )
         # Pass the per-layer pre-split fn blocks when they exist and are on the
         # activation's device; otherwise the kernel splits fn itself. Shape is
         # fixed by presplit_fn_bf16 to what the kernel checks, so no numel test.
@@ -1481,7 +1507,9 @@ class Glm5NextDecoderLayer(nn.Module):
             y_fp8=y_fp8,
             y_sf=y_sf,
         )
-        if y_fp8 is not None:
+        if y_fp8 is not None and experts is None:
+            self._dense_staged = (y, y_fp8, y_sf.view(torch.uint8))
+        elif y_fp8 is not None:
             # forward_deep_gemm_mega_moe consumes this marker and uses the rows
             # already quantised in the SymmBuffer.
             experts._mega_moe_x_in_buffer = num_tokens
@@ -1493,6 +1521,23 @@ class Glm5NextDecoderLayer(nn.Module):
             residual_mid.reshape(num_tokens, -1),
             post_next.reshape(num_tokens, hc_mult),
         )
+
+    def hc_post_contract(self, hidden_states, residual, h_res, h_post):
+        from sglang.srt.hardware_backend.npu.glm_draft_ops import post_contract
+
+        limit = getattr(self.config, "layer_soft_clamp_limit", None)
+        n = self.config.hc_mult
+        if h_post is None or not hidden_states.shape[0]:
+            return None
+        if h_res is not None:
+            if limit is None:
+                return None
+            # Keep Ascend's matrix mixing, fuse only clamp + contraction.
+            residual = _hc_post_fn(
+                x=hidden_states, residual=residual, h_post=h_post, h_res=h_res, hc_mult=n
+            )
+            h_post = None
+        return post_contract(hidden_states, residual, h_post, n, limit)
 
     def hc_post(self, hidden_states, residual, h_res, h_post):
         assert self.config.mhc, "hc_post is only valid when config.mhc=True"
@@ -1544,6 +1589,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # batch; the ForwardFlags contextvar is unset on the graph-runner paths,
         # so hand it over explicitly (host-side only, no device sync).
         self._mhc_forward_batch = forward_batch
+        self._dense_staged = None
         if self._kda_build_ep_mask:
             from sglang.srt.model_executor.kda_batch import kda_valid_rows
 
@@ -1581,10 +1627,23 @@ class Glm5NextDecoderLayer(nn.Module):
         get_attn_tp_context().clear_attn_inputs()
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if isinstance(self.post_attention_layernorm, NextNMoENorm) and not sp_active:
+            hidden_states = self.post_attention_layernorm.prepare_input(
+                self.ffn_boundary, hidden_states, forward_batch, self.mlp
+            )
+        else:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
+            staged, self._dense_staged = self._dense_staged, None
+            if not sp_active and (
+                staged is not None or self._dense_activation is not None
+            ):
+                from sglang.srt.hardware_backend.npu.glm_dense import run_dense
+
+                hidden_states = run_dense(self, hidden_states, forward_batch, staged)
+                return self.ffn_boundary.finish(hidden_states, forward_batch), topk_indices
 
         if sp_active:
             hidden_states = layernorm_sp.run_replicated_token_rows(
@@ -1896,6 +1955,19 @@ class Glm5NextModel(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+def _refresh_csa_norms(model):
+    if not is_npu() or not isinstance(model, nn.Module):
+        return
+    from sglang.kernels.ops.attention.csa.glm_csa_compressor_tilelang import (
+        refresh_norm_weight,
+    )
+    from sglang.srt.models.glm_csa_attention import GlmCsaCompressor
+
+    for module in model.modules():
+        if isinstance(module, GlmCsaCompressor):
+            refresh_norm_weight(module)
+
+
 class Glm5NextForConditionalGeneration(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
@@ -2198,6 +2270,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
             should_fuse_mega_moe_shared_experts,
         )
 
+        _refresh_csa_norms(self)
+        if is_npu():
+            from sglang.srt.hardware_backend.npu.glm_dense import prepare_dense
+
+            for layer in self.modules():
+                if isinstance(layer, Glm5NextDecoderLayer) and isinstance(
+                    layer.mlp, Glm5NextMLP
+                ):
+                    prepare_dense(layer, _MHC_POST_MULT_VALUE)
         # Build the in-kernel shared FFN copy before ``_prepare_loaded_model``
         # allocates the MegaMoE symmetric buffers: their geometry (and the
         # kernel's C++ checks) must already know ``num_shared_experts``.
@@ -2710,6 +2791,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     )
                     weight_loader(param, loaded_weight)
 
+        _refresh_csa_norms(self)
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
@@ -2734,6 +2816,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         DeepseekV2WeightLoaderMixin.post_load_weights(
             self, is_nextn=is_nextn, weight_names=weight_names
         )
+        _refresh_csa_norms(self)
         # Loaders that skip load_weights (dummy, sharded state, remote instance)
         # call only this.
         if not is_nextn:

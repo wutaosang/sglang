@@ -21,6 +21,7 @@ from sglang.srt.runtime_context import get_buffer
 from sglang.srt.utils.device import is_npu
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import DecodePodRoute
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,9 @@ _SYMM_BUFFER_IDS: dict[tuple, int] = {}
 _SYMM_BUFFER_BASE: dict[int, int] = {}
 # POD workspaces are allocated by handle, so the graph-safe id is looked up here.
 _SYMM_BUFFERS_BY_HANDLE: dict[int, int] = {}
+# NEXTN runs between target forwards on the same EP group. Only the target
+# registers the workspace in _SYMM_BUFFERS and owns its lifetime.
+_STAGE4_ROUTES: dict[torch.distributed.ProcessGroup, DecodePodRoute] = {}
 _NEXT_BUFFER_ID = 0
 # Set when a POD topology already allocated the group's SymmBuffer, so the
 # generic allocator must not create a second one on the same group.
@@ -140,6 +144,18 @@ def get_deepgemm_mte_num_ai_cores() -> int | None:
     return requested
 
 
+def _register_fake_topk(buf_id, buffer, capacity, num_experts, num_topk, group):
+    if not int(os.getenv("ASCEND_FAKE_TOPK", "0")):
+        return
+    # Build the probe once, before capture. Target and draft can have
+    # different expert counts, top-k widths and workspace capacities.
+    ids = torch.arange(num_experts, device="cpu")
+    order = torch.cat((ids[::2], ids[1::2]))
+    start = group.rank() * num_experts // group.size()
+    index = (torch.arange(capacity * num_topk, device="cpu") + start) % num_experts
+    _FAKE_TOPK[buf_id] = order[index].view(capacity, num_topk).to(buffer.topk_idx)
+
+
 def _register_buffer(buffer, capacity, geometry, group) -> int:
     global _NEXT_BUFFER_ID
     buf_id = _NEXT_BUFFER_ID
@@ -156,15 +172,14 @@ def _register_buffer(buffer, capacity, geometry, group) -> int:
             geometry["num_shared_experts"],
         )
     ] = buf_id
-    if int(os.getenv("ASCEND_FAKE_TOPK", "0")):
-        # Build the probe once, before capture. Target and draft can have
-        # different expert counts, top-k widths and workspace capacities.
-        experts, k = geometry["num_experts"], geometry["num_topk"]
-        ids = torch.arange(experts, device="cpu")
-        order = torch.cat((ids[::2], ids[1::2]))
-        start = group.rank() * experts // group.size()
-        index = (torch.arange(capacity * k, device="cpu") + start) % experts
-        _FAKE_TOPK[buf_id] = order[index].view(capacity, k).to(buffer.topk_idx)
+    _register_fake_topk(
+        buf_id,
+        buffer,
+        capacity,
+        geometry["num_experts"],
+        geometry["num_topk"],
+        group,
+    )
     _SYMM_BUFFERS_BY_HANDLE[id(buffer)] = buf_id
     if _SYMM_BUFFER_BASE.get(id(group)) is None:
         _SYMM_BUFFER_BASE[id(group)] = buf_id
@@ -662,7 +677,9 @@ def _deep_gemm_mega_moe_op(
             # NPU top-k output does not fold the routed scaling factor; the normal
             # path applies it after the expert GEMM.
             buffer.topk_weights[:num_tokens].copy_(
-                topk_weights * routed_scaling_factor
+                topk_weights
+                if routed_scaling_factor == 1.0
+                else topk_weights * routed_scaling_factor
             )
         if buf_id in _FAKE_TOPK:
             # Both gate paths use -1 to exclude padding and rejected tokens.
@@ -679,6 +696,23 @@ def _deep_gemm_mega_moe_op(
     # The metadata builder scans [0, num_tokens * topk) and skips -1, so routes
     # left in the buffer beyond num_tokens by a larger previous call are never
     # read; no full-capacity tail clear is needed here.
+
+    if getattr(buffer, "defer_routed_scale", False):
+        buffer.run(
+            y,
+            max(num_tokens, 1),
+            activation_clamp,
+            eplb_row,
+            l1_w,
+            l1_sf,
+            l2_w,
+            l2_sf,
+            shared_l1_w,
+            shared_l1_sf,
+            shared_l2_w,
+            shared_l2_sf,
+        )
+        return
 
     kwargs = {}
     if use_shared:
@@ -772,8 +806,15 @@ def _launch(
             (1, top_k), dtype=torch.float32, device=x.device
         )
 
+    # TileLang declares output[cap, H] even when fewer rows are live.
+    handle = _SYMM_BUFFERS[buf_id]
+    output_rows = (
+        handle.cap
+        if getattr(handle, "defer_routed_scale", False)
+        else max(num_tokens, 1)
+    )
     y = torch.empty(
-        (max(num_tokens, 1), hidden_size),
+        (output_rows, hidden_size),
         dtype=torch.bfloat16,
         device=x.device,
     )
@@ -990,7 +1031,7 @@ def forward_deep_gemm_mega_moe(
     config = experts.moe_runner_config
     num_shared_experts = 0 if not fused_shared else moe.n_shared_experts
     layer = experts
-    if getattr(layer, "_dg_mega_buf_id", None) is None:
+    if pod_route is None and getattr(layer, "_dg_mega_buf_id", None) is None:
         group = get_parallel().moe_ep_group.device_group
         _, buf_id = _get_symm_buffer_by_geometry(
             group,
@@ -1008,9 +1049,7 @@ def forward_deep_gemm_mega_moe(
     topk_in_buffer = False
     if num_tokens > 0:
         # Ascend: prefer the fused mega_gate (gate GEMM + scoring + top-k in one
-        # kernel) when should_use_mega_gate serves this batch (prefill, decode and
-        # target-verify). The batches it does not serve (DRAFT_EXTEND_V2, idle)
-        # fall back to the regular gate + topk.
+        # kernel) for prefill, decode, target verify and NEXTN draft extend.
         mega_gate_output = moe._mega_gate_topk_output(
             hidden_states, forward_batch, input_ids_global, buffer
         )
@@ -1049,6 +1088,15 @@ def forward_deep_gemm_mega_moe(
         else float(moe.routed_scaling_factor)
     )
 
+    if getattr(buffer, "defer_routed_scale", False):
+        # Direct MegaGate writes unscaled weights. Undo any scale already
+        # folded by an out-of-buffer topk before Stage4 applies it in Combine.
+        routed_scaling_factor = (
+            1.0 / float(moe.routed_scaling_factor)
+            if not topk_in_buffer and moe.routed_scaling_factor_fused_in_topk
+            else 1.0
+        )
+
     y = _launch(
         hidden_states,
         topk_ids,
@@ -1076,6 +1124,26 @@ def forward_deep_gemm_mega_moe(
 def _select_pod_route(moe, rows: int, forward_batch):
     if forward_batch is None:
         return None
+    stage4 = getattr(moe.experts, "_stage4_route", None)
+    if stage4 is not None:
+        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        from sglang.srt.layers.moe.mega_gate import _stream_is_capturing
+
+        capturing = get_is_capture_mode() or (
+            not torch.compiler.is_compiling() and _stream_is_capturing()
+        )
+        if stage4.buffer.accepts(
+            rows,
+            forward_batch,
+            get_dp_global_num_tokens(),
+            capturing,
+            draft=moe.is_nextn,
+        ):
+            return stage4
     dispatcher = getattr(moe.experts, "dispatcher", None)
     routes = getattr(dispatcher, "_deepgemm_pod_routes", None)
     if not routes:
@@ -1089,8 +1157,28 @@ def _select_pod_route(moe, rows: int, forward_batch):
     )
 
 
-def allocate_deep_gemm_mega_moe_buffers(model: torch.nn.Module) -> None:
+def allocate_deep_gemm_mega_moe_buffers(
+    model: torch.nn.Module, *, is_draft_worker: bool = False
+) -> None:
     """Allocate the symmetric EP buffers before the KV cache is sized."""
+    requested = envs.SGLANG_NPU_MEGA_MOE_STAGE4.get()
+    if not is_draft_worker and not requested and deep_gemm_decode_enabled():
+        logger.info(
+            "Stage4 disabled env=%r source=%s",
+            os.getenv("SGLANG_NPU_MEGA_MOE_STAGE4"),
+            __file__,
+        )
+    if requested and not is_draft_worker:
+        logger.warning(
+            "Stage4 requested model=%s cap=%s source=%s",
+            type(model).__name__,
+            envs.SGLANG_NPU_STAGE4_CAP.get(),
+            __file__,
+        )
+        if not deep_gemm_unified_enabled():
+            raise ValueError(
+                "Stage4 requires ascend_ops with prefill=deepgemm and decode=deepgemm"
+            )
     if not deep_gemm_decode_enabled():
         return
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -1098,7 +1186,60 @@ def allocate_deep_gemm_mega_moe_buffers(model: torch.nn.Module) -> None:
     from sglang.srt.runtime_context import get_parallel
 
     if not is_npu_arch35():
+        if requested and not is_draft_worker:
+            raise RuntimeError("Stage4 requires Ascend 950 (arch35)")
         return
+
+    if requested:
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import DecodePodRoute
+        from sglang.srt.hardware_backend.npu.moe.stage4 import (
+            Stage4Buffer,
+            bind_draft_route,
+            stage4_layers,
+        )
+
+        modules = stage4_layers(model, DeepseekV2MoE, draft=is_draft_worker)
+        ep = get_parallel().moe_ep_group.device_group
+        if is_draft_worker:
+            route = _STAGE4_ROUTES.get(ep)
+            if route is None or not deep_gemm_unified_enabled():
+                if modules:
+                    logger.warning(
+                        "Stage4 draft fallback: no matching target EP route or backend"
+                    )
+            else:
+                bind_draft_route(route, modules, _activation_clamp_of)
+        elif modules and getattr(modules[0].experts, "_stage4_route", None) is None:
+            if not all(is_deep_gemm_mega_moe_experts_ready(m.experts) for m in modules):
+                raise ValueError(
+                    "Stage4 requires MXFP4 routed weights on every target layer"
+                )
+            stage = Stage4Buffer(
+                ep,
+                modules,
+                _activation_clamp_of,
+                envs.SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY.get(),
+                envs.SGLANG_NPU_STAGE4_CAP.get(),
+                envs.SGLANG_NPU_STAGE4_DISPATCH_EXPERTS.get(),
+            )
+            # Register only an opaque launch id. The regular geometry cache
+            # still owns prefill and out-of-cap fallback buffers.
+            global _NEXT_BUFFER_ID
+            stage_id = _NEXT_BUFFER_ID
+            _NEXT_BUFFER_ID += 1
+            _SYMM_BUFFERS[stage_id] = stage
+            _register_fake_topk(
+                stage_id,
+                stage,
+                stage.cap,
+                stage.opts["num_experts"],
+                stage.opts["num_topk"],
+                ep,
+            )
+            route = DecodePodRoute(stage, stage_id, "stage4", False)
+            _STAGE4_ROUTES[ep] = route
+            for module in modules:
+                module.experts._stage4_route = route
 
     # A POD topology owns the buffer: a second SymmBuffer on the same group
     # breaks the provider's peermem base lookup. A topology that fell back to
@@ -1152,6 +1293,7 @@ def destroy_deep_gemm_mega_moe_buffers() -> None:
         torch.npu.synchronize()
     for buffer in _SYMM_BUFFERS.values():
         buffer.destroy()
+    _STAGE4_ROUTES.clear()
     _SYMM_BUFFERS.clear()
     _FAKE_TOPK.clear()
     _SYMM_BUFFER_IDS.clear()

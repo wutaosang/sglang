@@ -1,5 +1,6 @@
 """BF16 and MXFP8 compressor decode for Ascend 950DT 9582. Build and invoke with build_kernel()."""
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -302,6 +303,7 @@ def build_kernel(
     weight_dtype=0,
     quant_mode=0,
     want_raw=None,
+    fuse_weights=False,
 ):
     """Set max_q_len=q and T=B*q to specialize a fixed Decode/MTP length from 1 to 8."""
     if weight_dtype not in (0, 1) or quant_mode not in (0, 1):
@@ -332,7 +334,7 @@ def build_kernel(
         return batch in (1, 2, 4, 8, 16, 32) and 1 <= bound <= MAX_FIXED_Q
 
     @lru_cache(maxsize=16)
-    def schedule(batch, total, width, dest_width, bound, online, ring_rows, has_ape, has_used, norm_fp32):
+    def schedule(batch, total, width, dest_width, bound, online, ring_rows, has_ape, has_used, norm_fp32, fuse_weights):
         norm_dtype = F32 if norm_fp32 else BF16
         # Each segment is at most bound. Equality proves fixed strides without reading Cu.
         uniform = bound <= MAX_FIXED_Q and total == batch * bound
@@ -421,7 +423,9 @@ def build_kernel(
         split_m = bf16_fixed and ((batch == 32 and tile_q >= 5) or large_q6)
         n_groups = 4 if split_m else 8
         n_col = 4 * dim // n_groups
-        resident_x = not wide and not mx and m_rows <= 64
+        # In the B16/Q6 indexer each Cube reuses its 96 x 1792 K slice
+        # for the auxiliary per-head weights. Keep the original K traversal.
+        resident_x = fuse_weights or (not wide and not mx and m_rows <= 64)
         # Linear gathers use the original 8 N groups. A split-M grid needs
         # the 4-group view with twice as many columns per group.
         linear_work = bf16_fixed and tile_q >= 7 and not split_m
@@ -432,7 +436,7 @@ def build_kernel(
             tile_rows = 256 if tiled_x else 192
         elif split_m:
             tile_rows = m_rows // 2
-        k_l1 = 448 if resident_x else 128
+        k_l1 = 448 if resident_x and not fuse_weights else 128
         # The 192-row panels use K=256. At M=256, halve K to fit in L1.
         # Both schedules still accumulate in the same 128-column order.
         mx_tile_k = 256 if m_rows <= 256 or (mx_stream and not tiled_x) else 128
@@ -440,6 +444,10 @@ def build_kernel(
         bf_stages = 3 if bf_stream else 2
         l0_k = k_l1 // 2
         k_slice = hidden // 4
+        if fuse_weights and (
+            k_slice % l0_k or 2 * (tile_rows + 96) * l0_k * 2 > 64 * 1024
+        ):
+            raise ValueError("D128 head projection requires aligned K and <=64 KiB L0A")
         k_iters = k_slice // k_l1
         panels = total // tile_rows
         k_tiles = k_slice // mx_tile_k
@@ -1520,6 +1528,41 @@ def build_kernel(
                                 write_paired_bf(rows, bias, value, gamma, out, encoded, Cache, Dest[b, role], close)
 
         @T.macro
+        def project_heads(x_l1, HeadW, Partial, group, k_id, k0):
+            # Groups 0..3 own 16 heads each. Four K shards contribute
+            # independently before the compressor's existing FIX barrier.
+            # Match the compressor's K=64 L0 panels. Budget both ping-pong
+            # pairs even when TileLang doesn't reuse the preceding bf16_panel
+            # allocation: 2 * (96*64 + 96*64) * 2 B = 48 KiB in L0A.
+            panel = T.alloc_l1((16, l0_k), BF16)
+            a = T.alloc_l0a((96, l0_k), BF16)
+            b = T.alloc_l0b((16, l0_k), BF16)
+            dot = T.alloc_l0c((96, 16), F32)
+            T.annotate_buffer_versions({panel: 2, a: 2, b: 2})
+            offset = group * 16
+            for j in T.Pipelined(k_slice // l0_k, num_stages=2):
+                k = j * l0_k
+                T.copy(HeadW[offset : offset + 16, k0 + k : k0 + k + l0_k], panel)
+                T.copy(x_l1[:, k : k + l0_k], a)
+                T.copy(panel, b)
+                T.gemm(a, b, dot, transpose_B=True, clear_accum=(j == 0))
+            T.copy(dot, Partial[k_id, :, offset : offset + 16])
+
+        @T.macro
+        def reduce_heads(Partial, Heads, shard):
+            parts = T.alloc_shared((4, 3, 64), F32)
+            heads = T.alloc_shared((3, 64), BF16)
+            T.copy(Partial[:, shard * 3 : shard * 3 + 3, :], parts)
+            with T.SimdVF():
+                mask = S.pset(32, "PAT_ALL")
+                for r in T.unroll(3):
+                    left = S.vadd(S.vld(parts[0, r, 0]), S.vld(parts[1, r, 0]), mask)
+                    right = S.vadd(S.vld(parts[2, r, 0]), S.vld(parts[3, r, 0]), mask)
+                    value = S.vadd(left, right, mask)
+                    S.vsts(heads[r, 0], S.vcvt(value, BF16, mask), mask, "PK_B32")
+            T.copy(heads, Heads[shard * 3 : shard * 3 + 3, :])
+
+        @T.macro
         def run_generic(
             X,
             SX,
@@ -1557,6 +1600,8 @@ def build_kernel(
                 T.assume_no_conflict(Work)
                 T.assume_no_conflict(XQ)
                 T.assume_no_conflict(XS)
+                if fuse_weights:
+                    T.assume_no_conflict(SWK)
                 if online:
                     if fast_cube:
                         # The contiguous NZ layout also permits full K tiles to be read separately.
@@ -1963,6 +2008,10 @@ def build_kernel(
                         )
                     if resident_x:
                         bf16_panel(X, Wkv, Wgate, Work, x_l1, w_l1, x_l0, w_l0, acc, n_grp, k_id, k0, col, 0)
+                        if fuse_weights and n_grp < 4:
+                            # Narrow BF16 has no MX scale operands. The fused
+                            # signature binds SX/SWK/SWG to W/partials/result.
+                            project_heads(x_l1, SX, SWK, n_grp, k_id, k0)
                     else:
                         # Keep the streamed panels in their own loop so history DMA can precede the wait.
                         for mi in T.serial(m_rows // (2 * tile_rows) if split_m else m_rows // tile_rows):
@@ -2025,6 +2074,8 @@ def build_kernel(
                         with T.PerCoreTask():
                             T.copy(Gamma, gamma)
                             T.ascend_cross_core_wait_flag(4, "PIPE_MTE2", 9)
+                    if fuse_weights:
+                        reduce_heads(SWK, SWG, shard)
                     for request_group in T.serial(batch // 64 if large_q6 else (batch + 31) // 32):
                         if large_q6:
                             # Live state slots and nonnegative destinations are disjoint
@@ -2509,6 +2560,31 @@ def build_kernel(
                     Window,
                     Idx,
                 )
+        elif fuse_weights:
+
+            @T.prim_func
+            def compressor_decode(
+                X: T.Tensor((96, hidden), BF16),
+                Wkv: T.Tensor((256, hidden), BF16),
+                Wgate: T.Tensor((256, hidden), BF16),
+                Gamma: T.Tensor((128,), norm_dtype),
+                Bias: T.Tensor((2, 256), F32),
+                Cu: T.Tensor((17,), I32),
+                Starts: T.Tensor((16,), I32),
+                Used: T.Tensor((16,), I32),
+                Ids: T.Tensor((16,), I32),
+                Dest: T.Tensor((16, dest_width), I32),
+                Ring: T.Tensor((slots, ring_rows, 512), F32),
+                Cache: T.Tensor((cache_rows, 132), cache_type),
+                Work: T.Tensor((8, 4, 96, 64), F32),
+                HeadW: T.Tensor((64, hidden), BF16),
+                Partial: T.Tensor((4, 96, 64), F32),
+                Heads: T.Tensor((96, 64), BF16),
+            ):
+                run_generic(
+                    X, HeadW, Partial, Heads, Cu, Cu, Wkv, Wgate, Gamma, Bias,
+                    Cu, Starts, Used, Ids, Dest, Ring, Cache, Work, Cache, Ids,
+                )
         else:
 
             @T.prim_func
@@ -2553,6 +2629,22 @@ def build_kernel(
         with tvm.target.Target("ascend") as target:
             return tilelang.compile(compressor_decode, target=target, execution_backend="cython")
 
+    @lru_cache(maxsize=16)
+    def resolve_schedule(*args):
+        # Only retry compilation. Never run a second compressor after a
+        # launch, which would advance the same live ring twice.
+        if fuse_weights:
+            try:
+                op = schedule(*args, True)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "CSA D128 fused weights build failed, using separate GEMM: %s", exc
+                )
+            else:
+                logging.getLogger(__name__).info("CSA D128 fused weights enabled")
+                return op, True
+        return schedule(*args, False), False
+
     def launch(
         x,
         cu_seqlens,
@@ -2574,6 +2666,8 @@ def build_kernel(
         kv_raw=None,
         kv_fun_ring_cache=None,
         raw_idx=None,
+        head_weight=None,
+        head_out=None,
     ):
         def check_tensor(tensor, shape, dtype):
             if (
@@ -2653,13 +2747,19 @@ def build_kernel(
                 raise ValueError("raw ring width must be positive")
         if not t:
             return
+        head_args = ()
+        if fuse_weights:
+            if wide or mx or not packed or (b, t, bound) != (16, 96, 6):
+                raise ValueError("Fused CSA heads require packed BF16 D128 B16 Q6")
+            check_tensor(head_weight, (64, hidden), torch.bfloat16)
+            check_tensor(head_out, (96, 64), torch.bfloat16)
         pairs = wide and online and packed and t == b * bound and use_mx_pairs(b, bound)
         work = torch.empty(
             (8, 2 if pairs else 4, (t + 15) // 16 * 16, dim // 2),
             device=x.device,
             dtype=torch.float32,
         )
-        fn = schedule(
+        fn, fused = resolve_schedule(
             b,
             t,
             width,
@@ -2671,6 +2771,10 @@ def build_kernel(
             seqused is not None,
             norm_fp32,
         )
+        if fused:
+            head_args = (head_weight, x.new_empty((4, 96, 64), dtype=torch.float32), head_out)
+        elif fuse_weights:
+            torch.mm(x, head_weight.T, out=head_out)
         scale_args = ()
         if mx:
             # One or two unused rows at the end keep both scratch views integral.
@@ -2700,7 +2804,7 @@ def build_kernel(
             state_cache,
             comp_cache.view(cache_rows, stride),
             work,
-            *((kv_fun_ring_cache, raw_idx) if wide else ()),
+            *((kv_fun_ring_cache, raw_idx) if wide else head_args),
         )
 
     return launch

@@ -215,3 +215,127 @@ def div_stride_to_int32(
         BLOCK=block,
     )
     return out
+
+
+@triton.jit
+def _csa_decode_tables(
+    src,
+    reqs,
+    slots,
+    blocks,
+    blocks_q,
+    pages,
+    pages_q,
+    src_stride,
+    src_rows,
+    src_width,
+    width,
+    page_width,
+    block_tiles,
+    RATIO_LOG: tl.constexpr,
+    PAGE_LOG: tl.constexpr,
+    DN: tl.constexpr,
+    TILE: tl.constexpr,
+    SHARED_PAGES: tl.constexpr,
+):
+    b = tl.program_id(0)
+    pid = tl.program_id(1)
+    row = tl.load(reqs + b).to(tl.int64)
+    row = tl.where(row < 0, row + src_rows, row)
+    # The narrow indexer table samples only the first block of each page.
+    # Re-read those slots to avoid a global barrier between the two grids.
+    if SHARED_PAGES:
+        # Compile out all block stores: shared SFA has no slots buffer.
+        is_page: tl.constexpr = True
+        tile = pid
+    else:
+        is_page = pid >= block_tiles
+        tile = tl.where(is_page, pid - block_tiles, pid)
+    j = tile * TILE + tl.arange(0, TILE)
+    mask = j < tl.where(is_page, page_width, width)
+    block = tl.where(is_page, j << PAGE_LOG, j)
+    col = tl.minimum(((block + 1) << RATIO_LOG) - 1, src_width - 1)
+    val = tl.load(src + row * src_stride + col, mask=mask, other=0).to(tl.int64)
+    # Signed arithmetic shifts also floor negative padding sentinels.
+    bid = val >> RATIO_LOG
+    if is_page:
+        page = (bid >> PAGE_LOG).to(tl.int32)
+        tl.store(pages + b * page_width + j, page, mask=mask)
+        if DN > 1:
+            for q in tl.static_range(DN):
+                tl.store(pages_q + (b * DN + q) * page_width + j, page, mask=mask)
+    else:
+        tl.store(slots + b * width + j, val, mask=mask)
+        tl.store(blocks + b * width + j, bid.to(tl.int32), mask=mask)
+        if DN > 1:
+            for q in tl.static_range(DN):
+                tl.store(
+                    blocks_q + (b * DN + q) * width + j, bid.to(tl.int32), mask=mask
+                )
+
+
+def try_decode_tables(
+    meta, src, ratio, page_size, *, reqs=None, shared_pages=False, request_only=False
+):
+    """Build non-DCP tables in place, emitting only page ids for shared SFA."""
+    bs, dn, width = meta.bs, meta.dn, meta.max_nblk
+    if (
+        not 1 <= dn <= 16
+        or width <= 0
+        or src.stride(1) != 1
+        or min(ratio, page_size) <= 0
+        or ratio & (ratio - 1)
+        or page_size & (page_size - 1)
+        or ratio != meta.ratio
+    ):
+        return False
+    # With shared P128 pages, both score and SFA use [B,P] + row_request.
+    # Specialize the store loop away without changing the actual query count.
+    if request_only and shared_pages:
+        dn = 1
+    npages = triton.cdiv(width, page_size)
+
+    def alloc(old, rows, cols, dtype=torch.int32):
+        if old is None or old.shape != (rows, cols):
+            return torch.empty((rows, cols), dtype=dtype, device=src.device)
+        return old
+
+    meta.block_table = alloc(meta.block_table, bs, npages)
+    meta.block_table_q = (
+        meta.block_table if dn == 1 else alloc(meta.block_table_q, bs * dn, npages)
+    )
+    tile = 2048
+    if shared_pages:
+        meta.csa_block_table = meta.block_table
+        meta.csa_block_table_q = meta.block_table_q
+        block_tiles = 0
+    else:
+        meta.comp_slots = alloc(meta.comp_slots, bs, width, torch.int64)
+        meta.csa_block_table = alloc(meta.csa_block_table, bs, width)
+        meta.csa_block_table_q = (
+            meta.csa_block_table
+            if dn == 1
+            else alloc(meta.csa_block_table_q, bs * dn, width)
+        )
+        block_tiles = triton.cdiv(width, tile)
+    _csa_decode_tables[(bs, block_tiles + triton.cdiv(npages, tile))](
+        src,
+        meta.reqs if reqs is None else reqs,
+        meta.comp_slots,
+        meta.csa_block_table,
+        meta.csa_block_table_q,
+        meta.block_table,
+        meta.block_table_q,
+        src.stride(0),
+        src.shape[0],
+        src.shape[1],
+        width,
+        npages,
+        block_tiles,
+        ratio.bit_length() - 1,
+        page_size.bit_length() - 1,
+        dn,
+        tile,
+        shared_pages,
+    )
+    return True

@@ -906,7 +906,9 @@ class ModelRunner:
                 )
 
                 prepare_decode_pod(self.model, self.device, pod_topology)
-        allocate_deep_gemm_mega_moe_buffers(self.model)
+        allocate_deep_gemm_mega_moe_buffers(
+            self.model, is_draft_worker=self.is_draft_worker
+        )
         if _is_npu and not self.is_draft_worker and get_parallel().kda_tp_size > 1:
             from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
                 prepare_kda_tp_weights,

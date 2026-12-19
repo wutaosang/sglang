@@ -951,7 +951,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # permute. The parent and score-index tensors are already fixed.
         is_csa = self._draft_is_csa_model()
         kda_csa = is_csa and get_parallel().kda_tp_size > 1
-        direct_chain = topk1_chain_fits and kda_csa
+        # Non-KDA Ascend CSA also has one proposal per request. Bypass
+        # repeat_interleave, the singleton tree topk and hidden-state gathers.
+        direct_chain = topk1_chain_fits and (kda_csa or (_is_npu and is_csa))
         plan_csa = is_csa and (not kda_csa or get_is_capture_mode())
 
         # A megakernel's top-1 fold, on a greedy chain without logprobs.

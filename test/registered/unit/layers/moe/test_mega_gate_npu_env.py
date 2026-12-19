@@ -53,19 +53,36 @@ class TestNpuMegaGateSwitch(CustomTestCase):
     def test_registered_and_off_by_default(self):
         self.assertIs(self.field.get(), False)
 
-    def test_switch_decides_for_prefill_decode_and_target_verify(self):
-        # target_verify is served through is_extend(), see should_use_mega_gate().
-        for mode in ("extend", "mixed", "decode", "target_verify"):
+    def test_switch_decides_for_routed_modes(self):
+        for mode in ("extend", "mixed", "decode", "target_verify", "draft_extend_v2"):
             self.assertFalse(self.use_mega_gate(False, mode=mode), mode)
             self.assertTrue(self.use_mega_gate(True, mode=mode), mode)
 
     def test_empty_batch_keeps_the_regular_router(self):
         self.assertFalse(self.use_mega_gate(True, rows=0))
 
-    def test_draft_extend_and_idle_keep_the_regular_router_whatever_the_switch(self):
-        # Not an error that the gate does not serve the MoE: these batches never ask for it.
+    def test_unsupported_draft_and_idle_keep_the_regular_router(self):
         for mode in ("draft_extend_v2", "idle"):
             self.assertFalse(self.use_mega_gate(True, mode=mode, supported=False))
+
+    def test_draft_extend_masks_rejected_and_padded_rows(self):
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            batch_size=3,
+            input_ids=torch.arange(12),
+            req_pool_indices=torch.tensor([1, 0, 3]),
+            spec_info=types.SimpleNamespace(num_accept_tokens=torch.tensor([2, 4, 3])),
+        )
+        with mock.patch.object(mega_gate, "_is_npu", True):
+            valid, _ = mega_gate._gate_row_masks(
+                None, 12, torch.tensor([10]), None, torch.device("cpu"), batch
+            )
+            self.assertEqual(valid.nonzero().flatten().tolist(), [0, 1, 8, 9])
+            batch.kda_valid_rows = torch.ones(12, dtype=torch.bool)
+            owner, _ = mega_gate._gate_row_masks(
+                None, 12, None, None, torch.device("cpu"), batch
+            )
+            self.assertIs(owner, batch.kda_valid_rows)
 
     def test_on_for_an_unserved_moe_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "SGLANG_NPU_ENABLE_MEGA_GATE"):

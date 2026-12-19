@@ -835,6 +835,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # NEXTN preplans the page table once before the proposal loop. Its
     # per-step dataclasses.replace views must retain that same metadata.
     glm_csa_metadata: Optional[GlmCsaMetadata] = None
+    glm_csa_all_ids: Optional[tuple[GlmCsaMetadata, torch.Tensor]] = None
 
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.

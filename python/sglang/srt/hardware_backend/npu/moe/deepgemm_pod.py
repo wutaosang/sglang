@@ -12,7 +12,7 @@ from sglang.srt.layers.dp_attention import get_uniform_dp_token_rows
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-PodBackend = Literal["v0", "v5"]
+PodBackend = Literal["v0", "v5", "stage4"]
 logger = logging.getLogger(__name__)
 
 

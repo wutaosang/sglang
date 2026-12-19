@@ -253,13 +253,18 @@ class FusedWaWoProj:
         return self._args
 
     # -- forward -----------------------------------------------------------
-    def project(self, out: torch.Tensor) -> torch.Tensor | None:
+    def project(self, out: torch.Tensor, ghost=None) -> torch.Tensor | None:
         """Project a flat or grouped BF16 attention output to [T, H]."""
         args = self.prepare()
         if args is None or out.device != args["wv_weight"].device:
             return None
         t = out.size(0)
-        api = _api_for_tokens(*args["api"], t)
+        if ghost is not None:
+            if args["api"][1] is None or t != 96 or not _masked_mid_available():
+                return None
+            api = args["api"][0]
+        else:
+            api = _api_for_tokens(*args["api"], t)
         if api is None:
             return None
         x3d = out.reshape(t, self.attn.n_local_groups, _K_TILE).contiguous()
@@ -267,25 +272,49 @@ class FusedWaWoProj:
         # allocation lands in the graph's private memory pool, so the captured
         # address is owned by the graph and never reused by a later eager call.
         y = torch.empty((t, args["hidden"]), dtype=torch.bfloat16, device=x3d.device)
-        api(x=x3d, wv_weight=args["wv_weight"], o_weight=args["o_weight"], y=y)
+        kwargs = {} if ghost is None else {"ghost": ghost}
+        api(x=x3d, wv_weight=args["wv_weight"], o_weight=args["o_weight"], y=y, **kwargs)
         return y
 
 
-def use_fused_output_proj(attn, out: torch.Tensor) -> torch.Tensor | None:
+@lru_cache(maxsize=1)
+def _masked_mid_available():
+    # Compile and verify the pointer layout before launching anything.
+    try:
+        from sglang.kernels.ops.attention.csa.wv_o_proj import _fused_splitk_mid
+
+        _fused_splitk_mid(96, True)
+    except Exception as exc:
+        logger.warning("CSA fused ghost mask unavailable, keeping masked_fill_: %s", exc)
+        return False
+    logger.info("CSA fused ghost mask enabled for TileLang wo_a -> wo_b T=96")
+    return True
+
+
+def use_fused_output_proj(attn, out: torch.Tensor, *, ghost=None) -> torch.Tensor | None:
     """Entry point used from ``GlmCsaAttention.forward``.
 
     ``out`` is the raw backend output shaped [T, n_local_heads, head_dim] or
     [T, G, D] (bf16).  Returns the projected [T, hidden] tensor, or ``None``
     when the fused path does not apply (caller keeps the eager chain).
     """
-    if out.device.type != "npu" or out.dtype != torch.bfloat16 or not out.numel():
-        return None
-    if (
-        out.ndim not in (2, 3)
-        or out.numel() != out.size(0) * attn.n_local_groups * attn.per_group_dim
-    ):
-        return None
-    holder = getattr(attn, "_fused_wa_wo", None)
-    if holder is None or holder.attn is not attn:
-        holder = attn._fused_wa_wo = FusedWaWoProj(attn)
-    return holder.project(out)
+    eligible = (
+        out.device.type == "npu"
+        and out.dtype == torch.bfloat16
+        and out.numel() > 0
+        and out.ndim in (2, 3)
+        and out.numel() == out.size(0) * attn.n_local_groups * attn.per_group_dim
+    )
+    if eligible:
+        holder = getattr(attn, "_fused_wa_wo", None)
+        if holder is None or holder.attn is not attn:
+            holder = attn._fused_wa_wo = FusedWaWoProj(attn)
+        if ghost is not None:
+            projected = holder.project(out, ghost)
+            if projected is not None:
+                return projected
+    # Includes standalone, DeepGEMM, disabled fusion and build failures. The
+    # caller may immediately consume out with an unfused, row-wise projection.
+    if ghost is not None:
+        out.masked_fill_(ghost.unsqueeze(-1), 0)
+    return holder.project(out) if eligible else None

@@ -269,6 +269,7 @@ def compressed_block_topk_mxfp8(
     row_request: torch.Tensor,
     visible: torch.Tensor,
     topk: int,
+    safe_end: Optional[torch.Tensor] = None,
     weight_scale: Optional[float] = None,
     logits_out: Optional[torch.Tensor] = None,
     mode: str = "auto",
@@ -371,10 +372,14 @@ def compressed_block_topk_mxfp8(
         topk,
         # Ascend deep_select cannot capture an all-zero end vector. Its
         # single dummy column is hidden again below, before SFA reads ids.
-        end=visible.clamp_min(1),
+        end=visible.clamp_min(1) if safe_end is None else safe_end,
         indices_type=torch.int32,
         idx_oob_fill_value=-1,
         return_value=False,
     )
+    if safe_end is not None:
+        from .glm_csa_graph_ops import clean_topk_
+
+        return clean_topk_(idx, visible)
     return idx.masked_fill_(idx >= visible[:, None], -1).contiguous()
 

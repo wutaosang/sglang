@@ -477,8 +477,44 @@ class GlmCsaIndexer(nn.Module):
         valid = (comp_id[None, :] + 1) * ratio <= (positions[:, None] + 1)
         return scores.masked_fill(~valid, float("-inf"))
 
+    def _project_q_mxfp8(self, x, qr, fuse_q):
+        if fuse_q and type(self.wq_b) is ReplicatedLinear and self.wq_b.bias is None:
+            from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+            from sglang.kernels.ops.gemm.npu_deep_gemm import can_use_npu_bf16_gemm
+
+            weight = self.wq_b.weight
+            if (
+                self.n_heads == 64
+                and self.head_dim == 128
+                and qr.shape == (96, self.q_lora_rank)
+                and weight.shape == (8192, self.q_lora_rank)
+                and self.q_lora_rank % 128 == 0
+                and qr.is_contiguous()
+                and can_use_npu_bf16_gemm(qr, weight)
+                and glm_csa_graph_ops.is_nd(qr, weight)
+            ):
+                project = glm_csa_graph_ops.tilelang_index_q_kernel(self.q_lora_rank)
+                if project is not None:
+                    # Never retry a failed device launch on another backend.
+                    result = project(qr, weight)
+                    print_info_once(
+                        f"CSA Indexer Wq_b MXFP8 impl=tilelang T=96 K={self.q_lora_rank}"
+                    )
+                    return result
+
+                from triton.compiler.errors import CompilationError
+
+                try:
+                    result = glm_csa_graph_ops.project_q_mx(qr, weight)
+                    print_info_once("CSA fused Indexer Wq_b MXFP8 enabled impl=triton")
+                    return result
+                except CompilationError as exc:
+                    print_info_once(f"CSA Indexer Q fusion unavailable: {exc}")
+        q, _ = self._project_indexer_linear(self.wq_b, qr)
+        return self._quantize_q(q.view(x.shape[0], self.n_heads, self.head_dim), x)
+
     def _projections_mxfp8(
-        self, x: torch.Tensor, qr: torch.Tensor
+        self, x: torch.Tensor, qr: torch.Tensor, fuse_q=False
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
         """Query, MX row-major scales and weights for the ``mxfp8_mqa`` score.
 
@@ -500,12 +536,16 @@ class GlmCsaIndexer(nn.Module):
             ``dn2nz``); ``weights`` is ``[T, n_heads]`` bf16;
             ``weight_scale`` is the host FP32 ``softmax_scale * n_heads**-0.5``.
         """
-        q, _ = self._project_indexer_linear(self.wq_b, qr)
-        q = q.view(x.shape[0], self.n_heads, self.head_dim)
+        if fuse_q:
+            q_fp8, q_scale = self._project_q_mxfp8(x, qr, True)
+        else:
+            q, _ = self._project_indexer_linear(self.wq_b, qr)
+            q = q.view(x.shape[0], self.n_heads, self.head_dim)
         weights, _ = self._project_indexer_linear(self.weights_proj, x)
         weight_scale = self.softmax_scale * self.n_heads**-0.5
         weights = weights.to(torch.bfloat16)
-        q_fp8, q_scale = self._quantize_q(q, x)
+        if not fuse_q:
+            q_fp8, q_scale = self._quantize_q(q, x)
         return q_fp8, q_scale, weights, weight_scale
 
     def _quantize_q(
@@ -544,6 +584,7 @@ class GlmCsaIndexer(nn.Module):
             qr: torch.Tensor,
             visible: torch.Tensor,
             num_block_wide: int,
+        fuse_q=False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
         cur = torch.npu.current_stream()
         side = _indexer_side_stream()
@@ -554,9 +595,7 @@ class GlmCsaIndexer(nn.Module):
             if num_block_wide > 0:
                 visible = visible.clamp(max=num_block_wide)
 
-        q, _ = self._project_indexer_linear(self.wq_b, qr)
-        q = q.view(x.shape[0], self.n_heads, self.head_dim)
-        q_fp8, q_scale = self._quantize_q(q, x)
+        q_fp8, q_scale = self._project_q_mxfp8(x, qr, fuse_q)
         weight_scale = self.softmax_scale * self.n_heads ** -0.5
         cur.wait_stream(side)
         return q_fp8, q_scale, weights, visible, weight_scale
@@ -882,6 +921,11 @@ class GlmCsaIndexer(nn.Module):
         visible: Optional[torch.Tensor] = None,
         logits_out: Optional[torch.Tensor] = None,
         mode: str = "auto",
+        *,
+        safe_end: Optional[torch.Tensor] = None,
+        fuse_q: bool = False,
+        stream_topk: bool = False,
+        projected_weights: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Fused ranking through ``mxfp8_mqa`` (v4 single-kernel scorer).
 
@@ -929,7 +973,13 @@ class GlmCsaIndexer(nn.Module):
         # ``clamp`` (out-of-place) is used, not ``clamp_``: ``visible`` may be a
         # shared ``meta.indexer_key_lens`` view the caller reuses (clamping it in
         # place would corrupt the bf16 indexer path that shares the buffer).
-        if (
+        if projected_weights is not None:
+            if safe_end is None and num_blocks_wide > 0:
+                visible = visible.clamp(max=num_blocks_wide)
+            q_fp8, q_scale = self._project_q_mxfp8(x, qr, fuse_q)
+            weights = projected_weights
+            weight_scale = self.softmax_scale * self.n_heads**-0.5
+        elif (
             envs.SGLANG_GLM_CSA_INDEXER_DUAL_STREAM.get()
             and _is_npu_stream_capturing()
         ):
@@ -939,12 +989,29 @@ class GlmCsaIndexer(nn.Module):
                 weights,
                 visible,
                 weight_scale,
-            ) = self._projections_mxfp8_dual(x, qr, visible, num_blocks_wide)
+            ) = self._projections_mxfp8_dual(
+                x, qr, visible, num_blocks_wide if safe_end is None else 0, fuse_q
+            )
         else:
-            if num_blocks_wide > 0:
+            if safe_end is None and num_blocks_wide > 0:
                 visible = visible.clamp(max=num_blocks_wide)
-            q_fp8, q_scale, weights, weight_scale = self._projections_mxfp8(x, qr)
+            q_fp8, q_scale, weights, weight_scale = self._projections_mxfp8(x, qr, fuse_q)
         topk = min(self.index_topk, num_blocks_wide)
+        if stream_topk and all(
+            t.is_contiguous() for t in (q_fp8, q_scale, weights, row_request, visible)
+        ):
+            from sglang.kernels.ops.attention.csa.glm_csa_graph_ops import score_select
+            from triton.compiler.errors import CompilationError
+
+            try:
+                indices = score_select(
+                    q_fp8, q_scale.view(torch.uint8), weights, fused_cache,
+                    block_table, row_request, visible, weight_scale, topk,
+                )
+                print_info_once("CSA streaming MQA TopK enabled")
+                return indices
+            except CompilationError as exc:
+                print_info_once(f"CSA streaming TopK unavailable: {exc}")
         # v4: ``score_paged``/``deep_select.topk`` read the preallocated
         # continuous buffer zero-copy.  When the caller does not hand one over
         # (eager path without a capture-fixed scratch), allocate exactly the
@@ -964,14 +1031,14 @@ class GlmCsaIndexer(nn.Module):
             block_table=block_table,
             row_request=row_request.to(torch.int32),
             visible=visible.to(torch.int32),
+            safe_end=safe_end,
             topk=topk,
             weight_scale=weight_scale,
             logits_out=logits_out,
             mode=mode,
         )
-        # ``deep_select.topk`` already drops columns past ``visible`` and fills
-        # empty lanes with -1, so no post-mask is needed; only pad the lane count
-        # up to ``index_topk`` when the page span was narrower.
+        # compressed_block_topk_mxfp8 already hides the dummy column.
+        # Pad to ``index_topk`` only when the page span was narrower.
         return self._pad_topk(topk_idx, self.index_topk)
 
     def forward_indexer_opentile(
@@ -1338,9 +1405,17 @@ class GlmCsaAttention(nn.Module):
         # CSA attention backend. Returns [T, n_local_heads, head_dim].
         from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
 
-        out = GlmCsaAttnBackend.forward(
-            self, q, x, q_lora, positions, forward_batch, pool
+        from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+
+        result = GlmCsaAttnBackend.forward(
+            self, q, x, q_lora, positions, forward_batch, pool,
+            defer_ghost=(
+                x.shape[0] == 96
+                and forward_batch.forward_mode.is_target_verify()
+                and glm_csa_graph_ops.enabled("FUSE_WO_GHOST")
+            ),
         )
+        out, ghost = result if isinstance(result, tuple) else (result, None)
         _attn_pre = out
 
         # Output projection (shared by the graph and eager paths).
@@ -1350,7 +1425,7 @@ class GlmCsaAttention(nn.Module):
         # build, sharded groups, non-mxfp8 wo_b), keeping the eager chain.
         from sglang.srt.models.glm_csa_fused_wv_o_proj import use_fused_output_proj
 
-        fused = use_fused_output_proj(self, out)
+        fused = use_fused_output_proj(self, out, ghost=ghost)
         if fused is not None:
             return fused
 

@@ -1819,6 +1819,10 @@ class Envs:
     # Ascend: route the prefill, decode and target-verify batches through DeepGEMM-Ascend's
     # fused gate (the GLM model types) instead of the regular router. Off while it is developed.
     SGLANG_NPU_ENABLE_MEGA_GATE = EnvBool(False)
+    # GLM target decode/verify only. Capacity counts rows, including padding.
+    SGLANG_NPU_MEGA_MOE_STAGE4 = EnvBool(False)
+    SGLANG_NPU_STAGE4_CAP = EnvInt(96)
+    SGLANG_NPU_STAGE4_DISPATCH_EXPERTS = EnvInt(2)
     # Ascend: opt-in POD/URMA Combine for Decode. The JSON carries the EP rank
     # topology and the per-EP row-count policy; see
     # 3rdparty/ascend/deepgemm/README.md. Unset keeps the MTE Combine.

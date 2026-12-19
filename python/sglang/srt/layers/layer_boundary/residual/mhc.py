@@ -54,6 +54,8 @@ class MHCState:
     is_last_layer: bool = False
     h_res: Optional[torch.Tensor] = None
     h_post: Optional[torch.Tensor] = None
+    # Optional terminal write-back that returns the contracted rows directly.
+    hc_post_contract: Optional[Callable] = None
 
     @staticmethod
     def _resolve_out_norm(out_norm):
@@ -191,6 +193,7 @@ class _AttnReadout:
         if (
             self.state.hc_attn_post_pre is not None
             and isinstance(update, _FfnUpdate)
+            and update.state.h_res is None  # the fused post assumes an identity residual
             and update.state.h_post is not None
             and hidden_states.shape[0] != 0
             and not kwargs.get("quant_format")
@@ -291,6 +294,13 @@ class _FfnUpdate:
         self.outlives_layer = state.defer_ffn_post
 
     def update(self, hidden_states, residual):
+        if self.state.is_last_layer and self.state.hc_post_contract is not None:
+            out = self.state.hc_post_contract(
+                hidden_states, residual, self.state.h_res, self.state.h_post
+            )
+            if out is not None:
+                self.state.clear_coefficients()
+                return out
         hidden_states = self.state.apply_post(hidden_states, residual)
         self.state.clear_coefficients()
         if self.state.is_last_layer:

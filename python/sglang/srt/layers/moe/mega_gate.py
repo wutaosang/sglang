@@ -132,16 +132,18 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     if forward_batch is None:
         return False
     if _is_npu:
-        # Ascend: opt-in through SGLANG_NPU_ENABLE_MEGA_GATE. Prefill, decode and target-verify
-        # (the same batches as below); draft extend keeps the regular router.
+        # NEXTN teacher batches use a separate mode, excluded by is_extend()
+        # unless requested explicitly. They use the same BF16 gate as decode.
         if not envs.SGLANG_NPU_ENABLE_MEGA_GATE.get():
             return False
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_extend()):
+        if not (mode.is_decode() or mode.is_extend(include_draft_extend_v2=True)):
             return False
-        # Once asked for, the gate has to run: a MoE it does not serve, or a DeepGEMM build
-        # that does not import, is an error rather than a silent regular router.
         if not moe.mega_gate_supported:
+            # A separate draft checkpoint can use a different router from the
+            # target. Preserve its previous fallback for unsupported gates.
+            if mode.is_draft_extend_v2():
+                return False
             raise RuntimeError(
                 "SGLANG_NPU_ENABLE_MEGA_GATE is on, but the fused gate does not serve this "
                 "MoE (mega_gate_supported); unset it to run the regular router"
@@ -270,6 +272,34 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         valid = owner_rows
     elif draft is not None and draft[0] is bound and draft[1].numel() == num_tokens:
         valid = draft[1]
+    elif (
+        _is_npu
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_draft_extend_v2()
+        and forward_batch.batch_size > 0
+        and forward_batch.input_ids is not None
+        and num_tokens == forward_batch.input_ids.numel()
+        and num_tokens % forward_batch.batch_size == 0
+        and getattr(forward_batch.spec_info, "num_accept_tokens", None) is not None
+    ):
+        # The prefix bound alone cannot express holes between accepted chains.
+        # Only use the owner mask when this MoE still has the local row layout.
+        from sglang.srt.model_executor.kda_batch import kda_valid_rows
+
+        if device.type == "npu":
+            from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+
+            if glm_csa_graph_ops.enabled("FUSE_DRAFT_META"):
+                from sglang.srt.hardware_backend.npu.glm_draft_ops import teacher_rows
+
+                valid = teacher_rows(forward_batch, num_tokens, bound)
+        if valid is None:
+            valid = kda_valid_rows(forward_batch, num_tokens)
+            if bound is not None:
+                valid = valid & (
+                    torch.arange(num_tokens, device=device, dtype=torch.int32)
+                    < bound.reshape(-1)[:1]
+                )
     elif bound is not None:
         valid = (
             torch.arange(num_tokens, device=device, dtype=torch.int32)
@@ -321,6 +351,8 @@ def run_mega_gate(
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
     in_buffer = buf is not None and not _captures_routed_experts(moe)
+    if in_buffer and getattr(buf, "defer_routed_scale", False):
+        routed_scaling_factor = 1.0
     to_physical_map = logical_count = None
     if in_buffer and dispatch_info is not None:
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so

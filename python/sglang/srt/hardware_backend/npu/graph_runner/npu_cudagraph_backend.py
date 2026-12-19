@@ -222,8 +222,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         if runner is None or forward_batch.needs_forward_metadata_init():
             return False
         if not runner.model_runner.spec_algorithm.is_dflash():
-            # Preserve the NPU pre-planned path without refreshing metadata
-            # or running the common load_batch preparation.
+            # load_batch already selected the full key when it planned the
+            # metadata. Keep it when restaging inputs: CSA can capture only
+            # csa_all and csa_ranked, with no size-only graph for this bucket.
             runner.buffers.input_ids[: runner.raw_num_token].copy_(
                 forward_batch.input_ids
             )
@@ -353,8 +354,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 is_encoder_decoder=runner.is_encoder_decoder,
             )
             runner.attn_backend.init_forward_metadata_out_graph(fb_view)
-        # Preserve the legacy NPU pre-planned replay key.
-        runner._replay_graph_key = runner._make_graph_key(runner.bs)
+            # DFlash skips pre-planning on NPU and needs a new key for the
+            # bucket computed above.
+            runner._replay_graph_key = runner._make_graph_key(runner.bs)
         return True
 
     @contextmanager

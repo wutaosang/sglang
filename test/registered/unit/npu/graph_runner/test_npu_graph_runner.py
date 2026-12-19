@@ -287,6 +287,50 @@ def test_common_replay_builds_host_payload_but_dsa_skips_host_update():
     assert len(received) == 1
 
 
+def test_preplanned_nextn_preserves_csa_replay_key():
+    from sglang.kernels.ops.attention.csa.glm_csa_graph_ops import CsaVerifyVariants
+
+    backend, runner, _ = make_backend(width=6, bs=16, raw_bs=2)
+    runner.raw_num_token = 12
+    runner.buffers = SimpleNamespace(
+        input_ids=torch.zeros(96, dtype=torch.int64),
+        positions=torch.zeros(96, dtype=torch.int64),
+    )
+    runner.attention_graph_variants = CsaVerifyVariants(ratio=2, k=1024, dn=6)
+    runner.attention_variant_sizes = None
+    backend._graphs = {
+        runner_mod.ShapeKey(size=16, attention_variant=label): mock.Mock()
+        for label in runner.attention_graph_variants.capture_labels
+    }
+    backend._outputs = {key: key.attention_variant for key in backend._graphs}
+    backend._rebind_fence = None
+    backend._update_executor = mock.Mock()
+    backend._device_module = mock.Mock()
+
+    # Planning runs before the worker calls execute. There is no unlabeled
+    # graph for this bucket, even if the live batch has only two requests.
+    for prefix, expected in [(2043, "csa_all"), (2044, "csa_ranked"), (5, "csa_all")]:
+        batch = SimpleNamespace(
+            needs_forward_metadata_init=lambda: False,
+            input_ids=torch.arange(12) + prefix,
+            positions=torch.arange(12) + prefix,
+            seq_lens_cpu=torch.tensor([1, prefix]),
+            mrope_positions=None,
+        )
+        variant = runner._resolve_attention_variant(batch, runner.bs)
+        key = runner_mod.ShapeKey(size=runner.bs, attention_variant=variant)
+        runner._replay_graph_key = key
+        assert backend.prepare_replay(batch)
+        result = backend.replay_with_input_update(
+            runner._replay_graph_key, seq_lens=[7, prefix + 6] + [0] * 14
+        )
+        assert result == expected
+        assert runner._replay_graph_key == key
+        torch.testing.assert_close(runner.buffers.input_ids[:12], batch.input_ids)
+        torch.testing.assert_close(runner.buffers.positions[:12], batch.positions)
+    assert [graph.replay.call_count for graph in backend._graphs.values()] == [2, 1]
+
+
 def test_dflash_preparation_refreshes_lengths_and_cache_slots():
     backend, runner, attention = make_backend(dflash=True)
     runner.require_mlp_tp_gather = False
