@@ -52,4 +52,18 @@ std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_meta(
     const c10::optional<at::Tensor>& workspace,
     bool weight_block_major);
 
+using IndexOutput = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+IndexOutput glm_csa_q_prolog_index(
+    const at::Tensor& index_weight,
+    const at::Tensor& x,
+    const at::Tensor& w_qa,
+    const at::Tensor& w_qa_scale,
+    const at::Tensor& gamma_q,
+    const at::Tensor& w_qb,
+    const at::Tensor& w_qb_scale,
+    int64_t num_heads,
+    double eps,
+    const c10::optional<at::Tensor>& workspace,
+    bool weight_block_major);
+
 }  // namespace cce_q_prolog

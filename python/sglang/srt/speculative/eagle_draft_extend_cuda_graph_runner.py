@@ -312,6 +312,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # shape [max_bs]. Sharing by field name and shape would alias those
         # width-specific indices and can make a narrower graph gather OOB.
         self.buffers.share_buffers(exclude={"select_index"})
+        self.nextn_round = None
+        if (
+            self._kda_tp
+            and self._is_csa_model
+            and self.buffers.seq_lens.device.type == "npu"
+        ):
+            from sglang.srt.hardware_backend.npu.glm_nextn_round import CapturedRound
+
+            self.nextn_round = CapturedRound.create(self, teacher=True)
         # Resolve the always-present graph dispatch before capture. Specialized
         # batch sizes are used only to select compatible graph variants.
         self.draft_runtime = self.eagle_worker.draft_runtime
@@ -576,12 +585,45 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 getattr(self, "_is_csa_model", False)
                 and buffers.seq_lens.device.type == "npu"
             ):
-                from sglang.srt.hardware_backend.npu.glm_nextn_teacher import capture_top1
+                from sglang.srt.hardware_backend.npu.glm_nextn_teacher import (
+                    capture_top1,
+                )
 
                 capture_top1(ret, bs)
+                boundary = getattr(self, "nextn_round", None)
+                if (
+                    boundary is not None
+                    and ret.nextn_seed is not None
+                    and bs <= boundary.inputs.hidden_states.size(0)
+                    and ret.hidden_states is not None
+                    and ret.hidden_states.shape
+                    == boundary.inputs.hidden_states[:bs].shape
+                    and ret.hidden_states.dtype == boundary.inputs.hidden_states.dtype
+                ):
+                    from sglang.srt.hardware_backend.npu.glm_nextn_teacher import (
+                        detach_seed,
+                    )
+
+                    detached = detach_seed(
+                        ret.hidden_states,
+                        ret.nextn_seed[1],
+                        False,
+                        inputs=boundary.inputs,
+                        teacher=forward_batch,
+                        pad_length=boundary.pad_length,
+                    )
+                    if detached is not None:
+                        ret.hidden_states, ret.nextn_seed = detached
             return ret
 
         def run_once():
+            boundary = getattr(self, "nextn_round", None)
+            if boundary is None:
+                return run_body()
+            with boundary.window(self, forward_batch):
+                return run_body()
+
+        def run_body():
             self.draft_extend_attn_backend.init_forward_metadata_in_graph(forward_batch)
             # The draft-extend backend is not the ``GlmCsaAttnBackend`` wrapper,
             # so the call above does not build CSA's graph metadata.  Do it
@@ -875,6 +917,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         hidden = out.hidden_states[:raw_bs]
         seed = getattr(out, "nextn_seed", None)
+        if seed is not None and seed[0] is not None:
+            ids = seed[1][:raw_bs]
+            # Use the actual view as a single-use ticket. An eager teacher,
+            # a filtered view or a gathered relay cannot match it by address.
+            self.nextn_round.inputs.nextn_seed = (ids, bs)
+            return LogitsProcessorOutput(
+                next_token_logits=out.next_token_logits[:raw_bs],
+                hidden_states=hidden,
+                nextn_seed=(seed[0][:raw_bs], ids),
+            )
         if seed is not None:
             from sglang.srt.hardware_backend.npu.glm_nextn_teacher import detach_seed
 

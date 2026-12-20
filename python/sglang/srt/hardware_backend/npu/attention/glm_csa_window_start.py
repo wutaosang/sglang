@@ -43,6 +43,7 @@ def _window_metadata(
     CHECK_PROPOSAL: tl.constexpr,
     CHECK_SLOT: tl.constexpr,
     BLOCK: tl.constexpr,
+    POST_LENGTH: tl.constexpr = False,
 ):
     # One program owns all three sticky flags. Every lane covers one token.
     i = tl.arange(0, BLOCK)
@@ -51,13 +52,16 @@ def _window_metadata(
     mask = b < batch
     row = tl.load(Rows + b, mask, 0).to(tl.int64)
     p = tl.load(Prefix + b, mask, 0).to(tl.int64)
+    if POST_LENGTH:
+        p = p - WIDTH
     pos = p + q
     end = p + WIDTH
     ok = (p >= 0) & (end <= token_capacity) & (end // RATIO <= block_capacity)
     if Positions is not None:
         if PROPOSAL:
             actual = tl.load(Positions + b, mask, 0)
-            bad_start = tl.sum((mask & (actual != p)).to(tl.int32), 0)
+            live_owner = mask & (row > 0)
+            bad_start = tl.sum((live_owner & (actual != p)).to(tl.int32), 0)
             if bad_start != 0:
                 tl.store(Flags + CHECK_PROPOSAL, 1)
         else:
@@ -245,6 +249,8 @@ def _snapshot(
     max_nblk,
     storage,
     restore_count,
+    *,
+    post_length=False,
 ):
     bs, ring_size = rows.numel(), pool.csa_ring_size
     # One open window per pool, stream-ordered through commit. Cache the
@@ -305,6 +311,7 @@ def _snapshot(
         _CHECK_INDEX[KdaCheck.PROPOSAL],
         _CHECK_INDEX[KdaCheck.SLOT],
         max(32, triton.next_power_of_2(bs * width)),
+        post_length,
     )
     ring = pool.csa_ring_pool
     state, idx, raw, work = (

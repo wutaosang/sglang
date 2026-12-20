@@ -27,6 +27,12 @@ TORCH_LIBRARY_FRAGMENT(cce, m) {
         ") -> (Tensor, Tensor)");
 
     m.def(
+        "glm_csa_q_prolog_index(Tensor index_weight, Tensor x, Tensor w_qa, "
+        "Tensor w_qa_scale, Tensor gamma_q, Tensor w_qb, Tensor w_qb_scale, "
+        "int num_heads, float eps, Tensor? workspace, bool weight_block_major)"
+        " -> (Tensor, Tensor, Tensor, Tensor)");
+
+    m.def(
         "glm_csa_q_prolog_workspace_bytes("
         "int num_tokens, "
         "int k_a, "
@@ -37,6 +43,7 @@ TORCH_LIBRARY_FRAGMENT(cce, m) {
 }
 
 TORCH_LIBRARY_IMPL(cce, PrivateUse1, m) {
+    m.impl("glm_csa_q_prolog_index", &cce_q_prolog::glm_csa_q_prolog_index);
     m.impl("glm_csa_q_prolog", &cce_q_prolog::glm_csa_q_prolog_npu);
     m.impl("glm_csa_q_prolog_workspace_bytes", &cce_q_prolog::glm_csa_q_prolog_workspace_bytes);
 }
@@ -46,5 +53,6 @@ TORCH_LIBRARY_IMPL(cce, CompositeExplicitAutograd, m) {
 }
 
 TORCH_LIBRARY_IMPL(cce, Meta, m) {
+    m.impl("glm_csa_q_prolog_index", &cce_q_prolog::glm_csa_q_prolog_index);
     m.impl("glm_csa_q_prolog", &cce_q_prolog::glm_csa_q_prolog_meta);
 }

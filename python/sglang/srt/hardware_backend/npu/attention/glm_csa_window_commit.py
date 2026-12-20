@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Commit a CSA speculative window in owner order, outside graph replay."""
+"""Commit a CSA speculative window in owner order, including graph-padded NEXTN batches."""
 
 import torch
 import triton
@@ -25,6 +25,7 @@ def _csa_commit_rows(
     accept_offset,
     FLAG: tl.constexpr,
     BLOCK: tl.constexpr,
+    PADDED: tl.constexpr = False,
 ):
     # A single program validates the whole submission before publishing any
     # acceptance counts. The stable rank skips holes without sorting on device.
@@ -32,11 +33,18 @@ def _csa_commit_rows(
     live = tl.load(Valid + i, i < bs, 0).to(tl.int32)
     slots = tl.load(Slots + i, i < bs, 0).to(tl.int32)
     before = i[:, None] > i[None, :]
-    rank = tl.sum((before & (live[None, :] != 0)).to(tl.int32), axis=1)
-    total = tl.sum(live, axis=0)
-    rank = tl.where(live != 0, rank, total + i - rank)
-    active = (i < bs) & (rank < restore_count)
-    submit = active & (rank < n)
+    if PADDED:
+        # Captured inputs have one lane per physical owner. Ignore reserved
+        # rows for acceptance but restore their ring cells once.
+        rank = i
+        active = i < bs
+        submit = active & (live != 0)
+    else:
+        rank = tl.sum((before & (live[None, :] != 0)).to(tl.int32), axis=1)
+        total = tl.sum(live, axis=0)
+        rank = tl.where(live != 0, rank, total + i - rank)
+        active = (i < bs) & (rank < restore_count)
+        submit = active & (rank < n)
     expected = tl.load(OpenRows + i, i < bs, 0)
     actual = tl.load(Rows + rank, submit, 0)
     accepted = tl.load(Accept + rank, submit, 0) + accept_offset
@@ -46,7 +54,9 @@ def _csa_commit_rows(
     repeated = tl.sum(alias.to(tl.int32), axis=1) > 0
     bad = submit & ((actual != expected) | (accepted < 0) | (accepted > width))
     bad = bad | (submit & ((slots == 0) | repeated))
-    ok = (n == total) & (n <= restore_count) & (tl.sum(bad.to(tl.int32), 0) == 0)
+    ok = tl.sum(bad.to(tl.int32), 0) == 0
+    if not PADDED:
+        ok = ok & (n == total) & (n <= restore_count)
     if not ok:
         tl.store(Failures + FLAG, 1)
     accepted = tl.where(ok & submit, accepted.to(tl.int32), 0)
@@ -112,7 +122,9 @@ def _csa_commit_window(
                 tl.store(Index + dst * D_INDEX + k, u)
 
 
-def commit_window(pool, snap, rows, accept_lens, accept_offset=0):
+def commit_window(
+    pool, snap, rows, accept_lens, accept_offset=0, *, graph_storage=None
+):
     """Return False before any writes when the layout needs the generic path."""
     bs, width = snap.rows.numel(), snap.width
     n = rows.numel()
@@ -125,13 +137,16 @@ def commit_window(pool, snap, rows, accept_lens, accept_offset=0):
         or not 0 < width <= 8
         or n != accept_lens.numel()
         or n > bs
+        or (graph_storage is not None and (n != bs or snap.restore_count != bs))
         or rows.ndim != 1
         or accept_lens.ndim != 1
     ):
         return False
     ring, work = pool.csa_ring_pool, pool.csa_raw_batch
     state, index, raw = ring.state, ring.idx_state, ring.raw_state
-    saved, saved_idx = pool._snapshot_storage
+    saved, saved_idx = (
+        pool._snapshot_storage if graph_storage is None else graph_storage
+    )
     tokens = bs * width
     layers, slots, ring_size, ds = state.shape
     di, dr = index.shape[-1], raw.shape[-1]
@@ -187,6 +202,7 @@ def commit_window(pool, snap, rows, accept_lens, accept_offset=0):
         accept_offset,
         _ACCEPT_FLAG,
         triton.next_power_of_2(bs),
+        graph_storage is not None,
     )
     if snap.restore_count:
         _csa_commit_window[(tokens, layers)](

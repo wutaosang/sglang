@@ -327,6 +327,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 self.nextn_inputs = self.buffers
         # NPU input buffers are private (ForwardInputBuffers.share_buffers).
         self.buffers.share_buffers(exclude=_relay_private_inputs())
+        self.nextn_round = None
+        if self.nextn_inputs is not None:
+            from sglang.srt.hardware_backend.npu.glm_nextn_round import CapturedRound
+
+            self.nextn_round = CapturedRound.create(self, teacher=False)
         # Resolve the always-present graph dispatch before capture. Specialized
         # batch sizes are used only to select compatible graph variants.
         self.draft_runtime = eagle_worker.draft_runtime
@@ -622,6 +627,13 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             return ret
 
         def run_once(greedy: bool):
+            boundary = getattr(self, "nextn_round", None)
+            if boundary is None:
+                return run_body(greedy)
+            with boundary.window(self, forward_batch):
+                return run_body(greedy)
+
+        def run_body(greedy: bool):
             self.draft_attn_backend.init_forward_metadata_in_graph(forward_batch)
 
             forward_batch.dp_local_start_pos = forward_batch.dp_local_num_tokens = None
@@ -732,6 +744,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             f"{self.model_runner.model_config.vocab_size}",
         )
 
+        if getattr(forward_batch, "nextn_owners_staged", False):
+            return self._replay_draft(forward_batch, bs, raw_bs)
         if csa_replay and buffers.seq_lens.device.type == "npu":
             from sglang.srt.hardware_backend.npu.glm_draft_replay import prepare_replay
 

@@ -346,6 +346,19 @@ def prepare_for_draft(
             and num_draft_tokens > num_steps
             and not _is_cpu
         )
+        boundary = getattr(cuda_graph_runner, "nextn_round", None)
+        if (
+            _is_npu
+            and boundary is not None
+            and plans_window
+            and num_draft_tokens == num_steps + 1
+            and num_steps == cuda_graph_runner.speculative_num_steps
+        ):
+            prepared = boundary.prepare(
+                cuda_graph_runner, batch, draft_input, target_translator
+            )
+            if prepared is not None:
+                return prepared
         # A chain draft's slots lead the iteration's window: gather the whole
         # window in the same launch.
         window_cols = num_draft_tokens if plans_window else num_steps

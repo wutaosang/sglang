@@ -477,6 +477,49 @@ class GlmCsaIndexer(nn.Module):
         valid = (comp_id[None, :] + 1) * ratio <= (positions[:, None] + 1)
         return scores.masked_fill(~valid, float("-inf"))
 
+    def prolog_index_weight(self, x, forward_batch, pool):
+        """Use the same P128 MX32 query layout for proposal, teacher and verify."""
+        mode, spec = forward_batch.forward_mode, forward_batch.spec_info
+        rows = x.shape[0]
+        bs = forward_batch.batch_size
+        if not 0 < rows <= 96 or not bs:
+            return None
+        if mode.is_target_verify():
+            if rows != bs * getattr(spec, "draft_token_num", 0):
+                return None
+        elif mode.is_draft_extend_v2():
+            if rows % bs:
+                return None
+        elif not (
+            mode.is_decode() and spec is not None and spec.is_draft_input() and rows == bs
+        ):
+            return None
+        if (
+            getattr(pool, "csa_dcp_size", 1) != 1
+            or not pool.csa_indexer_p128
+            or self.n_heads != 64
+            or self.head_dim != 128
+            or self.q_lora_rank % 128
+            or type(self.wq_b) is not ReplicatedLinear
+            or self.wq_b.bias is not None
+        ):
+            return None
+        from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+        from sglang.srt.model_executor.runner_utils.capture_mode import get_capture_attention_variant
+
+        weight = self.wq_b.weight
+        if (
+            glm_csa_graph_ops.index_q_impl() == "tilelang"
+            and get_capture_attention_variant() != "csa_all"
+            and weight.shape == (8192, self.q_lora_rank)
+            and weight.dtype == torch.bfloat16
+            and weight.device == x.device
+            and weight.is_contiguous()
+            and glm_csa_graph_ops.is_nd(weight)
+        ):
+            return weight
+        return None
+
     def _project_q_mxfp8(self, x, qr, fuse_q):
         if fuse_q and type(self.wq_b) is ReplicatedLinear and self.wq_b.bias is None:
             from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
@@ -926,6 +969,7 @@ class GlmCsaIndexer(nn.Module):
         fuse_q: bool = False,
         stream_topk: bool = False,
         projected_weights: Optional[torch.Tensor] = None,
+        projected_q: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Fused ranking through ``mxfp8_mqa`` (v4 single-kernel scorer).
 
@@ -973,11 +1017,17 @@ class GlmCsaIndexer(nn.Module):
         # ``clamp`` (out-of-place) is used, not ``clamp_``: ``visible`` may be a
         # shared ``meta.indexer_key_lens`` view the caller reuses (clamping it in
         # place would corrupt the bf16 indexer path that shares the buffer).
-        if projected_weights is not None:
+        if projected_weights is not None or projected_q is not None:
             if safe_end is None and num_blocks_wide > 0:
                 visible = visible.clamp(max=num_blocks_wide)
-            q_fp8, q_scale = self._project_q_mxfp8(x, qr, fuse_q)
-            weights = projected_weights
+            q_fp8, q_scale = (
+                projected_q if projected_q is not None else self._project_q_mxfp8(x, qr, fuse_q)
+            )
+            if projected_weights is None:
+                weights, _ = self._project_indexer_linear(self.weights_proj, x)
+                weights = weights.to(torch.bfloat16)
+            else:
+                weights = projected_weights
             weight_scale = self.softmax_scale * self.n_heads**-0.5
         elif (
             envs.SGLANG_GLM_CSA_INDEXER_DUAL_STREAM.get()
@@ -1382,9 +1432,18 @@ class GlmCsaAttention(nn.Module):
 
         _q_layer_id = getattr(self, "layer_id", None)
         _q_mode = getattr(forward_batch, "forward_mode", None)
-        prolog_out = glm_csa_q_prolog(self, x, forward_batch)
+        pool = get_token_to_kv_pool()
+        index_weight = (
+            self.indexer.prolog_index_weight(x, forward_batch, pool)
+            if self.head_dim == 512 and x.device.type == "npu"
+            else None
+        )
+        prolog_out = glm_csa_q_prolog(self, x, forward_batch, index_weight=index_weight)
+        projected_q = None
         if prolog_out is not None:
-            q, q_lora = prolog_out
+            q, q_lora = prolog_out[:2]
+            if len(prolog_out) == 4:
+                projected_q = prolog_out[2:]
         else:
             q_lora, _ = self.wq_a(x)
             q_lora = self.q_norm(q_lora)
@@ -1394,7 +1453,6 @@ class GlmCsaAttention(nn.Module):
             # rms_norm shifts the attention logits enough to change greedy output.
             q = _rms_unit_norm(q, self.eps)
 
-        pool = get_token_to_kv_pool()
         assert isinstance(pool, GlmCsaTokenToKVPool), (
             "GLM-CSA requires the GlmCsaTokenToKVPool; got "
             f"{type(pool).__name__}"
@@ -1409,6 +1467,7 @@ class GlmCsaAttention(nn.Module):
 
         result = GlmCsaAttnBackend.forward(
             self, q, x, q_lora, positions, forward_batch, pool,
+            projected_q=projected_q,
             defer_ghost=(
                 x.shape[0] == 96
                 and forward_batch.forward_mode.is_target_verify()

@@ -3,6 +3,7 @@
 #include "q_prolog_common.hpp"
 #include "q_prolog_cube.hpp"
 #include "q_prolog_mxfp8.hpp"
+#include "q_prolog_index.hpp"
 
 namespace q_prolog_dg {
 
@@ -670,7 +671,7 @@ __aicore__ inline void aiv_stage4_generic_unit_rmsnorm(
 // cross-AIC barriers (asc_sync_inter_arrive/wait) never deadlock even when T=1!
 // ============================================================================
 
-template <bool kFusedD512, bool kHasQGamma, bool kBypassL2, bool kRowPipeline>
+template <bool kFusedD512, bool kHasQGamma, bool kBypassL2, bool kRowPipeline, uint32_t kIndexRows>
 __global__ __mix__(1, 2) void glm_csa_q_prolog_kernel(
     __gm__ bfloat16_t* gm_x,
     __gm__ float8_e4m3_t* gm_w_qa,
@@ -689,7 +690,10 @@ __global__ __mix__(1, 2) void glm_csa_q_prolog_kernel(
     uint32_t head_dim,
     float eps_lora,
     float eps_q,
-    bool w_qb_block_major) {
+    bool w_qb_block_major,
+    __gm__ bfloat16_t* index_weight,
+    __gm__ float8_e4m3_t* index_q,
+    __gm__ int16_t* index_sf) {
     asc_init();
 
     const uint32_t core_id = asc_get_block_idx();
@@ -785,6 +789,9 @@ __global__ __mix__(1, 2) void glm_csa_q_prolog_kernel(
                                       shape_m, num_heads, r_dim, core_id,
                                       kWsLoadL2, kS4WeightL2, s4_prestaged, s4_blk_m,
                                       w_qb_block_major);
+            if constexpr (kIndexRows != 0) {
+                aic_index_q<kIndexRows>(gm_q_lora_out, index_weight, core_id, r_dim, shape_m, kWsLoadL2);
+            }
         } else {
             // Generic fallback for head_dim != 512
             const uint32_t s4g_blk_m = stage2_block_m(shape_m, n_b);
@@ -861,6 +868,9 @@ __global__ __mix__(1, 2) void glm_csa_q_prolog_kernel(
             aiv_stage4_epilogue_d512<kHasQGamma>(
                 gm_q_out, gm_q_gamma, shape_m, num_heads, core_id, subblock_id,
                 eps_q, kExtStoreL2, stage4_block_m(shape_m, num_heads));
+            if constexpr (kIndexRows != 0) {
+                aiv_index_q<kIndexRows>(index_q, index_sf, core_id, subblock_id, shape_m, kExtStoreL2);
+            }
         } else {
             wait_intra_block(PIPE_MTE2, subblock_id, kIntraStage4GmDone);
             aiv_stage4_generic_unit_rmsnorm<kHasQGamma>(

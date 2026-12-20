@@ -63,6 +63,7 @@ __simd_callee__ __forceinline__ void clamp_pm448_f32(
 // or 64-aligned tail chunks via 64-element loop.
 // ============================================================================
 
+template <bool kIndexer = false>
 __simd_callee__ __forceinline__ void quantize_256_bf16_to_mxfp8(
     __ubuf__ bfloat16_t* in_row,
     __ubuf__ float8_e4m3_t* out_fp8_row,
@@ -86,7 +87,16 @@ __simd_callee__ __forceinline__ void quantize_256_bf16_to_mxfp8(
 
     vector_uint16_t sf_exp = block_abs_max;
     vector_bfloat16_t inv_table;
-    compute_ue8m0_sf_exp_b16(sf_exp);
+    if constexpr (kIndexer) {
+        // Indexer MX32 uses ceil(amax / 448) in exponent space. This is
+        // exactly the TileLang unsigned FP32 bit delta after BF16 rounding.
+        constexpr uint16_t delta = (8u << 7) - 31u;
+        asc_max_scalar(sf_exp, sf_exp, delta, mask_b16);
+        asc_add_scalar(sf_exp, sf_exp, static_cast<uint16_t>(-delta), mask_b16);
+        asc_shiftright_scalar(sf_exp, sf_exp, uint16_t(7), mask_b16);
+    } else {
+        compute_ue8m0_sf_exp_b16(sf_exp);
+    }
     compute_ue8m0_sf_inv_b16(inv_table, sf_exp);
 
     // Pack 8 UE8M0 exponents -> 4 uint16 pairs: E_{2p} | (E_{2p+1} << 8)

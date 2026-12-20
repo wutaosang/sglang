@@ -86,7 +86,7 @@ int64_t glm_csa_q_prolog_workspace_bytes(
         static_cast<uint32_t>(num_heads), static_cast<uint32_t>(head_dim)));
 }
 
-std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_npu(
+static std::tuple<at::Tensor, at::Tensor> prolog_impl(
     const at::Tensor& x,
     const at::Tensor& w_qa,
     const at::Tensor& w_qa_scale,
@@ -101,7 +101,8 @@ std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_npu(
     bool weight_transposed,
     bool return_q_lora,
     const c10::optional<at::Tensor>& workspace_in,
-    bool weight_block_major) {
+    bool weight_block_major,
+    at::Tensor index_weight, at::Tensor index_q, at::Tensor index_sf) {
     TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1,
                 "cce::glm_csa_q_prolog: x must be on NPU");
     TORCH_CHECK(x.scalar_type() == at::kBFloat16,
@@ -195,9 +196,10 @@ std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_npu(
     // Capture every tensor BY VALUE so temporary contiguous/workspace buffers outlive async execution.
     auto launch = [x_contig, w_qa_phys, w_qa_sf_phys, gamma_q_contig, w_qb_phys, w_qb_sf_phys,
                    q_gamma_contig, has_q_gamma, q_out, q_lora_out, return_q_lora, workspace,
+                   index_weight, index_q, index_sf,
                    num_tokens, u_ka, u_r, u_h, u_d, f_eps_lora, f_eps_q, weight_block_major]() -> int {
         auto stream = c10_npu::getCurrentNPUStream().stream(false);
-        glm_csa_q_prolog_launch_cce(
+        glm_csa_q_prolog_launch_index_cce(
             stream,
             x_contig.data_ptr(),
             w_qa_phys.data_ptr(),
@@ -216,7 +218,10 @@ std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_npu(
             u_d,
             f_eps_lora,
             f_eps_q,
-            weight_block_major);
+            weight_block_major,
+            index_weight.defined() ? index_weight.data_ptr() : nullptr,
+            index_q.defined() ? index_q.data_ptr() : nullptr,
+            index_sf.defined() ? index_sf.data_ptr() : nullptr);
         return 0;
     };
     at_npu::native::OpCommand::RunOpApi("GlmCsaQProlog", launch);
@@ -229,13 +234,14 @@ std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_npu(
     const c10_npu::NPUStream npu_stream = c10_npu::getCurrentNPUStream();
     // Inputs may come from other streams / be freed before the async kernel reads them.
     for (const at::Tensor* t : {&x_contig, &w_qa_phys, &w_qa_sf_phys, &gamma_q_contig, &w_qb_phys,
-                                &w_qb_sf_phys, &q_out, &q_lora_out, &workspace}) {
+                                &w_qb_sf_phys, &q_out, &q_lora_out, &workspace,
+                                &index_weight, &index_q, &index_sf}) {
         if (t->defined() && t->numel() > 0) {
             c10_npu::NPUCachingAllocator::recordStream(t->storage().data_ptr(), npu_stream);
         }
     }
     auto stream = npu_stream.stream();
-    glm_csa_q_prolog_launch_cce(
+    glm_csa_q_prolog_launch_index_cce(
         stream,
         x_contig.data_ptr(),
         w_qa_phys.data_ptr(),
@@ -254,7 +260,10 @@ std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_npu(
         u_d,
         f_eps_lora,
         f_eps_q,
-        weight_block_major);
+        weight_block_major,
+        index_weight.defined() ? index_weight.data_ptr() : nullptr,
+        index_q.defined() ? index_q.data_ptr() : nullptr,
+        index_sf.defined() ? index_sf.data_ptr() : nullptr);
 #endif
 
     return {q_out, q_lora_out};
@@ -283,6 +292,57 @@ std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_meta(
                                 ? at::empty({num_tokens, r_dim}, x.options())
                                 : at::empty({0, r_dim}, x.options());
     return {q_out, q_lora_out};
+}
+
+std::tuple<at::Tensor, at::Tensor> glm_csa_q_prolog_npu(
+    const at::Tensor& x,
+    const at::Tensor& w_qa,
+    const at::Tensor& w_qa_scale,
+    const at::Tensor& gamma_q,
+    const at::Tensor& w_qb,
+    const at::Tensor& w_qb_scale,
+    const c10::optional<at::Tensor>& q_norm_gamma,
+    int64_t num_heads,
+    int64_t head_dim,
+    double eps_lora,
+    double eps_q,
+    bool weight_transposed,
+    bool return_q_lora,
+    const c10::optional<at::Tensor>& workspace_in,
+    bool weight_block_major) {
+    return prolog_impl(x, w_qa, w_qa_scale, gamma_q, w_qb, w_qb_scale, q_norm_gamma,
+                       num_heads, head_dim, eps_lora, eps_q, weight_transposed, return_q_lora,
+                       workspace_in, weight_block_major, {}, {}, {});
+}
+
+IndexOutput glm_csa_q_prolog_index(
+    const at::Tensor& index_weight,
+    const at::Tensor& x,
+    const at::Tensor& w_qa,
+    const at::Tensor& w_qa_scale,
+    const at::Tensor& gamma_q,
+    const at::Tensor& w_qb,
+    const at::Tensor& w_qb_scale,
+    int64_t num_heads,
+    double eps,
+    const c10::optional<at::Tensor>& workspace,
+    bool weight_block_major) {
+    TORCH_CHECK(x.dim() == 2 && x.size(0) > 0 && x.size(0) <= 96 && gamma_q.dim() == 1 &&
+                gamma_q.numel() > 0 && gamma_q.numel() % 128 == 0 &&
+                index_weight.device() == x.device() && index_weight.is_contiguous() &&
+                index_weight.scalar_type() == at::kBFloat16 && index_weight.dim() == 2 &&
+                index_weight.size(0) == 8192 && index_weight.size(1) == gamma_q.numel(),
+                "glm_csa_q_prolog_index needs 1 <= T <= 96 and BF16 ND weight [8192, R], R aligned to 128");
+    auto iq = at::empty({x.size(0), 64, 128}, x.options().dtype(at::kFloat8_e4m3fn));
+    auto sf = at::empty({x.size(0) * 64, 4}, x.options().dtype(at::kByte));
+    if (x.is_meta()) {
+        return {at::empty({x.size(0), num_heads, 512}, x.options()),
+                at::empty({x.size(0), gamma_q.numel()}, x.options()), iq, sf};
+    }
+    auto result = prolog_impl(x, w_qa, w_qa_scale, gamma_q, w_qb, w_qb_scale, c10::nullopt,
+                              num_heads, 512, eps, eps, true, true, workspace, weight_block_major,
+                              index_weight, iq, sf);
+    return {std::get<0>(result), std::get<1>(result), iq, sf};
 }
 
 }  // namespace cce_q_prolog

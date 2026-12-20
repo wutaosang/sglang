@@ -3533,6 +3533,7 @@ class GlmCsaAttnBackend:
         dcp_decode: bool = False,
         *,
         defer_ghost: bool = False,
+        projected_q: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Unified pure-device decode / target-verify path for graph replay.
 
@@ -3617,7 +3618,8 @@ class GlmCsaAttnBackend:
         # ------------------------------------------------------------------
         head_args = None
         if (
-            B == 16 and dn == 6 and forward_batch.forward_mode.is_target_verify()
+            B == 16 and dn == 6
+            and (forward_batch.forward_mode.is_target_verify() or is_extend)
             and pool.csa_indexer_p128
             and get_capture_attention_variant() != "csa_all"
             and _graph_ops.enabled("FUSE_D128_WEIGHTS")
@@ -3693,6 +3695,7 @@ class GlmCsaAttnBackend:
                 row_request=meta.row_request,
                 ratio=ratio,
                 visible=meta.indexer_key_lens,
+                projected_q=projected_q,
                 projected_weights=None if head_args is None else head_args["head_out"],
                 fuse_q=(
                     dn == 6 and T == 96 and forward_batch.forward_mode.is_target_verify()
@@ -5652,6 +5655,7 @@ class GlmCsaAttnBackend:
         pool: "GlmCsaTokenToKVPool",
         *,
         defer_ghost: bool = False,
+        projected_q: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Dispatch to the graph-safe or eager path.
 
@@ -5661,7 +5665,7 @@ class GlmCsaAttnBackend:
         try:
             return GlmCsaAttnBackend._forward_impl(
                 layer, q, x, q_lora, positions, forward_batch, pool,
-                defer_ghost=defer_ghost,
+                defer_ghost=defer_ghost, projected_q=projected_q,
             )
         except BaseException:
             import os as _os
@@ -5686,6 +5690,7 @@ class GlmCsaAttnBackend:
         pool: "GlmCsaTokenToKVPool",
         *,
         defer_ghost: bool = False,
+        projected_q: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         dcp_decode = _dcp_decode_enabled(forward_batch)
         # DCP decode only runs on the fused SFA op (it needs the sink-free
@@ -5718,7 +5723,7 @@ class GlmCsaAttnBackend:
             ):
                 out = GlmCsaAttnBackend.forward_graph(
                     layer, q, x, q_lora, positions, forward_batch, pool,
-                    defer_ghost=defer_ghost,
+                    defer_ghost=defer_ghost, projected_q=projected_q,
                     dcp_decode=dcp_decode,
                 )
             elif (
@@ -5728,7 +5733,7 @@ class GlmCsaAttnBackend:
                 # MTP draft extend reuses the device-only graph path.
                 out = GlmCsaAttnBackend.forward_graph(
                     layer, q, x, q_lora, positions, forward_batch, pool,
-                    dcp_decode=False,
+                    dcp_decode=False, projected_q=projected_q,
                 )
             else:
                 out = GlmCsaAttnBackend.forward_eager(

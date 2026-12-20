@@ -751,7 +751,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"avail mem={after_mem:.2f} GB.",
             )
 
-    def _csa_draft_window(self, batch, forward_batch, width, accept_lens=None):
+    def _csa_draft_window(
+        self, batch, forward_batch, width, accept_lens=None, *, graph=None
+    ):
+        if getattr(graph, "nextn_round", None) is not None:
+            return contextlib.nullcontext()
         if not self._draft_is_csa_model() or batch.forward_mode.is_idle() or not width:
             return contextlib.nullcontext()
         from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
@@ -814,7 +818,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else contextlib.nullcontext()
         )
 
-        with canary_outside_ctx, self._csa_draft_window(batch, forward_batch, n_inner):
+        with (
+            canary_outside_ctx,
+            self._csa_draft_window(
+                batch,
+                forward_batch,
+                n_inner,
+                graph=self.cuda_graph_runner if can_run_decode_cuda_graph else None,
+            ),
+        ):
             # Run draft
             if can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -1601,6 +1613,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 forward_batch,
                 self.speculative_num_draft_tokens,
                 batch_result.accept_lens,
+                graph=self.cuda_graph_runner_for_draft_extend
+                if can_run_decode_cuda_graph
+                else None,
             ),
         ):
             if can_run_decode_cuda_graph:

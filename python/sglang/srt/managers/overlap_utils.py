@@ -602,6 +602,8 @@ class FutureMap:
             # the worker left topk / hidden / bonus on this very draft input; the
             # gather would return the bonus in the relay buffer's dtype
             self._deferred_relay = None
+            if self.nextn_overlap:
+                draft_input.nextn_relay_unchanged = True
             draft_input.bonus_tokens = draft_input.bonus_tokens.to(
                 self.output_tokens_buf.dtype
             )

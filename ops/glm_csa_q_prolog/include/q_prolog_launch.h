@@ -48,6 +48,30 @@ void glm_csa_q_prolog_launch_cce(
     float eps_q,
     bool w_qb_block_major);
 
+void glm_csa_q_prolog_launch_index_cce(
+    void* stream,
+    const void* x,
+    const void* w_qa,
+    const void* w_qa_sf,
+    const void* gamma_q,
+    const void* w_qb,
+    const void* w_qb_sf,
+    const void* q_gamma,
+    void* q_out,
+    void* q_lora_out,
+    void* workspace,
+    int64_t num_tokens,
+    uint32_t k_a,
+    uint32_t r_dim,
+    uint32_t num_heads,
+    uint32_t head_dim,
+    float eps_lora,
+    float eps_q,
+    bool w_qb_block_major,
+    const void* index_weight,
+    void* index_q,
+    void* index_sf);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

@@ -120,17 +120,52 @@ def prepare_teacher(seq, accepted, predict, hidden, width, prepared, with_mrope)
 
 @triton.jit
 def _detach_seed(
-    Top1, Hidden, Scores, Ids, Output, H: tl.constexpr, BLOCK: tl.constexpr
+    Top1,
+    Hidden,
+    Scores,
+    Ids,
+    Output,
+    Rows,
+    Post,
+    Accept,
+    NextRows,
+    NextPrefix,
+    NextRope,
+    rope_stride,
+    pad_length,
+    WIDTH: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     tile = tl.program_id(1)
+    if Rows is not None:
+        owner = tl.load(Rows + row)
+        live = owner > 0
+    else:
+        live = row >= 0
     if tile == 0:
-        tl.store(Scores + row, 1.0)
-        tl.store(Ids + row, tl.load(Top1 + row))
+        tl.store(Scores + row, tl.where(live, 1.0, 0.0))
+        tl.store(Ids + row, tl.load(Top1 + row, live, other=0))
+        if Rows is not None:
+            # Teacher post length is P + tree width, acceptance includes the bonus.
+            prefix = tl.load(Post + row) - WIDTH + tl.load(Accept + row)
+            tl.store(NextRows + row, owner)
+            tl.store(NextPrefix + row, tl.where(live, prefix, pad_length))
+            if NextRope is not None:
+                for axis in tl.static_range(3):
+                    tl.store(
+                        NextRope + axis * rope_stride + row,
+                        tl.where(owner > 0, prefix, 0),
+                    )
     if Output is not None:
         col = tile * BLOCK + tl.arange(0, BLOCK)
         offset = row * H + col
-        tl.store(Output + offset, tl.load(Hidden + offset, col < H, other=0), col < H)
+        tl.store(
+            Output + offset,
+            tl.load(Hidden + offset, (col < H) & live, other=0),
+            col < H,
+        )
 
 
 def capture_top1(output, bs):
@@ -152,7 +187,7 @@ def capture_top1(output, bs):
         output.nextn_seed = (None, argmax(logits).view(bs, 1))
 
 
-def detach_seed(hidden, top1, keep_hidden, *, inputs=None):
+def detach_seed(hidden, top1, keep_hidden, *, inputs=None, teacher=None, pad_length=0):
     """Publish a stable top-1 and detach the recurrent state in a single pass."""
     bs = hidden.shape[0]
     if (
@@ -187,5 +222,20 @@ def detach_seed(hidden, top1, keep_hidden, *, inputs=None):
         output = None if keep_hidden else torch.empty_like(hidden)
     block = 2048
     tiles = 1 if output is None else triton.cdiv(hidden.shape[1], block)
-    _detach_seed[(bs, tiles)](top1, hidden, scores, ids, output, hidden.shape[1], block)
+    owners = (None, None, None, None, None, None, 0, 0, 0)
+    if teacher is not None:
+        owners = (
+            teacher.req_pool_indices,
+            teacher.seq_lens,
+            teacher.spec_info.num_accept_tokens,
+            inputs.req_pool_indices,
+            inputs.seq_lens,
+            inputs.mrope_positions,
+            inputs.mrope_positions.stride(0),
+            pad_length,
+            teacher.spec_info.num_tokens_per_req,
+        )
+    _detach_seed[(bs, tiles)](
+        top1, hidden, scores, ids, output, *owners, hidden.shape[1], block
+    )
     return (hidden if output is None else output), (scores, ids)
