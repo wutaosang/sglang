@@ -1807,6 +1807,13 @@ class GlmCsaMetadata:
         self.real_counts = [req_nblk[i] for i in real_idx]
         self.real_lens = [sfa_lens_host[i] for i in real_idx]
         self.total_real = self.sfa_total_real = sum(self.real_lens)
+        # Keep the original request rows for the raw slab gather. The SFA
+        # and indexer use compact IDs for requests with local queries.
+        self.sfa_slab_request_rows = (
+            torch.tensor(real_idx, dtype=torch.int64, device=device)
+            if len(real_idx) != bs
+            else None
+        )
         # Request-level page table for the MXFP8 MQA operator: ghost-dropped
         # requests packed densely and right-padded to the widest request's page
         # count.  ``row_request`` (a running id over these packed requests)
@@ -2104,13 +2111,15 @@ def _prefill_build_raw_slab_kernel(
     chunk_ptr,          # [T, D]    bf16 — concatenated chunk projections
     out_ptr,            # [B, M, D] bf16 — padded output slabs
     prefix_len_ptr,     # [B]       int32
-    cu_ptr,             # [B + 1]   int64 — cumulative row offsets into chunk
+    cu_ptr,             # [B + 1] cumulative row offsets into the global chunk
+    req_rows_ptr,       # compact slab row -> original request row
     ring_stride_b,      # R * D
     out_stride_b,       # M * D
     R,                  # ring_size (runtime)
     M,                  # max_slab  (runtime)
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    COMPACT_REQUESTS: tl.constexpr,
 ):
     """Build one ``[history ; chunk]`` slab row per (request, slab_row).
 
@@ -2119,8 +2128,12 @@ def _prefill_build_raw_slab_kernel(
       * ``num_q`` chunk rows come from ``chunk[cu[req_i] + (r - h)]``
     Rows beyond ``h + num_q`` are skipped (padding stays zero).
     """
-    req_i = tl.program_id(0).to(tl.int64)
+    slab_i = tl.program_id(0).to(tl.int64)
     row_i = tl.program_id(1).to(tl.int64)
+    if COMPACT_REQUESTS:
+        req_i = tl.load(req_rows_ptr + slab_i)
+    else:
+        req_i = slab_i
 
     s = tl.load(prefix_len_ptr + req_i).to(tl.int64)
     h = tl.maximum(tl.minimum(s, 2), 0)
@@ -2142,7 +2155,7 @@ def _prefill_build_raw_slab_kernel(
             chunk_row = cu_start + (row_i - h)
             src = chunk_ptr + chunk_row * D
 
-        dst = out_ptr + req_i * out_stride_b + row_i * D
+        dst = out_ptr + slab_i * out_stride_b + row_i * D
         data = tl.load(src + offs_d, mask=mask_d, other=0.0)
         tl.store(dst + offs_d, data, mask=mask_d)
 
@@ -2150,12 +2163,13 @@ def _prefill_build_raw_slab(
     ring: torch.Tensor,
     raw_chunk: torch.Tensor,
     prefix_len: torch.Tensor,
-    num_q: torch.Tensor,
+    cu_seqlens: torch.Tensor,
     max_slab: int,
+    request_rows: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    # The compressor may wrap the entire ring in this chunk. Read history
-    # from the durable slot snapshot taken before it ran, in batch order.
-    batch = ring.shape[0]
+    # The snapshot stays in global request order. The output contains one
+    # slab per request with queries on this rank, in SFA's compact order.
+    batch = ring.shape[0] if request_rows is None else request_rows.numel()
     ring_size = ring.shape[1]
     D = ring.shape[2]
 
@@ -2166,10 +2180,6 @@ def _prefill_build_raw_slab(
         else raw_chunk.reshape(-1, raw_chunk.shape[-1])
     ).to(ring.dtype).contiguous()
 
-    # Per-request row offsets within the concatenated ``raw_chunk``.
-    cu = torch.zeros(batch + 1, device=ring.device, dtype=torch.long)
-    cu[1:] = num_q.to(torch.long).cumsum(0)
-
     out = torch.zeros(
         batch, max_slab, D, dtype=ring.dtype, device=ring.device
     )
@@ -2179,13 +2189,15 @@ def _prefill_build_raw_slab(
         chunk2d,
         out,
         prefix_len,
-        cu,
+        cu_seqlens,
+        request_rows if request_rows is not None else cu_seqlens,
         ring.stride(0),
         out.stride(0),
         ring_size,
         max_slab,
         D=D,
         BLOCK_D=triton.next_power_of_2(D),
+        COMPACT_REQUESTS=request_rows is not None,
     )
 
     return out
@@ -4465,8 +4477,13 @@ class GlmCsaAttnBackend:
         pool: "GlmCsaTokenToKVPool",
     ) -> torch.Tensor:
         meta = GlmCsaAttnBackend._prefill_metadata
-        total = meta.total_real
-        if not total:
+        total = meta.sfa_total_real
+        x_compress = x
+        if meta.cp_local_lens is not None:
+            from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
+
+            x_compress = cp_gather_full_sequence_states(x, forward_batch)
+        elif not total:
             return torch.zeros_like(q)
         history = pool.csa_ring_pool.layer_raw_cache(layer.layer_id).index_select(
             0, meta.state_slots.long()
@@ -4476,7 +4493,7 @@ class GlmCsaAttnBackend:
         # Update the fp32 state / compressed cache and refresh the raw ring.
         raw_chunk = GlmCsaAttnBackend.compress_and_scatter(
             layer,
-            x,
+            x_compress,
             pool,
             get_req_to_token_pool().req_to_token,
             meta.reqs,
@@ -4490,70 +4507,63 @@ class GlmCsaAttnBackend:
             comp_meta=meta,
         )
 
-        # ---- 2. indexer: one fused forward_npu_mxfp8 for the whole batch ----
-        # ``block_table_real`` / ``row_request`` / ``total_real`` are
-        # layer-independent (built once per forward by ``update_prefill``);
-        # only ``fused_cache`` (the indexer key view) varies by layer.
+        # All CP ranks must update the compressed cache and ring, even
+        # if this rank has no real query rows for attention.
+        if not total:
+            return torch.zeros_like(q)
+
+        # ---- 2. indexer: score the global cache using CP-local queries ----
         ratio = layer.compress_ratio
         visible = ((positions[:total] + 1) // ratio).to(torch.int32)
-        # Trim the page table to the pages actually reachable.
-        seq_lens_l = meta.seq_lens_list or []
-        lens_l = meta.lens_list or []
-        max_visible = max(
-            (
-                int(sl) // ratio
-                for sl, ln in zip(seq_lens_l, lens_l)
-                if ln > 0 and sl > 0
-            ),
-            default=0,
-        )
-        page_width = max(1, (max_visible + 127) // 128)
+        page_width = max(1, (max(meta.real_counts) + 127) // 128)
         block_table = meta.block_table_real[:, :page_width]
-        logits_out = GlmCsaAttnBackend._mxfp8_logits_out(
-            meta, block_table, total
-        )
+        logits_out = GlmCsaAttnBackend._mxfp8_logits_out(meta, block_table, total)
         comp_idx = layer.indexer.forward_npu_mxfp8(
             x=x[:total],
             qr=q_lora[:total],
             positions=positions[:total],
             fused_cache=pool.indexer_key_view(layer.layer_id),
             block_table=block_table,
-            row_request=meta.row_request[:total],
+            row_request=meta.sfa_req_indices,
             ratio=ratio,
             visible=visible,
             logits_out=logits_out,
             mode="prefill",
         ).to(torch.int32)
 
-        # ---- 3. raw window: [B, max_slab, D] bf16 ---------------------------
+        # ---- 3. raw window: global chunk, compact request slabs ----
         if raw_chunk is None:
-            raw_chunk = GlmCsaAttnBackend._eager_project_raw_chunk(layer, x[:total])
+            raw_chunk = GlmCsaAttnBackend._eager_project_raw_chunk(
+                layer, x_compress[: meta.compress_real_tokens]
+            )
         sfa_raw_windows = _prefill_build_raw_slab(
-            history, raw_chunk, meta.start_pos, meta.lens, meta.sfa_slab_rows
+            history,
+            raw_chunk,
+            meta.start_pos,
+            meta.cu_seqlens,
+            meta.sfa_slab_rows,
+            meta.sfa_slab_request_rows,
         )
+        raw_idx = meta.sfa_raw_idx_flat if pool.csa_kv_mxfp8 else meta.sfa_raw_idx_local
 
         # ---- 4. dispatch run_sfa --------------------------------------------
         sfa_out = run_sfa(
             q=q[:total],
             raw_windows=sfa_raw_windows,
             comp_cache=layer._comp_cache_view(pool),
-            block_tables=(
-                (meta.req_pages or [])
-                if pool.sfa_block_size() > 1
-                else (meta.req_block_ids or [])
-            ),
-            raw_indices=meta.sfa_raw_idx_flat,
+            block_tables=(),
+            raw_indices=raw_idx,
             comp_indices=comp_idx,
-            lens=lens_l,
+            lens=meta.real_lens,
             softmax_scale=layer.softmax_scale,
             attn_sink=_local_attn_sink(layer),
             decode=False,
             lens_t=meta.sfa_lens_t,
             cu_seqlens=meta.sfa_cu_seqlens,
             req_indices=meta.sfa_req_indices,
-            raw_idx_t=meta.sfa_raw_idx_flat,
+            raw_idx_t=raw_idx,
             blk_table_t=meta.sfa_block_table,
-            raw_idx_global=True,
+            raw_idx_global=pool.csa_kv_mxfp8,
             bufs=meta.sfa_bufs,
         )
 
@@ -4564,11 +4574,8 @@ class GlmCsaAttnBackend:
         # collectives.  Zero-init only when such rows exist; otherwise return
         # the SFA output directly.
         if total != q.shape[0]:
-            # Only the padded tail rows need zeroing: a full ``zeros_like(q)``
-            # is a second memset over rows the SFA copy immediately overwrites.
-            out = torch.empty_like(q)
+            out = torch.zeros_like(q)
             out[:total] = sfa_out
-            out[total:].zero_()
             return out
         return sfa_out
 
@@ -4603,20 +4610,14 @@ class GlmCsaAttnBackend:
         Returns ``[T, n_local_heads, head_dim]`` (before the output
         projection, which the model layer runs).
         """
-        # The batched prefill fast path assumes ``x`` / ``q`` / ``positions``
-        # cover the whole batch (its per-forward metadata is built from the
-        # global positions in ``init_forward_metadata``).  Under prefill CP the
-        # body only sees this rank's padded local rows, so keep the eager path,
-        # which owns the CP-local row layout.
-        from sglang.srt.layers.cp.utils import is_cp_active
-
         if (
             forward_batch.forward_mode.is_extend_without_speculative()
             and not get_parallel().dcp_enabled
-            and not is_cp_active(forward_batch)
         ):
             GlmCsaAttnBackend.ensure_prefill_metadata(forward_batch, positions)
-            return GlmCsaAttnBackend._prefill_forward(layer, q, x, q_lora, positions, forward_batch, pool)
+            return GlmCsaAttnBackend._prefill_forward(
+                layer, q, x, q_lora, positions, forward_batch, pool
+            )
 
         mode = forward_batch.forward_mode
         fixed_meta = None
