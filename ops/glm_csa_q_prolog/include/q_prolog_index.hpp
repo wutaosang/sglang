@@ -24,10 +24,14 @@ __aicore__ inline void aic_index_q(
     static_assert(Rows == 16 || Rows == 48 || Rows == 96);
     constexpr uint32_t splits = Rows == 96 ? 2 : 1;
     constexpr uint32_t m = Rows / splits;
-    constexpr L1Tile<bfloat16_t> x(Rows, 128);
-    constexpr L1Tile<bfloat16_t> w(256, 128, x.offset(2));
-    constexpr L0ATile<bfloat16_t> a(m, 64);
-    constexpr L0BTile<bfloat16_t> b(256, 64);
+    // Two K256 stages fit in 352 KiB at M96. Double the ND burst
+    // length without changing the K64 accumulation or L0B footprint.
+    constexpr uint32_t block_k = 256;
+    constexpr uint32_t mad_k = 64;
+    constexpr L1Tile<bfloat16_t> x(Rows, block_k);
+    constexpr L1Tile<bfloat16_t> w(256, block_k, x.offset(2));
+    constexpr L0ATile<bfloat16_t> a(m, mad_k);
+    constexpr L0BTile<bfloat16_t> b(256, mad_k);
     constexpr L0CTile<float> c(m, 256);
     static_assert(w.offset(2) <= kL1SizeBytes && a.offset(2 * splits) <= kL0ASizeBytes);
     static_assert(b.offset(2) <= kL0BSizeBytes && c.offset(splits) <= kL0CSizeBytes);
@@ -38,33 +42,37 @@ __aicore__ inline void aic_index_q(
     constexpr PipeEvent<PIPE_MTE1, PIPE_M> ready_l0{0};
     notify<PIPE_MTE1, PIPE_MTE2, 2>(free_l1);
     notify<PIPE_M, PIPE_MTE1, 2>(free_l0);
-    for (uint32_t k = 0; k < rank; k += 128) {
-        const uint32_t s = (k / 128) & 1;
+    for (uint32_t k = 0; k < rank; k += block_k) {
+        const uint32_t width = rank - k < block_k ? rank - k : block_k;
+        const uint32_t s = (k / block_k) & 1;
         wait(free_l1, s);
         set_mte2_nz(1, 1, Rows, 0);
         asc_copy_gm2l1_nd2nz(x[s].ptr(), qr + k, rank * sizeof(bfloat16_t),
-                             cache, tokens, 128, 0, false);
+                             cache, tokens, width, 0, false);
         set_mte2_nz(1, 1, 256, 0);
         asc_copy_gm2l1_nd2nz(w[s].ptr(), weight + core * 256 * rank + k,
-                             rank * sizeof(bfloat16_t), cache, 256, 128, 0, false);
+                             rank * sizeof(bfloat16_t), cache, 256, width, 0, false);
         notify(ready_l1, s);
         wait(ready_l1, s);
-        for (uint32_t t = 0; t < 2; ++t) {
+        // The host guarantees R % 128 == 0, including a possible
+        // two-MAD tail. Only the L0 slot wraps, never the L1 offset.
+        for (uint32_t off = 0; off < width; off += mad_k) {
+            const uint32_t t = (off / mad_k) & 1;
             wait(free_l0, t);
             // BF16 NZ coordinates are in 16x16 fractals. Both row halves
             // reuse the same B tile, with independent FP32 accumulators.
-            asc_copy_l12l0b(b[t].ptr(), w[s].ptr(), 0, t * 4, 16, 4, 16, 16);
+            asc_copy_l12l0b(b[t].ptr(), w[s].ptr(), 0, off / 16, 16, 4, 16, 16);
             for (uint32_t v = 0; v < splits; ++v) {
-                asc_copy_l12l0a(a[t * splits + v].ptr(), x[s].ptr(), v * (m / 16), t * 4,
+                asc_copy_l12l0a(a[t * splits + v].ptr(), x[s].ptr(), v * (m / 16), off / 16,
                                    m / 16, 4, Rows / 16, m / 16);
             }
             notify(ready_l0, t);
             wait(ready_l0, t);
-            const bool last = k + 128 == rank && t == 1;
+            const bool last = k + off + mad_k == rank;
             for (uint32_t v = 0; v < splits; ++v) {
-                asc_mmad(c[v].ptr(), a[t * splits + v].ptr(), b[t].ptr(), m, 64, 256,
+                asc_mmad(c[v].ptr(), a[t * splits + v].ptr(), b[t].ptr(), m, mad_k, 256,
                          last ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
-                         true, false, k == 0 && t == 0);
+                         true, false, k == 0 && off == 0);
                 if (last) {
                     copy_l0c_to_ub_bf16(kIndexDot, c[v], m, 256, v);
                     set_intra_block(PIPE_FIX, v, kIndexReady);

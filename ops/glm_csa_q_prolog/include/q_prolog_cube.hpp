@@ -619,8 +619,7 @@ __aicore__ inline void aic_stage2_gemm_pipelined(
 // latency is unchanged while prefill B-side traffic is halved.
 //   - BLOCK_N = 512 (= 1 complete Query Head!), BLOCK_K = 256
 //   - MAD_M = 32 (sub-tile m_sub -> AIV m_sub & 1), MAD_N = 512, MAD_K = 64
-//   - L1 layout is sized for BLOCK_M = 128 with 2 stages: A 32KBx2 + B 128KBx2
-//     + SF 72KB = 388 KB <= 512 KB.
+//   - L1: 2 B slots (256 KiB), 3 SF slots (60 KiB), up to 192 KiB for A.
 //   - Eliminates ALL [T, H*D] GM write + GM read traffic (224~448 MB saved)!
 //   - Overlaps 100% of UnitRmsNorm Vector work behind wq_b Cube execution!
 // ============================================================================
@@ -672,11 +671,7 @@ static_assert(kStage4UbGammaAddr + kStage4HeadDim * sizeof(bfloat16_t) <= kUBUsa
 inline constexpr uint32_t kS4BlockN = kStage4HeadDim;
 inline constexpr uint32_t kS4BlockK = 256;  // measured cold T=8/48/96/192: 256 beats 128 (e.g. T48 87->84us, T192 156->142us).
 inline constexpr uint32_t kS4MadK = 64;
-inline constexpr uint32_t kS4NumL1Stages = 2;  // With K=256, A 32KB + B 128KB = 160KB per stage, so only
-                                                // 2 stages fit in 512KB L1 (3 would need 480KB and still leave no
-                                                // room for the SF tiles). Stage 4 is MTE2-bound: 256-wide B rows
-                                                // (512B contiguous vs 128B) cut far more MTE2 time than the
-                                                // shallower ring costs (measured cold, T=8..192).
+inline constexpr uint32_t kS4NumL1Stages = 2;
 inline constexpr uint32_t kS4NumL0Stages = 2;
 inline constexpr uint32_t kS4NumCDStages = 4;  // v4.1: use the full L0C (4 x 32x512xFP32 = 256 KB)
 inline constexpr uint32_t kS4SfPairsPerBlock = kS4BlockK / kMxSfDivisor;
@@ -684,15 +679,24 @@ static_assert(kMxSfFractalPairs % kS4SfPairsPerBlock == 0, "SF chunk must fill f
 inline constexpr uint32_t kS4SfKBlocks = kMxSfFractalPairs / kS4SfPairsPerBlock;
 inline constexpr uint32_t kS4SfChunkPairs = kS4SfKBlocks * kS4SfPairsPerBlock;
 inline constexpr uint32_t kS4NumSfStages = 3;
-inline constexpr L1Tile<float8_e4m3_t> kS4L1a(kStage4BlockM, kS4BlockK, 0);
-inline constexpr L1Tile<float8_e4m3_t> kS4L1b(kS4BlockN, kS4BlockK, kS4L1a.offset(kS4NumL1Stages));
+// Keep the prestaged weight ring at a fixed address. The A region can hold
+// six 128-row or eight 96-row K blocks, including the entire R=1536 query.
+inline constexpr L1Tile<float8_e4m3_t> kS4L1b(kS4BlockN, kS4BlockK);
 inline constexpr L1Tile<int16_t> kS4L1Sfa(kStage4BlockM, kS4SfChunkPairs, kS4L1b.offset(kS4NumL1Stages));
 inline constexpr L1Tile<int16_t> kS4L1Sfb(kS4BlockN, kS4SfChunkPairs, kS4L1Sfa.offset(kS4NumSfStages));
-static_assert(kS4L1Sfb.offset(kS4NumL1Stages) <= kL1SizeBytes, "Stage 4 L1 overflow");
+inline constexpr uintptr_t kS4AStart = kS4L1Sfb.offset(kS4NumSfStages);
+inline constexpr uint32_t kS4ABytes = 192 * 1024;
+inline constexpr uint32_t kS4DecodeRows = 96;
+inline constexpr uint32_t kS4DecodeSlots = kS4ABytes / (kS4DecodeRows * kS4BlockK);
+inline constexpr uint32_t kS4FullSlots = kS4ABytes / (kStage4BlockM * kS4BlockK);
+static_assert(kS4AStart + kS4ABytes <= kL1SizeBytes, "Stage 4 L1 overflow");
+static_assert(kS4FullSlots >= kS4NumL1Stages && kS4DecodeSlots >= kS4NumL1Stages);
+static_assert(kS4DecodeRows % kFracMN == 0 && kS4DecodeRows <= kStage4BlockM);
+inline constexpr uint32_t kS4MaxSubs = kStage4BlockM / kStage4MadM;
 inline constexpr L0ATile<float8_e4m3_t> kS4L0a(kStage4MadM, kS4MadK, 0);
 inline constexpr L0BTile<float8_e4m3_t> kS4L0b(kS4BlockN, kS4MadK, 0);
 inline constexpr L0CTile<float> kS4L0c(kStage4MadM, kS4BlockN, 0);
-static_assert(kS4L0a.offset(kS4NumL0Stages) <= kL0ASizeBytes, "Stage 4 L0A overflow");
+static_assert(kS4L0a.offset(kS4NumL0Stages * kS4MaxSubs) <= kL0ASizeBytes, "Stage 4 L0A overflow");
 static_assert(kS4L0b.offset(kS4NumL0Stages) <= kL0BSizeBytes, "Stage 4 L0B overflow");
 static_assert(kS4L0c.offset(kS4NumCDStages) <= kL0CSizeBytes, "Stage 4 L0C overflow");
 
@@ -766,7 +770,6 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
     constexpr uint32_t kSFKBlocks = kS4SfKBlocks;
     constexpr uint32_t kSfChunkPairs = kS4SfChunkPairs;
     constexpr uint32_t kNumSfStages = kS4NumSfStages;
-    constexpr L1Tile<float8_e4m3_t> l1a = kS4L1a;
     constexpr L1Tile<float8_e4m3_t> l1b = kS4L1b;
     constexpr L1Tile<int16_t> l1_sfa = kS4L1Sfa;
     constexpr L1Tile<int16_t> l1_sfb = kS4L1Sfb;
@@ -779,6 +782,16 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
     const uint32_t total_tiles = num_m_blocks * num_heads;
     const uint32_t sf_k_stride = r_dim / kMxSfDivisor;
 
+    // Single M tile: each additional head on this core consumes exactly the
+    // same Q-LoRA and scales. Keep both immutable after the first head.
+    // Multi-tile prefill and larger ranks retain the two-slot streaming path.
+    const bool compact = shape_m <= kS4DecodeRows;
+    const uint32_t a_rows = compact ? kS4DecodeRows : kStage4BlockM;
+    const L1Tile<float8_e4m3_t> l1a(a_rows, BLOCK_K, kS4AStart);
+    const bool keep_q = num_m_blocks == 1 && num_heads > kNumAICores &&
+                        num_k_blocks <= (compact ? kS4DecodeSlots : kS4FullSlots) &&
+                        num_k_blocks <= kNumSfStages * kSFKBlocks;
+
     // CANN 9.3 API: 0-arg call enables N-direction (row-by-row) L0C fractal generation,
     // required by the asc_copy_l0c2gm/l0c2ub nz2nd row-major readout (DeepGEMM-Ascend style).
     asc_set_mmad_direction_n();
@@ -787,8 +800,6 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
     constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> ev_mte1_mte2{0};
     constexpr PipeEvent<PIPE_MTE1, PIPE_M> ev_mte1_m{0};
     constexpr PipeEvent<PIPE_M, PIPE_MTE1> ev_m_mte1{0};
-    // S5: B ping-pong cycled per k_mad (not per m_sub), see aic_mxfp8_gemm_to_gm.
-    constexpr PipeEvent<PIPE_M, PIPE_MTE1> ev_m_bfree{2};
     // v4.1: one FIX->M credit per L0C slot (see the L0C-slot reuse guard below).
     constexpr PipeEvent<PIPE_FIX, PIPE_M> ev_fix_m{1};
     // v4.1: SF owns an event space (DeepGEMM-Ascend kSFEventBase pattern) instead of
@@ -802,13 +813,11 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
     notify<PIPE_MTE1, PIPE_MTE2, kNumSfStages>(ev_sf_free);
     notify<PIPE_M, PIPE_MTE1, kNumL0Stages>(ev_m_mte1);
     uint32_t cd_fixed[4] = {0u, 0u, 0u, 0u};  // FIX->M credit outstanding per L0C slot
-    notify<PIPE_M, PIPE_MTE1, 2>(ev_m_bfree);
 
-    uint32_t l0_stage = 0;
     uint32_t cd_stage = 0;
     uint32_t aiv_step[2] = {0, 0};
     uint32_t l1_tiles_issued = 0;
-    uint32_t b_slot = 0;
+    uint32_t ab_slot = 0;
     // SF chunk counter continued across tiles (safety argument in Stage 2).
     const uint32_t num_k_chunks = ceil_div(num_k_blocks, kSFKBlocks);
     uint32_t tile_seq = 0;
@@ -831,6 +840,7 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
         const uint32_t n_base = head_idx * BLOCK_N;
         const uint32_t m_actual = (m_base + blk_m <= shape_m) ? blk_m : (shape_m - m_base);
         const uint32_t num_m_sub = ceil_div(m_actual, MAD_M);
+        const bool load_q = !keep_q || tile_idx == tiles_begin;
 
         for (uint32_t k_blk = 0; k_blk < num_k_blocks; ++k_blk) {
             const uint32_t k_base = k_blk * BLOCK_K;
@@ -842,10 +852,14 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
 
             const bool preloaded_bs = (tile_idx == tiles_begin) && (k_blk < prestaged_kblocks);
 
+            const auto a_tile = l1a[keep_q ? k_blk : s];
+            const auto a_sf = l1_sfa[keep_q ? k_blk / kSFKBlocks : sf_s];
             wait(ev_mte1_mte2, s);
-            copy_gm_fp8_to_l1(l1a[s],
-                              gm_ql_fp8 + static_cast<uint64_t>(m_base) * r_dim + k_base,
-                              r_dim, m_actual, k_actual, l2_a_ctrl);
+            if (load_q) {
+                copy_gm_fp8_to_l1(a_tile,
+                                  gm_ql_fp8 + static_cast<uint64_t>(m_base) * r_dim + k_base,
+                                  r_dim, m_actual, k_actual, l2_a_ctrl);
+            }
             if (!preloaded_bs) {
                 const uint64_t b_off = b_block_major
                     ? (static_cast<uint64_t>(head_idx) * num_k_blocks + k_blk) * (BLOCK_N * BLOCK_K)
@@ -865,9 +879,11 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
                 const uint32_t chunk_pairs = (sf_k_stride - pair_base < kSfChunkPairs)
                                                  ? sf_k_stride - pair_base
                                                  : kSfChunkPairs;
-                copy_gm_sf_kmajor_to_l1(l1_sfa[sf_s],
-                                        gm_ql_sf + static_cast<uint64_t>(m_base) * sf_k_stride + pair_base,
-                                        sf_k_stride, m_actual, chunk_pairs, l2_a_ctrl);
+                if (load_q) {
+                    copy_gm_sf_kmajor_to_l1(a_sf,
+                                            gm_ql_sf + static_cast<uint64_t>(m_base) * sf_k_stride + pair_base,
+                                            sf_k_stride, m_actual, chunk_pairs, l2_a_ctrl);
+                }
                 if (!preloaded_bs) {
                     copy_gm_sf_kmajor_to_l1(l1_sfb[sf_s],
                                             gm_w_qb_sf + static_cast<uint64_t>(n_base) * sf_k_stride + pair_base,
@@ -888,9 +904,12 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
                 const bool is_first_k = (k_blk == 0 && k_mad == 0);
                 const bool is_last_k = (k_blk == num_k_blocks - 1 && k_mad + MAD_K >= k_actual);
 
-                // S5: B does not vary with m_sub -- load once per k_mad into l0b[b_slot].
-                wait(ev_m_bfree, b_slot);
-                const auto l0b_t = l0b[b_slot].as_mad_aligned(BLOCK_N, k_len);
+                // One L0 credit covers B and *all* its M slices. The two
+                // groups are disjoint, so MTE1 can fill the next K step
+                // while Cube reads this group, even at four M slices.
+                wait(ev_m_mte1, ab_slot);
+                const uint32_t a_base = ab_slot * kS4MaxSubs;
+                const auto l0b_t = l0b[ab_slot].as_mad_aligned(BLOCK_N, k_len);
                 copy_l1_to_l0b_fp8(l0b_t, l1b[s], 0, k_mad);
                 copy_l1_to_l0b_mx(l0b_t, l1_sfb[sf_s], 0,
                                   static_cast<uint16_t>(k_within_chunk * kSfPairsPerBlock +
@@ -899,35 +918,32 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
                 for (uint32_t m_sub = 0; m_sub < num_m_sub; ++m_sub) {
                     const uint32_t m_off = m_sub * MAD_M;
                     const uint32_t m_len = (m_off + MAD_M <= m_actual) ? MAD_M : (m_actual - m_off);
-                    const uint32_t cur_l0 = l0_stage;
+                    const auto a = l0a[a_base + m_sub].as_mad_aligned(m_len, k_len);
+                    copy_l1_to_l0a_fp8(a, a_tile, m_off, k_mad);
+                    copy_l1_to_l0a_mx(a, a_sf, m_off,
+                                      static_cast<uint16_t>(k_within_chunk * kSfPairsPerBlock +
+                                                            k_mad / kMxSfDivisor));
+                }
+                notify(ev_mte1_m, ab_slot);
+                wait(ev_mte1_m, ab_slot);
+
+                for (uint32_t m_sub = 0; m_sub < num_m_sub; ++m_sub) {
+                    const uint32_t m_off = m_sub * MAD_M;
+                    const uint32_t m_len = (m_off + MAD_M <= m_actual) ? MAD_M : (m_actual - m_off);
                     const uint32_t cur_cd = (cd_stage + m_sub) % kNumCDStages;
 
-                    const auto l0a_t = l0a[cur_l0].as_mad_aligned(m_len, k_len);
+                    const auto l0a_t = l0a[a_base + m_sub].as_mad_aligned(m_len, k_len);
                     const auto l0c_t = l0c[cur_cd].as_mad_aligned(m_len, BLOCK_N);
 
-                    // v4.1 L0C-slot reuse guard. A tile now holds up to 8 sub-tiles and
-                    // the ring has kNumCDStages slots, so a slot is re-entered inside
-                    // the same tile and across tiles. The first (clearing) MAD of a
-                    // sub-tile must not overwrite a slot that FIX is still reading into
-                    // the AIV UB: FIX can lag whenever the AIV epilogue applies
-                    // backpressure (EpiFree). One FIX->M credit per slot.
-                    if (k_blk == 0 && cd_fixed[cur_cd] != 0u) {
+                    // FIX may still be draining an older head into AIV UB.
+                    if (is_first_k && cd_fixed[cur_cd] != 0u) {
                         wait(ev_fix_m, cur_cd);
                         cd_fixed[cur_cd] = 0u;
                     }
-                    wait(ev_m_mte1, cur_l0);
-                    copy_l1_to_l0a_fp8(l0a_t, l1a[s], m_off, k_mad);
-                    copy_l1_to_l0a_mx(l0a_t, l1_sfa[sf_s], m_off,
-                                      static_cast<uint16_t>(k_within_chunk * kSfPairsPerBlock +
-                                                            k_mad / kMxSfDivisor));
-                    notify(ev_mte1_m, cur_l0);
-
-                    wait(ev_mte1_m, cur_l0);
                     mad_mx_fp8(l0c_t, l0a_t, l0b_t, m_len, BLOCK_N, k_len,
                                is_last_k ? asc_unit_flag_mode::ENABLE_UPDATE
                                          : asc_unit_flag_mode::ENABLE_KEEP,
                                is_first_k);
-                    notify(ev_m_mte1, cur_l0);
 
                     if (is_last_k) {
                         const uint8_t target_aiv = static_cast<uint8_t>(m_sub & 1u);  // sub-tiles alternate between the two AIVs
@@ -948,10 +964,9 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
                                         static_cast<uint8_t>(kStage4EpiReadyBase + ub_s));
                         ++aiv_step[target_aiv];
                     }
-                    l0_stage ^= 1u;
                 }
-                notify(ev_m_bfree, b_slot);
-                b_slot ^= 1u;
+                notify(ev_m_mte1, ab_slot);
+                ab_slot ^= 1u;
             }
             notify(ev_mte1_mte2, s);
             if (k_within_chunk == kSFKBlocks - 1u || k_blk == num_k_blocks - 1u) {
@@ -969,6 +984,7 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
             const uint32_t ub_s = (aiv_step[aiv] - pending + k) % kStage4NumEpiStages;
             wait_intra_block(PIPE_FIX, aiv, static_cast<uint8_t>(kStage4EpiFreeBase + ub_s));
         }
+    }
     // Drain outstanding FIX->M credits so no stale notify survives on these event ids.
     for (uint32_t slot = 0; slot < kNumCDStages; ++slot) {
         if (cd_fixed[slot] != 0u) {
@@ -976,12 +992,10 @@ __aicore__ inline void aic_stage4_wqb_fused_d512(
             cd_fixed[slot] = 0u;
         }
     }
-    }
 
     wait<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>(ev_mte1_mte2);
     wait<PIPE_MTE1, PIPE_MTE2, kNumSfStages>(ev_sf_free);
     wait<PIPE_M, PIPE_MTE1, kNumL0Stages>(ev_m_mte1);
-    wait<PIPE_M, PIPE_MTE1, 2>(ev_m_bfree);  // drain residual B-slot credits (see Stage 2 note)
 }
 
 template <bool kHasGamma>
