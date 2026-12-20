@@ -572,6 +572,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
+            if (
+                getattr(self, "_is_csa_model", False)
+                and buffers.seq_lens.device.type == "npu"
+            ):
+                from sglang.srt.hardware_backend.npu.glm_nextn_teacher import capture_top1
+
+                capture_top1(ret, bs)
             return ret
 
         def run_once():
@@ -679,6 +686,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 raise ValueError(
                     "NEXTN teacher requires current per-token hidden states"
                 )
+
+        if csa_replay and buffers.seq_lens.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.glm_draft_replay import prepare_replay
+
+            if prepare_replay(self, forward_batch, bs, select_index=select_index):
+                return self._replay_teacher(forward_batch, bs, raw_bs)
 
         if bs * self.captured_req_width != num_tokens:
             buffers.seq_lens.fill_(self.seq_len_fill_value)
@@ -860,6 +873,25 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 self._kv_writes_done_event(shared_read_ends)
             )
 
+        hidden = out.hidden_states[:raw_bs]
+        seed = getattr(out, "nextn_seed", None)
+        if seed is not None:
+            from sglang.srt.hardware_backend.npu.glm_nextn_teacher import detach_seed
+
+            draft = getattr(self.eagle_worker, "cuda_graph_runner", None)
+            detached = detach_seed(
+                hidden,
+                seed[1][:raw_bs],
+                self.keep_hidden_in_place,
+                inputs=getattr(draft, "nextn_inputs", None),
+            )
+            if detached is not None:
+                return LogitsProcessorOutput(
+                    next_token_logits=out.next_token_logits[:raw_bs],
+                    hidden_states=detached[0],
+                    nextn_seed=detached[1],
+                )
+
         out = LogitsProcessorOutput(
             # None when the megakernel's draft_extend kept the logits
             next_token_logits=(
@@ -869,10 +901,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             ),
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.
-            hidden_states=(
-                out.hidden_states[:raw_bs]
-                if self.keep_hidden_in_place
-                else out.hidden_states[:raw_bs].clone()
-            ),
+            hidden_states=hidden if self.keep_hidden_in_place else hidden.clone(),
         )
         return out

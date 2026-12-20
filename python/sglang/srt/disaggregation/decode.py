@@ -4432,14 +4432,29 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
-        # Schedule decode batch
+        # Keep filtering, retraction, and admission ahead of the DP vote.
+        # Only local KV preparation can move behind the gather submission.
+        overlap = _is_npu and getattr(self.future_map, "nextn_overlap", False)
         if running_batch.is_empty():
             ret = None
         else:
-            running_batch = self.update_running_batch(running_batch)
-            ret = running_batch if not running_batch.is_empty() else None
+            updated = (
+                self.update_running_batch(running_batch, defer_decode_prepare=True)
+                if overlap
+                else self.update_running_batch(running_batch)
+            )
+            if updated is not None:
+                running_batch = updated
+            ret = updated if updated is not None and not updated.is_empty() else None
 
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
+        if overlap and ret is not None and self.dp_attn_adapter.get_require_mlp_sync():
+            ret = self.dp_attn_adapter.prepare_mlp_sync_batch(
+                ret, during_sync=ret.prepare_for_decode
+            )
+        else:
+            if overlap and ret is not None:
+                ret.prepare_for_decode()
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
@@ -4481,8 +4496,13 @@ class SchedulerDisaggregationDecodeMixin:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
         return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            (
+                (_is_npu and getattr(self.future_map, "nextn_overlap", False))
+                or (
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+                    and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+                )
+            )
             and get_schedule().launches_before_result
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse

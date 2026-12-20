@@ -16,6 +16,7 @@ def _request_slots(
     Live,
     Slots,
     KernelSlots,
+    NUM_FLAGS: tl.constexpr,
     BS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -25,7 +26,10 @@ def _request_slots(
     length = tl.load(Lengths + row, mask, 0)
     live = req > 0
     if Failed is not None:
-        live = live & (tl.load(Failed) == 0)
+        # Read sticky errors from this replay, after the ring snapshot.
+        flags = tl.arange(0, BLOCK)
+        bad = tl.load(Failed + flags, flags < NUM_FLAGS, 0).to(tl.int32)
+        live = live & (tl.sum(bad, 0) == 0)
     req = tl.where(live, req, 0)
     slot = req
     if Mapping is not None:
@@ -59,16 +63,23 @@ def prepare_request_slots(meta, batch, pool, req_pool):
         return False
     failures = getattr(getattr(pool, "mamba_pool", None), "kda_failures", None)
     block = 128
+    if failures is not None and (
+        failures.numel() > block
+        or failures.device != reqs.device
+        or not failures.is_contiguous()
+    ):
+        return False
     _request_slots[(triton.cdiv(meta.bs, block),)](
         reqs,
         lengths,
         mapping,
-        failures.any() if failures is not None else None,
+        failures,
         meta.reqs,
         meta.seq_lens,
         meta.valid,
         meta.state_slots,
         meta.kernel_slots,
+        failures.numel() if failures is not None else 0,
         meta.bs,
         block,
     )

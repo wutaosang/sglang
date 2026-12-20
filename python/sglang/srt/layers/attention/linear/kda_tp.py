@@ -115,6 +115,7 @@ class KdaTPBatch:
             self.pad = torch.empty(n, dtype=torch.bool, device=device)
         self.accepted = torch.empty_like(self.slots)
         self.owner_counts = torch.empty_like(self.slots[:bucket])
+        self._wire_counts = None
         self.pending = torch.empty_like(self.slots)
         self.history = torch.empty_like(self.slots)
         if fused and width == 1:
@@ -294,6 +295,13 @@ class KdaTPBatch:
         """Publish counts (including root) exactly once in original owner order."""
         if accept_lens.ndim != 1 or accept_lens.numel() > self.bucket or self.width < 2:
             raise ValueError("Invalid KDA accepted-length shape or verify width")
+        if self.desc.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.attention.kda_tp_commit import (
+                try_commit,
+            )
+
+            if try_commit(self, accept_lens):
+                return
         self.owner_counts.zero_()
         self.owner_counts[: accept_lens.numel()].copy_(accept_lens)
         k, gen, _, widths = self.desc.unbind(dim=1)

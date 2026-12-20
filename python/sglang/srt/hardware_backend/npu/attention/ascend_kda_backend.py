@@ -425,9 +425,20 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             elif not batch.forward_mode.is_decode():
                 raise ValueError("Non-speculative KDA TP requires single-token decode")
             req = batch.req_pool_indices[:bs]
-            rows.refresh(
-                req, self.req_to_token_pool.get_mamba_indices(req), batch.seq_lens[:bs]
-            )
+            positions = batch.seq_lens[:bs]
+            ep_rows = None
+            if req.device.type == "npu":
+                from .kda_tp_refresh import try_refresh
+
+                ep_rows = try_refresh(rows, req, self.req_to_token_pool, positions)
+            if ep_rows is None:
+                from sglang.srt.model_executor.kda_batch import kda_valid_rows
+
+                rows.refresh(
+                    req, self.req_to_token_pool.get_mamba_indices(req), positions
+                )
+                ep_rows = kda_valid_rows(batch, bs * self.kda_width)
+            batch.kda_valid_rows = ep_rows
         return rows
 
     def forward_megakda_tp(self, layer, rows, hidden_states):

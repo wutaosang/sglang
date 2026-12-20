@@ -97,6 +97,8 @@ def pad_with_sink(ids: Optional[torch.Tensor], n: int) -> Optional[torch.Tensor]
 class IterationIds:
     """The ids of one iteration, in every sub-pool, each computed once."""
 
+    _virtual_prefix: tuple[slice, torch.Tensor] | None = None
+
     def __init__(
         self,
         *,
@@ -201,6 +203,13 @@ class IterationIds:
         names."""
         return self._cols(self.write_virtual, cols)
 
+    def cache_virtual_prefix(self, prefix: torch.Tensor) -> None:
+        """Remember the compact leading columns produced alongside write_virtual."""
+        assert self.write_virtual is not None and prefix.ndim == 2
+        assert prefix.size(0) == self.req_pool_indices.numel()
+        assert prefix.dtype == self.write_virtual.dtype
+        self._virtual_prefix = (slice(0, prefix.size(1)), prefix.view(-1))
+
     def _cols(self, ids: Optional[torch.Tensor], cols: Optional[Cols]):
         if ids is None or cols is None:
             return ids
@@ -208,6 +217,11 @@ class IterationIds:
             return ids[cols.start : cols.stop]
         if isinstance(cols, torch.Tensor):
             return torch.where(cols >= 0, ids[cols.clamp(min=0)], 0)
+        # Never substitute virtual slots for a translated pool's write ids.
+        if ids is self.write_virtual and self._virtual_prefix is not None:
+            leading, prefix = self._virtual_prefix
+            if cols == leading:
+                return prefix
         bs = int(self.req_pool_indices.numel())
         if bs == 1:
             return ids[cols]

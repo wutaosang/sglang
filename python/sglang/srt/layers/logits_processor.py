@@ -328,6 +328,10 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    # Draft extend only. The graph owns the top-1 ids until the runner
+    # publishes an independent (probabilities, ids) pair on replay.
+    nextn_seed: Optional[Tuple[Optional[torch.Tensor], torch.Tensor]] = None
+
     def own_customized_info(self) -> None:
         """Copy this forward's typed customized_info rows to the host.
 

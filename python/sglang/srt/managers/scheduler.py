@@ -381,6 +381,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracke
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -1971,6 +1972,17 @@ class Scheduler(
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
         )
+
+        if (
+            _is_npu
+            and self.spec_algorithm == SpeculativeAlgorithm.EAGLE
+            and not needs_confidence_relay
+            and not self.enable_hisparse
+        ):
+            draft = getattr(self.draft_worker, "draft_worker", None)
+            runner = getattr(draft, "cuda_graph_runner", None)
+            if getattr(runner, "nextn_inputs", None) is not None:
+                self.future_map.enable_nextn_overlap()
 
         self._confidence_budget_prepare = None
         if (
@@ -5540,7 +5552,9 @@ class Scheduler(
             and req.next_output_finishes_by_length()
         ]
 
-    def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
+    def update_running_batch(
+        self, batch: ScheduleBatch, *, defer_decode_prepare: bool = False
+    ) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
         initial_bs = batch.batch_size()
 
@@ -5627,8 +5641,12 @@ class Scheduler(
         if batch.is_empty():
             return batch
 
-        # Update batch tensors
-        batch.prepare_for_decode()
+        if defer_decode_prepare:
+            # DP votes need the final row count and mode, not the speculative
+            # KV reservation. The decode loop issues it during the CPU gather.
+            batch.forward_mode = ForwardMode.DECODE
+        else:
+            batch.prepare_for_decode()
         return batch
 
     def record_batch_in_overlap(self, batch: ScheduleBatch):

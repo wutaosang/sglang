@@ -42,18 +42,9 @@ _SYMM_BUFFERS_BY_HANDLE: dict[int, int] = {}
 # registers the workspace in _SYMM_BUFFERS and owns its lifetime.
 _STAGE4_ROUTES: dict[torch.distributed.ProcessGroup, DecodePodRoute] = {}
 _NEXT_BUFFER_ID = 0
-# Set when a POD topology already allocated the group's SymmBuffer, so the
-# generic allocator must not create a second one on the same group.
-_POD_OWNS_BUFFERS = False
-
-
-def mark_pod_owns_buffers() -> None:
-    global _POD_OWNS_BUFFERS
-    _POD_OWNS_BUFFERS = True
-
-
-def pod_owns_buffers() -> bool:
-    return _POD_OWNS_BUFFERS
+# Target-owned POD plans, indexed by EP group, geometry and row budgets.
+# NEXTN reuses the handles and registered ids, never the layer weights.
+_POD_WORKSPACES: dict[tuple, tuple[object, dict[int, DecodePodRoute]]] = {}
 
 
 class _BufferRegistration(NamedTuple):
@@ -682,9 +673,9 @@ def _deep_gemm_mega_moe_op(
                 else topk_weights * routed_scaling_factor
             )
         if buf_id in _FAKE_TOPK:
-            # Both gate paths use -1 to exclude padding and rejected tokens.
-            ids = buffer.topk_idx[:num_tokens]
-            ids.copy_(_FAKE_TOPK[buf_id][:num_tokens].masked_fill(ids < 0, -1))
+            from sglang.kernels.ops.mega_moe.npu_fake_topk import apply_fake_topk_
+
+            apply_fake_topk_(buffer.topk_idx, _FAKE_TOPK[buf_id], num_tokens)
     else:
         # Empty rank: the launch still exposes one dummy row (y has one row), so
         # invalidate that row.  Rows past num_tokens are never scanned.
@@ -1027,7 +1018,7 @@ def forward_deep_gemm_mega_moe(
 
     staged_rows = getattr(experts, "_mega_moe_x_in_buffer", None)
     experts._mega_moe_x_in_buffer = None
-    x_in_buffer = staged_rows is not None and int(staged_rows) == num_tokens
+    x_in_buffer = reuse_pending and staged_rows == num_tokens
     config = experts.moe_runner_config
     num_shared_experts = 0 if not fused_shared else moe.n_shared_experts
     layer = experts
@@ -1146,14 +1137,20 @@ def _select_pod_route(moe, rows: int, forward_batch):
             return stage4
     dispatcher = getattr(moe.experts, "dispatcher", None)
     routes = getattr(dispatcher, "_deepgemm_pod_routes", None)
-    if not routes:
+    # A locally idle/decode rank can have the same row count as a peer
+    # running prefill. Both must launch the same collective.
+    if not routes or getattr(forward_batch, "is_extend_in_batch", False):
         return None
     from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import (
         select_decode_pod_route,
     )
 
     return select_decode_pod_route(
-        routes, rows, forward_batch.forward_mode, dispatcher.ep_size
+        routes,
+        rows,
+        forward_batch.forward_mode,
+        dispatcher.ep_size,
+        draft=getattr(moe, "is_nextn", False),
     )
 
 
@@ -1241,10 +1238,25 @@ def allocate_deep_gemm_mega_moe_buffers(
             for module in modules:
                 module.experts._stage4_route = route
 
+    # Enter the startup agreement from the common launch configuration, even
+    # on a rank with no local target plan. Never repeat it during a forward.
+    if (
+        is_draft_worker
+        and not requested
+        and envs.SGLANG_NPU_DEEPGEMM_POD_TOPOLOGY.is_set()
+        and deep_gemm_unified_enabled()
+    ):
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_pod import bind_draft_pod
+
+        parallel = get_parallel()
+        if parallel.moe_ep_group is None:
+            return
+        bind_draft_pod(model, DeepseekV2MoE, parallel, _POD_WORKSPACES)
+
     # A POD topology owns the buffer: a second SymmBuffer on the same group
     # breaks the provider's peermem base lookup. A topology that fell back to
     # MTE (single host, too few AICs) still needs this allocator.
-    if pod_owns_buffers():
+    if _POD_WORKSPACES:
         return
 
     capacity = _buffer_capacity()
@@ -1294,6 +1306,7 @@ def destroy_deep_gemm_mega_moe_buffers() -> None:
     for buffer in _SYMM_BUFFERS.values():
         buffer.destroy()
     _STAGE4_ROUTES.clear()
+    _POD_WORKSPACES.clear()
     _SYMM_BUFFERS.clear()
     _FAKE_TOPK.clear()
     _SYMM_BUFFER_IDS.clear()

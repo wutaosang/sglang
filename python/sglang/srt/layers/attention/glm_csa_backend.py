@@ -641,9 +641,10 @@ class GlmCsaMetadata:
         self.is_extend = is_extend
         self._ring_size = pool.csa_ring_size
         self._token_table = req_to_token
+        # Verify also has fixed-width rows. Keep the request/slot check
+        # in the graph even when its page tables were staged on a side stream.
         self._fuse_step = (
             self._fused_metadata
-            and not is_verify
             and self.raw_width <= 7
             and _graph_ops.enabled("FUSE_DRAFT_META")
         )
@@ -2392,23 +2393,67 @@ class GlmCsaAttnBackend:
         first draft position -- the same origin the compressor writes from.
         """
         bs = forward_batch.batch_size
-        rows = forward_batch.req_pool_indices[:bs].long()
         if bs == 0:
             pool.clear_verify_snapshot()
             return
-        width = int(forward_batch.spec_info.draft_token_num)
-        prefix = forward_batch.seq_lens[:bs].long()
+        cls._open_ring_window(
+            pool,
+            table,
+            forward_batch.req_pool_indices[:bs],
+            forward_batch.seq_lens[:bs],
+            int(forward_batch.spec_info.draft_token_num),
+            "target",
+            forward_batch.positions,
+            num_padding=getattr(forward_batch, "num_padding", None),
+            expected_epoch=getattr(forward_batch.spec_info, "csa_epoch", None),
+        )
+
+    @classmethod
+    def _open_ring_window(
+        cls, pool, table, rows, prefix, width, role, positions, **kwargs
+    ):
         # Keep the same old P for the scheduler, KDA and CSA. These guards
         # run outside capture, including when graph replay is unavailable.
-        cls._check_window(pool, table, rows, prefix, width, forward_batch.positions)
-        pool.snapshot_verify_rings(
+        if rows.device.type == "npu" and get_parallel().kda_tp_size > 1:
+            from sglang.srt.hardware_backend.npu.attention.glm_csa_window_start import (
+                snapshot_plan,
+            )
+
+            plan = snapshot_plan(
+                pool,
+                table,
+                rows,
+                prefix,
+                width,
+                role,
+                positions,
+                cls._csa_ratio,
+                cls._csa_max_nblk_cap,
+            )
+            if plan is not None:
+                return pool.snapshot_verify_rings(
+                    rows=rows,
+                    slots=None,
+                    prefix=prefix,
+                    width=width,
+                    role=role,
+                    fused_snapshot=plan,
+                    **kwargs,
+                )
+
+        if role == "target":
+            rows, prefix = rows.long(), prefix.long()
+        if role == "proposal" and positions is not None:
+            KdaCheck.PROPOSAL.require(pool, (positions == prefix).all())
+            positions = None
+        cls._check_window(pool, table, rows, prefix, width, positions)
+        return pool.snapshot_verify_rings(
             rows=rows,
             slots=_csa_state_slots(rows, table),
             prefix=prefix,
             width=width,
-            role="target",
-            num_padding=getattr(forward_batch, "num_padding", None),
-            expected_epoch=getattr(forward_batch.spec_info, "csa_epoch", None),
+            role=role,
+            **kwargs,
         )
 
     @classmethod
@@ -2455,20 +2500,10 @@ class GlmCsaAttnBackend:
             yield
             return
         role = "proposal" if accept_lens is None else "teacher"
-        # Proposal launches one token at a time. Check its initial
-        # position here, and validate the entire reserved write window.
-        if role == "proposal" and positions is not None:
-            KdaCheck.PROPOSAL.require(pool, (positions == prefix).all())
-            positions = None
-        cls._check_window(pool, table, rows, prefix, width, positions)
-        epoch = pool.snapshot_verify_rings(
-            rows=rows,
-            slots=_csa_state_slots(rows, table),
-            prefix=prefix,
-            width=width,
-            role=role,
-        )
-        keep = torch.zeros_like(prefix)
+        epoch = cls._open_ring_window(pool, table, rows, prefix, width, role, positions)
+        keep = getattr(pool._verify_snapshot, "zero_keep", None)
+        if keep is None:
+            keep = torch.zeros_like(prefix)
         try:
             yield
             if accept_lens is not None:
@@ -3847,11 +3882,19 @@ class GlmCsaAttnBackend:
             pool = self._runner.token_to_kv_pool
         if not state_indices.numel() and pool._verify_snapshot is None:
             return
+        steps = last_correct_step_indices.reshape(-1)
+        # The NPU window validator can count the root without a separate add.
+        options = {}
+        if state_indices.device.type == "npu" and isinstance(pool, GlmCsaTokenToKVPool):
+            options["accept_offset"] = 1
+        else:
+            steps = steps + 1
         pool.restore_verify_rings(
             rows=state_indices,
-            accept_lens=last_correct_step_indices.reshape(-1) + 1,
+            accept_lens=steps,
             role="target",
             epoch=pool._snapshot_epoch if csa_epoch is None else csa_epoch,
+            **options,
         )
 
     @staticmethod

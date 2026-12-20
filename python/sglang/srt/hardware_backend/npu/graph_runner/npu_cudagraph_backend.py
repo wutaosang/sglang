@@ -64,6 +64,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
+        self.glm_verify_graphs = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
@@ -486,6 +487,23 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
 
+        # Capture local sampling separately. Real batches can choose the stock
+        # sampler independently, without changing any TP/EP collective order.
+        runner = self._decode_runner
+        if (
+            getattr(runner, "_kda_tp", False)
+            and not runner.model_runner.is_draft_worker
+            and runner.capture_forward_mode.is_target_verify()
+            and getattr(runner.model_runner.token_to_kv_pool, "csa_ring_pool", None)
+            is not None
+            and not (self._memory_saver_adapter and self._memory_saver_adapter.enabled)
+        ):
+            from sglang.srt.hardware_backend.npu.glm_verify import GreedyVerify
+
+            self.glm_verify_graphs[shape_key] = GreedyVerify.capture(
+                runner, shape_key, out, self._capture_stream
+            )
+
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
 
@@ -633,6 +651,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self.glm_verify_graphs.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

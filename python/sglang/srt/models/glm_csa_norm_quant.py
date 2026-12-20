@@ -122,7 +122,7 @@ _pending_moe = ContextVar("nextn_moe_cast", default=None)
 
 
 class NextNMoENorm(RMSNorm):
-    """Feed BF16 to MegaGate and write the same rows as MXFP8 into Stage4."""
+    """Feed BF16 to MegaGate and write the same rows as MXFP8 into MegaMoE."""
 
     def prepare_input(self, boundary, hidden, batch, moe):
         from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
@@ -131,25 +131,26 @@ class NextNMoENorm(RMSNorm):
         )
 
         experts = moe.experts
-        route = getattr(experts, "_stage4_route", None)
-        if route is None:
-            return boundary.prepare(hidden, batch)
         experts._mega_moe_x_in_buffer = None
         setattr(experts, _PENDING_ROUTE_ATTR, _UNSET_PENDING_ROUTE)
         mode = batch.forward_mode
-        if not (mode.is_decode() or mode.is_draft_extend_v2()):
+        dispatcher = getattr(experts, "dispatcher", None)
+        if not (mode.is_decode() or mode.is_draft_extend_v2()) or (
+            getattr(experts, "_stage4_route", None) is None
+            and not getattr(dispatcher, "_deepgemm_pod_routes", None)
+        ):
             return boundary.prepare(hidden, batch)
 
         outputs = []
-        token = _pending_moe.set((self, moe, batch, route, outputs))
+        token = _pending_moe.set((self, moe, batch, outputs))
         try:
             x = boundary.prepare(hidden, batch)
         finally:
             _pending_moe.reset(token)
         # A TP/DP redistribution after the norm invalidates the local cast,
         # even when the resulting tensor has the same number of rows.
-        if len(outputs) == 1 and outputs[0] is x:
-            setattr(experts, _PENDING_ROUTE_ATTR, (x.shape[0], route))
+        if len(outputs) == 1 and outputs[0][0] is x:
+            setattr(experts, _PENDING_ROUTE_ATTR, (x.shape[0], outputs[0][1]))
             experts._mega_moe_x_in_buffer = x.shape[0]
         return x
 
@@ -163,27 +164,28 @@ class NextNMoENorm(RMSNorm):
             and post_residual_addition is None
             and quant_linear is None
         ):
-            _, moe, batch, route, outputs = ctx
-            result = self._stage_input(x, residual, moe, batch, route)
+            _, moe, batch, outputs = ctx
+            result = self._stage_input(x, residual, moe, batch)
             if result is not None:
-                y, residual_out = result
-                outputs.append(y)
-                return y if residual is None else result
+                y, residual_out, route = result
+                outputs.append((y, route))
+                return y if residual is None else (y, residual_out)
         return super().forward_npu(x, residual, post_residual_addition, quant_linear)
 
-    def _stage_input(self, x, residual, moe, batch, route):
+    def _stage_input(self, x, residual, moe, batch):
         from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
             _select_pod_route,
         )
 
-        buf = route.buffer
         if (
             x.ndim != 2
             or x.dtype != torch.bfloat16
             or not x.is_contiguous()
-            or not 0 < x.shape[0] <= buf.cap
-            or x.shape[1] != buf.x.shape[1]
-            or x.shape[1] > 32768
+            or x.shape[0] == 0
+            or not 0 < x.shape[1] <= 32768
+            or x.shape[1] % 128
+            or self.weight.shape != (x.shape[1],)
+            or self.weight.device != x.device
             or self.weight.dtype not in (torch.bfloat16, torch.float32)
             or not self.weight.is_contiguous()
         ):
@@ -191,23 +193,41 @@ class NextNMoENorm(RMSNorm):
         if residual is not None and (
             residual.shape != x.shape
             or residual.dtype != x.dtype
+            or residual.device != x.device
             or not residual.is_contiguous()
         ):
             return None
-        rows = x.shape[0]
+        # Resolve using the actual norm input. A V5 bucket may use a smaller
+        # workspace than the default MTE/V0 buffer on the same dispatcher.
+        rows, width = x.shape
+        route = _select_pod_route(moe, rows, batch)
+        if route is None:
+            return None
+        q = route.buffer.x[:rows]
+        sf = route.buffer.x_sf[:rows]
+        if (
+            q.shape != x.shape
+            or q.dtype != torch.float8_e4m3fn
+            or sf.shape != (rows, width // 64)
+            or sf.dtype != torch.int16
+            or q.device != x.device
+            or sf.device != x.device
+            or not q.is_contiguous()
+            or not sf.is_contiguous()
+        ):
+            return None
         cast = _load_norm_cast()
-        if cast is None or _select_pod_route(moe, rows, batch) is not route:
+        if cast is None:
             return None
 
-        # The kernel stores one E8M0 byte per 32 channels. Stage4 reads two
-        # adjacent bytes as a single 16-bit word, with identical row strides.
+        # Two E8M0 bytes per int16 word, with identical row strides.
         residual_out = None if residual is None else torch.empty_like(residual)
         _, _, y = cast(
             x,
             self.weight.data,
             self.variance_epsilon,
-            out=(buf.x[:rows], buf.x_sf[:rows].view(torch.uint8)),
+            out=(q, sf.view(torch.uint8)),
             residual=residual,
             residual_out=residual_out,
         )
-        return y, residual_out
+        return y, residual_out, route

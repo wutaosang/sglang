@@ -889,13 +889,15 @@ class Glm5NextDecoderLayer(nn.Module):
         )
         self.layer_id = layer_id
         self.is_nextn = is_nextn
-        self._kda_build_ep_mask = (
-            is_nextn or layer_id == 0
-        ) and get_parallel().kda_tp_size > 1
         # The MTP/NextN slot reuses the draft-local index 0, which is a KDA
         # layer in the target config. The checkpoint's MTP block is CSA, so the
         # draft must skip the KDA branch and take the CSA attention.
         self.is_linear_attn = (not is_nextn) and config.is_kda_layer(layer_id)
+        # A TP8 KDA first layer emits the EP mask with its owner descriptors.
+        # CSA-first targets and NEXTN do not run that prologue.
+        self._kda_build_ep_mask = (
+            is_nextn or (layer_id == 0 and not self.is_linear_attn)
+        ) and get_parallel().kda_tp_size > 1
         # Layer-level for the target: in a hybrid stack only the non-KDA layers
         # are CSA.  The NextN slot is the checkpoint's CSA block, so it takes
         # the model-level answer.
@@ -1082,6 +1084,15 @@ class Glm5NextDecoderLayer(nn.Module):
                 ),
                 hc_attn_post_pre=(
                     self.hc_attn_post_pre if self._mhc_attn_read_fused else None
+                ),
+                initial_hidden_size=(
+                    config.hidden_size
+                    if layer_id == 0
+                    and self.is_linear_attn
+                    and self._mhc_attn_read_fused
+                    and config.hc_mult == 4
+                    and get_parallel().kda_tp_size == 8
+                    else 0
                 ),
                 defer_ffn_post=self._mhc_full_fused,
                 is_last_layer=terminal,
@@ -1284,7 +1295,10 @@ class Glm5NextDecoderLayer(nn.Module):
         layer deferred its FFN write-back. Returns ``(layer_input, new_residual,
         h_res, h_post)`` or ``None`` to take the PyTorch path.
         """
-        if not self._mhc_attn_read_fused or h_post is None:
+        # At stack entry there is no previous FFN. The kernel broadcasts
+        # the embedding into four residual streams without a Post or clamp.
+        initial = residual is None and h_post is None
+        if not self._mhc_attn_read_fused or (residual is None) != (h_post is None):
             return None
         num_tokens, hidden_size = hidden_states.shape
         if num_tokens == 0 or hidden_states.dtype != torch.bfloat16:
@@ -1304,8 +1318,10 @@ class Glm5NextDecoderLayer(nn.Module):
         try:
             out = mhc_post_pre_full(
                 x=hidden_states,
-                residual=residual.reshape(num_tokens, hc_mult, hidden_size),
-                post_mix=h_post.reshape(num_tokens, hc_mult),
+                residual=(
+                    None if initial else residual.reshape(num_tokens, hc_mult, hidden_size)
+                ),
+                post_mix=None if initial else h_post.reshape(num_tokens, hc_mult),
                 fn=self.hc_attn_fn,
                 hc_scale=self.hc_attn_scale,
                 hc_base=self.hc_attn_base,
@@ -1863,11 +1879,15 @@ class Glm5NextModel(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
         device = hidden_states.device
-        zero_allocator = BumpAllocator(
-            buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
-            dtype=torch.float32,
-            device=device,
-        )
+        # Only the MLA path consumes this scratch. GLM-CSA and KDA both
+        # ignore zero_allocator, so avoid recording a memset on every replay.
+        zero_allocator = None
+        if not (is_npu() and getattr(self.config, "is_csa", False)):
+            zero_allocator = BumpAllocator(
+                buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
+                dtype=torch.float32,
+                device=device,
+            )
 
         has_gemm_output_zero_allocator = hasattr(
             self, "gemm_output_zero_allocator_size"
