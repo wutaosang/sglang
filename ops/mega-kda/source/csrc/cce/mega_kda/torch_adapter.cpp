@@ -15,6 +15,7 @@
 
 #include <ATen/ATen.h>
 #include <acl/acl.h>
+#include <acl/acl_rt.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/core/GradMode.h>
 #include <torch/library.h>
@@ -26,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 
 #include "op_host/mega_kda_dispatch.h"
@@ -303,7 +305,16 @@ at::Tensor mega_recurrent_kda_meta(
     const c10::optional<at::Tensor> &output_projection_weight_scale,
     const c10::optional<at::Tensor> &output_gate_a_weight_scale,
     const c10::optional<at::Tensor> &hidden_states_scale,
-    int64_t mx_quant_scale_alg)
+    int64_t mx_quant_scale_alg,
+    const c10::optional<at::Tensor> &seq_gather_src,
+    const c10::optional<at::Tensor> &seq_gather_dst,
+    const c10::optional<at::Tensor> &seq_pad_mask,
+    const c10::optional<at::Tensor> &seq_out_zero_mask,
+    const c10::optional<at::Tensor> &out,
+    const c10::optional<at::Tensor> &tp_peer_sym_ptrs,
+    int64_t tp_rank,
+    int64_t tp_world_size,
+    const c10::optional<at::Tensor> &tp_epoch)
 {
     const bool weight_mxfp8 = (qkv_projection_weight.scalar_type() == at::kFloat8_e4m3fn);
     const bool has_qkv_sc  = qkv_projection_weight_scale.has_value() && qkv_projection_weight_scale.value().defined();
@@ -312,6 +323,24 @@ at::Tensor mega_recurrent_kda_meta(
     const bool has_o_sc    = output_projection_weight_scale.has_value() && output_projection_weight_scale.value().defined();
     const bool has_ga_sc   = output_gate_a_weight_scale.has_value() && output_gate_a_weight_scale.value().defined();
     const bool has_hid_sc  = hidden_states_scale.has_value() && hidden_states_scale.value().defined();
+    const bool has_sg_src  = seq_gather_src.has_value() && seq_gather_src.value().defined();
+    const bool has_sg_dst  = seq_gather_dst.has_value() && seq_gather_dst.value().defined();
+    const bool has_pad_msk = seq_pad_mask.has_value() && seq_pad_mask.value().defined();
+    const bool has_out_msk = seq_out_zero_mask.has_value() && seq_out_zero_mask.value().defined();
+    const bool has_out     = out.has_value() && out.value().defined();
+    const bool has_tp      = (tp_world_size > 1);
+    TORCH_CHECK(tp_world_size >= 1 && tp_world_size <= static_cast<int64_t>(megakda::KDA_TP_MAX_WORLD),
+                "tp_world_size must be in [1, ", megakda::KDA_TP_MAX_WORLD, "], got ", tp_world_size);
+    TORCH_CHECK(tp_rank >= 0 && tp_rank < tp_world_size,
+                "tp_rank must be in [0, ", tp_world_size, "), got ", tp_rank);
+    if (has_tp) {
+        TORCH_CHECK(tp_peer_sym_ptrs.has_value() && tp_peer_sym_ptrs.value().defined(),
+                    "tp_world_size > 1 requires tp_peer_sym_ptrs");
+        TORCH_CHECK(tp_epoch.has_value() && tp_epoch.value().defined(),
+                    "tp_world_size > 1 requires tp_epoch");
+    }
+    TORCH_CHECK(!has_pad_msk || has_sg_src, "seq_pad_mask requires seq_gather_src");
+    TORCH_CHECK(!has_out_msk || has_sg_dst, "seq_out_zero_mask requires seq_gather_dst");
 
     if (weight_mxfp8) {
         TORCH_CHECK(mx_quant_scale_alg == 0 || mx_quant_scale_alg == 1,
@@ -353,10 +382,84 @@ at::Tensor mega_recurrent_kda_meta(
     TORCH_CHECK(head_start_opt.has_value() == head_end_opt.has_value(),
                 "head_start and head_end must be both provided or both None");
     int64_t meta_B = 0;
+    int64_t meta_B_in = 0;
+    int64_t meta_B_out = 0;
     int64_t meta_S = 1;
     int64_t meta_H = 0;
-    if (hidden_states.dim() == 3) {
+    if (has_tp) {
+        int64_t meta_B_local = 0;
+        if (hidden_states.dim() == 3) {
+            meta_B_local = hidden_states.size(0);
+            meta_S = hidden_states.size(1);
+            meta_H = hidden_states.size(2);
+            if (seq_len_opt.has_value()) {
+                TORCH_CHECK(seq_len_opt.value() == meta_S, "seq_len must match hidden_states.size(1)");
+            }
+        } else {
+            const int64_t T = hidden_states.size(0);
+            meta_H = hidden_states.size(1);
+            if (seq_len_opt.has_value()) {
+                meta_S = seq_len_opt.value();
+                TORCH_CHECK(meta_S > 0 && meta_S <= static_cast<int64_t>(megakda::MAX_S) && (T % meta_S) == 0,
+                            "2D hidden_states rows T=", T, " must be divisible by seq_len=", meta_S);
+                meta_B_local = T / meta_S;
+            } else {
+                const int64_t b_ref = has_sg_src ? seq_gather_src.value().size(0) : conv_state_indices.numel();
+                TORCH_CHECK(b_ref > 0 && (b_ref % tp_world_size) == 0,
+                            "TP mode without seq_len requires global B divisible by tp_world_size");
+                meta_B_local = b_ref / tp_world_size;
+                TORCH_CHECK(T == 0 || (T % meta_B_local) == 0, "T must be divisible by B_local");
+                meta_S = (T == 0) ? 1 : (T / meta_B_local);
+            }
+        }
+        meta_B_in = meta_B_local;
+        meta_B = has_sg_src ? seq_gather_src.value().size(0) : (tp_world_size * meta_B_local);
+        if (has_sg_dst) {
+            const int64_t b_out_g = seq_gather_dst.value().size(0);
+            TORCH_CHECK((b_out_g % tp_world_size) == 0, "seq_gather_dst length must be divisible by tp_world_size");
+            meta_B_out = b_out_g / tp_world_size;
+        } else {
+            meta_B_out = meta_B_local;
+        }
+    } else if (has_sg_src) {
+        const auto &sgs = seq_gather_src.value();
+        check_dtype_2(sgs, at::kInt, at::kLong, "seq_gather_src");
+        TORCH_CHECK(sgs.dim() == 1, "seq_gather_src must be 1D [B], got shape=", sgs.sizes());
+        meta_B = sgs.size(0);
+        if (has_pad_msk) {
+            const auto &pm = seq_pad_mask.value();
+            check_dtype_2(pm, at::kBool, at::kByte, "seq_pad_mask");
+            TORCH_CHECK(pm.dim() == 1 && pm.size(0) == meta_B,
+                        "seq_pad_mask must be 1D [B], got shape=", pm.sizes());
+        }
+        if (hidden_states.dim() == 3) {
+            meta_B_in = hidden_states.size(0);
+            meta_S = hidden_states.size(1);
+            meta_H = hidden_states.size(2);
+            if (seq_len_opt.has_value()) {
+                TORCH_CHECK(seq_len_opt.value() == meta_S, "seq_len must match hidden_states.size(1)");
+            }
+        } else {
+            const int64_t T = hidden_states.size(0);
+            meta_H = hidden_states.size(1);
+            if (seq_len_opt.has_value()) {
+                meta_S = seq_len_opt.value();
+                TORCH_CHECK(meta_S > 0 && meta_S <= static_cast<int64_t>(megakda::MAX_S) && (T % meta_S) == 0,
+                            "2D hidden_states rows T=", T, " must be divisible by seq_len=", meta_S);
+                meta_B_in = T / meta_S;
+            } else if (meta_B > 0 && T > 0 && (T % meta_B) == 0 && (T / meta_B) <= static_cast<int64_t>(megakda::MAX_S)) {
+                meta_S = T / meta_B;
+                meta_B_in = meta_B;
+            } else if (T == 0) {
+                meta_S = 1;
+                meta_B_in = 0;
+            } else {
+                TORCH_CHECK(false, "2D hidden_states [T, H] with seq_gather_src requires explicit seq_len when T % B != 0");
+            }
+        }
+    } else if (hidden_states.dim() == 3) {
         meta_B = hidden_states.size(0);
+        meta_B_in = meta_B;
         meta_S = hidden_states.size(1);
         meta_H = hidden_states.size(2);
         if (seq_len_opt.has_value()) {
@@ -372,6 +475,7 @@ at::Tensor mega_recurrent_kda_meta(
         } else {
             meta_B = (T == 0) ? 0 : conv_state_indices.numel();
         }
+        meta_B_in = meta_B;
         if (seq_len_opt.has_value()) {
             meta_S = seq_len_opt.value();
         } else if (meta_B > 0 && T > 0 && (T % meta_B) == 0 && (T / meta_B) <= static_cast<int64_t>(megakda::MAX_S)) {
@@ -381,6 +485,22 @@ at::Tensor mega_recurrent_kda_meta(
         } else {
             TORCH_CHECK(false, "2D hidden_states [T, H] with T not divisible by B requires explicit seq_len");
         }
+    }
+    if (!has_tp) {
+    if (has_sg_dst) {
+        const auto &sgd = seq_gather_dst.value();
+        check_dtype_2(sgd, at::kInt, at::kLong, "seq_gather_dst");
+        TORCH_CHECK(sgd.dim() == 1, "seq_gather_dst must be 1D [B_out], got shape=", sgd.sizes());
+        meta_B_out = sgd.size(0);
+        if (has_out_msk) {
+            const auto &om = seq_out_zero_mask.value();
+            check_dtype_2(om, at::kBool, at::kByte, "seq_out_zero_mask");
+            TORCH_CHECK(om.dim() == 1 && om.size(0) == meta_B_out,
+                        "seq_out_zero_mask must be 1D [B_out], got shape=", om.sizes());
+        }
+    } else {
+        meta_B_out = meta_B;
+    }
     }
     TORCH_CHECK(meta_B >= 0 && meta_B <= (1LL << 24) &&
                     meta_S > 0 && meta_S <= static_cast<int64_t>(megakda::MAX_S),
@@ -399,6 +519,10 @@ at::Tensor mega_recurrent_kda_meta(
                 "output_gate_a_weight and output_gate_b_weight must be both provided or both None");
     TORCH_CHECK(!(has_ext_gate && has_ga),
                 "output_gate and (output_gate_a_weight, output_gate_b_weight) are mutually exclusive");
+    if (has_sg_src || has_sg_dst || has_tp) {
+        TORCH_CHECK(weight_mxfp8 && has_ga,
+                    "seq_gather / in-kernel TP require MXFP8 weights with low-rank output gate");
+    }
     if (weight_mxfp8) {
         TORCH_CHECK(has_ext_gate || has_ga,
                     "MXFP8 mode requires either external output_gate or fused low-rank (output_gate_a_weight, output_gate_b_weight)");
@@ -413,10 +537,10 @@ at::Tensor mega_recurrent_kda_meta(
             check_dtype_2(hsc, at::kByte, at::kFloat8_e8m0fnu, "hidden_states_scale");
             const int64_t h_sc = meta_H / 32;
             const bool hs_ok = (hidden_states.dim() == 3)
-                ? ((hsc.dim() == 3 && hsc.size(0) == meta_B && hsc.size(1) == meta_S && hsc.size(2) == h_sc) ||
-                   (hsc.dim() == 4 && hsc.size(0) == meta_B && hsc.size(1) == meta_S && hsc.size(2) == h_sc / 2 && hsc.size(3) == 2) ||
-                   (hsc.dim() == 2 && hsc.size(0) == meta_B * meta_S && hsc.size(1) == h_sc) ||
-                   (hsc.dim() == 3 && hsc.size(0) == meta_B * meta_S && hsc.size(1) == h_sc / 2 && hsc.size(2) == 2))
+                ? ((hsc.dim() == 3 && hsc.size(0) == meta_B_in && hsc.size(1) == meta_S && hsc.size(2) == h_sc) ||
+                   (hsc.dim() == 4 && hsc.size(0) == meta_B_in && hsc.size(1) == meta_S && hsc.size(2) == h_sc / 2 && hsc.size(3) == 2) ||
+                   (hsc.dim() == 2 && hsc.size(0) == meta_B_in * meta_S && hsc.size(1) == h_sc) ||
+                   (hsc.dim() == 3 && hsc.size(0) == meta_B_in * meta_S && hsc.size(1) == h_sc / 2 && hsc.size(2) == 2))
                 : ((hsc.dim() == 2 && hsc.size(0) == hidden_states.size(0) && hsc.size(1) == h_sc) ||
                    (hsc.dim() == 3 && hsc.size(0) == hidden_states.size(0) && hsc.size(1) == h_sc / 2 && hsc.size(2) == 2));
             TORCH_CHECK(hs_ok, "hidden_states_scale shape ", hsc.sizes(),
@@ -440,6 +564,17 @@ at::Tensor mega_recurrent_kda_meta(
         if (weight_mxfp8) {
             check_mx_scale_meta(output_gate_a_weight_scale.value(), r, meta_H, "output_gate_a_weight_scale");
         }
+    }
+    if (has_out) {
+        const auto &ot = out.value();
+        check_dtype(ot, at::kBFloat16, "out");
+        return at::empty(ot.sizes(), ot.options());
+    }
+    if (has_sg_dst || has_sg_src || has_tp) {
+        if (hidden_states.dim() == 2) {
+            return at::empty({meta_B_out * meta_S, meta_H}, hidden_states.options().dtype(at::kBFloat16));
+        }
+        return at::empty({meta_B_out, meta_S, meta_H}, hidden_states.options().dtype(at::kBFloat16));
     }
     return at::empty(hidden_states.sizes(), hidden_states.options().dtype(at::kBFloat16));
 }
@@ -488,7 +623,16 @@ at::Tensor mega_recurrent_kda_npu(
     const c10::optional<at::Tensor> &output_projection_weight_scale,
     const c10::optional<at::Tensor> &output_gate_a_weight_scale,
     const c10::optional<at::Tensor> &hidden_states_scale,
-    int64_t mx_quant_scale_alg)
+    int64_t mx_quant_scale_alg,
+    const c10::optional<at::Tensor> &seq_gather_src,
+    const c10::optional<at::Tensor> &seq_gather_dst,
+    const c10::optional<at::Tensor> &seq_pad_mask,
+    const c10::optional<at::Tensor> &seq_out_zero_mask,
+    const c10::optional<at::Tensor> &out,
+    const c10::optional<at::Tensor> &tp_peer_sym_ptrs,
+    int64_t tp_rank,
+    int64_t tp_world_size,
+    const c10::optional<at::Tensor> &tp_epoch)
 {
     // 1. Validate dimensions, devices, formats & dtypes synchronously on Host
     TORCH_CHECK(is_npu_tensor(hidden_states), "hidden_states must be on NPU");
@@ -569,13 +713,219 @@ at::Tensor mega_recurrent_kda_npu(
         }
     }
 
+    const bool has_sg_src  = seq_gather_src.has_value() && seq_gather_src.value().defined();
+    const bool has_sg_dst  = seq_gather_dst.has_value() && seq_gather_dst.value().defined();
+    const bool has_pad_msk = seq_pad_mask.has_value() && seq_pad_mask.value().defined();
+    const bool has_out_msk = seq_out_zero_mask.has_value() && seq_out_zero_mask.value().defined();
+    const bool has_out     = out.has_value() && out.value().defined();
+    const bool has_tp      = (tp_world_size > 1);
+    TORCH_CHECK(tp_world_size >= 1 && tp_world_size <= static_cast<int64_t>(megakda::KDA_TP_MAX_WORLD),
+                "tp_world_size must be in [1, ", megakda::KDA_TP_MAX_WORLD, "], got ", tp_world_size);
+    TORCH_CHECK(tp_rank >= 0 && tp_rank < tp_world_size,
+                "tp_rank must be in [0, ", tp_world_size, "), got ", tp_rank);
+    TORCH_CHECK(!has_pad_msk || has_sg_src, "seq_pad_mask requires seq_gather_src");
+    TORCH_CHECK(!has_out_msk || has_sg_dst, "seq_out_zero_mask requires seq_gather_dst");
+
+    const void *tp_ptrs_dev = nullptr;
+    void *tp_epoch_dev = nullptr;
+    if (has_tp) {
+        TORCH_CHECK(tp_peer_sym_ptrs.has_value() && tp_peer_sym_ptrs.value().defined(),
+                    "tp_world_size > 1 requires tp_peer_sym_ptrs");
+        TORCH_CHECK(tp_epoch.has_value() && tp_epoch.value().defined(),
+                    "tp_world_size > 1 requires tp_epoch");
+        const auto &tp_p = tp_peer_sym_ptrs.value();
+        const auto &tp_e = tp_epoch.value();
+        check_same_npu(tp_p, device, "tp_peer_sym_ptrs");
+        check_same_npu(tp_e, device, "tp_epoch");
+        check_no_grad_if_enabled(tp_e, "tp_epoch");
+        check_dtype(tp_p, at::kLong, "tp_peer_sym_ptrs");
+        check_dtype(tp_e, at::kLong, "tp_epoch");
+        check_nd_format(tp_p, "tp_peer_sym_ptrs");
+        check_nd_format(tp_e, "tp_epoch");
+        TORCH_CHECK(tp_p.dim() == 1 && tp_p.is_contiguous() && tp_p.size(0) == tp_world_size,
+                    "tp_peer_sym_ptrs must be contiguous 1D INT64 [tp_world_size=", tp_world_size,
+                    "], got shape=", tp_p.sizes());
+        TORCH_CHECK(tp_e.is_contiguous() && tp_e.numel() >= 1,
+                    "tp_epoch must be contiguous INT64 with numel >= 1, got shape=", tp_e.sizes());
+        tp_ptrs_dev = tp_p.data_ptr();
+        tp_epoch_dev = tp_e.data_ptr();
+    }
+
+    const void *sg_src_ptr = nullptr;
+    const void *sg_dst_ptr = nullptr;
+    const void *sg_pad_ptr = nullptr;
+    const void *sg_out_zero_ptr = nullptr;
+
     int64_t B = 0;
+    int64_t B_in = 0;
+    int64_t B_out = 0;
+    int64_t B_local = 0;
+    int64_t B_out_local = 0;
     int64_t S = 0;
     int64_t H = 0;
     int64_t T_2d = 0;
     bool need_ragged_2d = false;
-    if (!hidden_is_2d) {
+    if (has_tp) {
+        if (!hidden_is_2d) {
+            B_local = hidden_states.size(0);
+            S = hidden_states.size(1);
+            H = hidden_states.size(2);
+            if (seq_len_opt.has_value()) {
+                TORCH_CHECK(seq_len_opt.value() == S,
+                            "seq_len=", seq_len_opt.value(), " does not match hidden_states.size(1)=", S);
+            }
+        } else {
+            T_2d = hidden_states.size(0);
+            H = hidden_states.size(1);
+            if (seq_len_opt.has_value()) {
+                S = seq_len_opt.value();
+                TORCH_CHECK(S > 0 && S <= static_cast<int64_t>(megakda::MAX_S) && (T_2d % S) == 0,
+                            "2D local hidden_states rows T_local=", T_2d, " must be divisible by seq_len=", S);
+                B_local = T_2d / S;
+            } else if (has_sg_src) {
+                const int64_t b_tmp = seq_gather_src.value().size(0);
+                if (b_tmp > 0 && T_2d > 0 && ((T_2d * tp_world_size) % b_tmp) == 0 &&
+                    ((T_2d * tp_world_size) / b_tmp) <= static_cast<int64_t>(megakda::MAX_S)) {
+                    S = (T_2d * tp_world_size) / b_tmp;
+                    TORCH_CHECK((T_2d % S) == 0, "T_local must be divisible by inferred seq_len=", S);
+                    B_local = T_2d / S;
+                } else if (T_2d == 0) {
+                    S = 1;
+                    B_local = 0;
+                } else {
+                    TORCH_CHECK(false, "2D local hidden_states [T_local=", T_2d, ", H] in TP mode requires explicit seq_len=S");
+                }
+            } else {
+                const int64_t b_tmp = (T_2d == 0) ? 0 : conv_state_indices.numel();
+                TORCH_CHECK((b_tmp % tp_world_size) == 0,
+                            "Rank-order TP requires global B=", b_tmp, " divisible by tp_world_size=", tp_world_size);
+                B_local = b_tmp / tp_world_size;
+                if (B_local > 0 && T_2d > 0 && (T_2d % B_local) == 0 && (T_2d / B_local) <= static_cast<int64_t>(megakda::MAX_S)) {
+                    S = T_2d / B_local;
+                } else if (B_local == 0 || T_2d == 0) {
+                    S = 1;
+                } else {
+                    TORCH_CHECK(false, "2D local hidden_states [T_local=", T_2d, ", H] with B_local=", B_local,
+                                " requires explicit seq_len=S");
+                }
+            }
+        }
+        B_in = B_local;  // Local sequence count for local hidden_states_scale validation
+        if (has_sg_src) {
+            const auto &sgs = seq_gather_src.value();
+            check_same_npu(sgs, device, "seq_gather_src");
+            check_dtype_2(sgs, at::kInt, at::kLong, "seq_gather_src");
+            check_nd_format(sgs, "seq_gather_src");
+            TORCH_CHECK(sgs.dim() == 1 && sgs.is_contiguous(),
+                        "seq_gather_src must be contiguous 1D INT32/INT64 [B], got shape=", sgs.sizes());
+            sg_src_ptr = sgs.data_ptr();
+            B = sgs.size(0);
+            if (sgs.scalar_type() == at::kLong) {
+                idx_i64_mask |= megakda::MKDA_I64_SEQ_GATHER_SRC;
+            }
+            if (has_pad_msk) {
+                const auto &pm = seq_pad_mask.value();
+                check_same_npu(pm, device, "seq_pad_mask");
+                check_dtype_2(pm, at::kBool, at::kByte, "seq_pad_mask");
+                check_nd_format(pm, "seq_pad_mask");
+                TORCH_CHECK(pm.dim() == 1 && pm.is_contiguous() && pm.size(0) == B,
+                            "seq_pad_mask must be contiguous 1D BOOL/UINT8 [B=", B, "], got shape=", pm.sizes());
+                sg_pad_ptr = pm.data_ptr();
+            }
+        } else {
+            B = tp_world_size * B_local;
+        }
+        if (has_qstart) {
+            TORCH_CHECK(static_cast<int64_t>(qstart_b) <= B,
+                        "query_start_loc length-1 (", qstart_b, ") exceeds global B=", B);
+        }
+        if (has_sg_dst) {
+            const auto &sgd = seq_gather_dst.value();
+            check_same_npu(sgd, device, "seq_gather_dst");
+            check_dtype_2(sgd, at::kInt, at::kLong, "seq_gather_dst");
+            check_nd_format(sgd, "seq_gather_dst");
+            TORCH_CHECK(sgd.dim() == 1 && sgd.is_contiguous(),
+                        "seq_gather_dst must be contiguous 1D INT32/INT64 [B_out_global], got shape=", sgd.sizes());
+            TORCH_CHECK((sgd.size(0) % tp_world_size) == 0,
+                        "seq_gather_dst length (", sgd.size(0), ") must be divisible by tp_world_size=", tp_world_size);
+            sg_dst_ptr = sgd.data_ptr();
+            B_out = sgd.size(0);
+            B_out_local = B_out / tp_world_size;
+            if (sgd.scalar_type() == at::kLong) {
+                idx_i64_mask |= megakda::MKDA_I64_SEQ_GATHER_DST;
+            }
+            if (has_out_msk) {
+                const auto &om = seq_out_zero_mask.value();
+                check_same_npu(om, device, "seq_out_zero_mask");
+                check_dtype_2(om, at::kBool, at::kByte, "seq_out_zero_mask");
+                check_nd_format(om, "seq_out_zero_mask");
+                TORCH_CHECK(om.dim() == 1 && om.is_contiguous() && om.size(0) == B_out,
+                            "seq_out_zero_mask must be contiguous 1D BOOL/UINT8 [B_out=", B_out, "], got shape=", om.sizes());
+                sg_out_zero_ptr = om.data_ptr();
+            }
+        } else {
+            TORCH_CHECK(B == tp_world_size * B_local,
+                        "Rank-order TP (seq_gather_dst=None) requires global B == tp_world_size * B_local (",
+                        tp_world_size * B_local, "), got B=", B);
+            B_out = B;
+            B_out_local = B_local;
+        }
+    } else if (has_sg_src) {
+        const auto &sgs = seq_gather_src.value();
+        check_same_npu(sgs, device, "seq_gather_src");
+        check_dtype_2(sgs, at::kInt, at::kLong, "seq_gather_src");
+        check_nd_format(sgs, "seq_gather_src");
+        TORCH_CHECK(sgs.dim() == 1 && sgs.is_contiguous(),
+                    "seq_gather_src must be contiguous 1D INT32/INT64 [B], got shape=", sgs.sizes());
+        sg_src_ptr = sgs.data_ptr();
+        B = sgs.size(0);
+        if (sgs.scalar_type() == at::kLong) {
+            idx_i64_mask |= megakda::MKDA_I64_SEQ_GATHER_SRC;
+        }
+        if (has_pad_msk) {
+            const auto &pm = seq_pad_mask.value();
+            check_same_npu(pm, device, "seq_pad_mask");
+            check_dtype_2(pm, at::kBool, at::kByte, "seq_pad_mask");
+            check_nd_format(pm, "seq_pad_mask");
+            TORCH_CHECK(pm.dim() == 1 && pm.is_contiguous() && pm.size(0) == B,
+                        "seq_pad_mask must be contiguous 1D BOOL/UINT8 [B=", B, "], got shape=", pm.sizes());
+            sg_pad_ptr = pm.data_ptr();
+        }
+        if (!hidden_is_2d) {
+            B_in = hidden_states.size(0);
+            S = hidden_states.size(1);
+            H = hidden_states.size(2);
+            if (seq_len_opt.has_value()) {
+                TORCH_CHECK(seq_len_opt.value() == S,
+                            "seq_len=", seq_len_opt.value(), " does not match hidden_states.size(1)=", S);
+            }
+        } else {
+            T_2d = hidden_states.size(0);
+            H = hidden_states.size(1);
+            if (seq_len_opt.has_value()) {
+                S = seq_len_opt.value();
+                TORCH_CHECK(S > 0 && S <= static_cast<int64_t>(megakda::MAX_S) && (T_2d % S) == 0,
+                            "2D hidden_states rows T=", T_2d, " must be divisible by seq_len=", S);
+                B_in = T_2d / S;
+            } else if (B > 0 && T_2d > 0 && (T_2d % B) == 0 && (T_2d / B) <= static_cast<int64_t>(megakda::MAX_S)) {
+                S = T_2d / B;
+                B_in = B;
+            } else if (T_2d == 0) {
+                S = 1;
+                B_in = 0;
+            } else {
+                TORCH_CHECK(false,
+                            "2D hidden_states [T=", T_2d, ", H] with seq_gather_src [B=", B,
+                            "] requires explicit seq_len=S");
+            }
+        }
+        if (has_qstart) {
+            TORCH_CHECK(static_cast<int64_t>(qstart_b) <= B,
+                        "query_start_loc length-1 (", qstart_b, ") exceeds B=", B);
+        }
+    } else if (!hidden_is_2d) {
         B = hidden_states.size(0);
+        B_in = B;
         S = hidden_states.size(1);
         H = hidden_states.size(2);
         if (seq_len_opt.has_value()) {
@@ -595,6 +945,7 @@ at::Tensor mega_recurrent_kda_npu(
         } else {
             B = (T_2d == 0) ? 0 : conv_state_indices.numel();
         }
+        B_in = B;
         if (seq_len_opt.has_value()) {
             S = seq_len_opt.value();
         } else if (B > 0 && T_2d > 0 && (T_2d % B) == 0 && (T_2d / B) <= static_cast<int64_t>(megakda::MAX_S)) {
@@ -611,8 +962,37 @@ at::Tensor mega_recurrent_kda_npu(
                         "2D hidden_states without query_start_loc must have T == B * S (", B * S, "), got T=", T_2d);
         }
     }
-    TORCH_CHECK(B >= 0 && B <= (1LL << 24) && S > 0 && S <= static_cast<int64_t>(megakda::MAX_S),
-                "Unsupported B=", B, " or S=", S, " (max S=", megakda::MAX_S, ")");
+    if (!has_tp) {
+    if (has_sg_dst) {
+        const auto &sgd = seq_gather_dst.value();
+        check_same_npu(sgd, device, "seq_gather_dst");
+        check_dtype_2(sgd, at::kInt, at::kLong, "seq_gather_dst");
+        check_nd_format(sgd, "seq_gather_dst");
+        TORCH_CHECK(sgd.dim() == 1 && sgd.is_contiguous(),
+                    "seq_gather_dst must be contiguous 1D INT32/INT64 [B_out], got shape=", sgd.sizes());
+        sg_dst_ptr = sgd.data_ptr();
+        B_out = sgd.size(0);
+        if (sgd.scalar_type() == at::kLong) {
+            idx_i64_mask |= megakda::MKDA_I64_SEQ_GATHER_DST;
+        }
+        if (has_out_msk) {
+            const auto &om = seq_out_zero_mask.value();
+            check_same_npu(om, device, "seq_out_zero_mask");
+            check_dtype_2(om, at::kBool, at::kByte, "seq_out_zero_mask");
+            check_nd_format(om, "seq_out_zero_mask");
+            TORCH_CHECK(om.dim() == 1 && om.is_contiguous() && om.size(0) == B_out,
+                        "seq_out_zero_mask must be contiguous 1D BOOL/UINT8 [B_out=", B_out, "], got shape=", om.sizes());
+            sg_out_zero_ptr = om.data_ptr();
+        }
+    } else {
+        B_out = B;
+    }
+    B_out_local = B_out;
+    }
+    TORCH_CHECK(B >= 0 && B <= (1LL << 24) && B_in >= 0 && B_in <= (1LL << 24) &&
+                    B_out >= 0 && B_out <= (1LL << 24) &&
+                    S > 0 && S <= static_cast<int64_t>(megakda::MAX_S),
+                "Unsupported B=", B, " B_in=", B_in, " B_out=", B_out, " or S=", S, " (max S=", megakda::MAX_S, ")");
     TORCH_CHECK(H > 0 && (H % 128) == 0, "H must be a multiple of 128, got ", H);
 
     const void *hidden_scale_ptr = nullptr;
@@ -628,10 +1008,10 @@ at::Tensor mega_recurrent_kda_npu(
         bool shape_ok = false;
         if (!hidden_is_2d) {
             shape_ok =
-                (hsc.dim() == 3 && hsc.size(0) == B && hsc.size(1) == S && hsc.size(2) == h_sc) ||
-                (hsc.dim() == 4 && hsc.size(0) == B && hsc.size(1) == S && hsc.size(2) == h_sc / 2 && hsc.size(3) == 2) ||
-                (hsc.dim() == 2 && hsc.size(0) == B * S && hsc.size(1) == h_sc) ||
-                (hsc.dim() == 3 && hsc.size(0) == B * S && hsc.size(1) == h_sc / 2 && hsc.size(2) == 2);
+                (hsc.dim() == 3 && hsc.size(0) == B_in && hsc.size(1) == S && hsc.size(2) == h_sc) ||
+                (hsc.dim() == 4 && hsc.size(0) == B_in && hsc.size(1) == S && hsc.size(2) == h_sc / 2 && hsc.size(3) == 2) ||
+                (hsc.dim() == 2 && hsc.size(0) == B_in * S && hsc.size(1) == h_sc) ||
+                (hsc.dim() == 3 && hsc.size(0) == B_in * S && hsc.size(1) == h_sc / 2 && hsc.size(2) == 2);
         } else {
             shape_ok =
                 (hsc.dim() == 2 && hsc.size(0) == T_2d && hsc.size(1) == h_sc) ||
@@ -1480,9 +1860,49 @@ at::Tensor mega_recurrent_kda_npu(
     TORCH_CHECK(std::isfinite(lower_bound) && megakda::is_valid_lower_bound(lower_bound),
                 "lower_bound must be in [-5, 0]");
     TORCH_CHECK(std::isfinite(rms_norm_eps) && rms_norm_eps > 0.0, "rms_norm_eps must be positive");
+    if (has_sg_src || has_sg_dst || has_tp) {
+        TORCH_CHECK(weight_mxfp8 && has_lowrank_gate,
+                    "seq_gather / in-kernel TP require MXFP8 weights with low-rank output gate "
+                    "(output_gate_a_weight, output_gate_b_weight)");
+    }
 
-    // Graceful empty batch (B == 0 or 2D T == 0) after full contract validation
-    if (B == 0 || (hidden_is_2d && T_2d == 0)) {
+    if (has_out) {
+        const auto &ot = out.value();
+        check_same_npu(ot, device, "out");
+        check_no_grad_if_enabled(ot, "out");
+        check_dtype(ot, at::kBFloat16, "out");
+        check_nd_format(ot, "out");
+        check_32b_aligned(ot, "out");
+        TORCH_CHECK(ot.is_contiguous(), "out must be contiguous BF16 ND, got strides=", ot.strides());
+        const bool out_ok = (has_tp || has_sg_dst || has_sg_src)
+            ? ((ot.dim() == 2 && ot.size(0) == B_out_local * S && ot.size(1) == H) ||
+               (ot.dim() == 3 && ot.size(0) == B_out_local && ot.size(1) == S && ot.size(2) == H))
+            : (hidden_is_2d
+                ? ((ot.dim() == 2 && ot.size(0) == T_2d && ot.size(1) == H) ||
+                   (!need_ragged_2d && ot.dim() == 3 && ot.size(0) == B && ot.size(1) == S && ot.size(2) == H))
+                : ((ot.dim() == 3 && ot.size(0) == B && ot.size(1) == S && ot.size(2) == H) ||
+                   (ot.dim() == 2 && ot.size(0) == B * S && ot.size(1) == H)));
+        TORCH_CHECK(out_ok, "out shape ", ot.sizes(), " does not match expected output shape (",
+                    B_out_local, ", ", S, ", ", H, ") or (", B_out_local * S, ", ", H, ")");
+    }
+
+    // Graceful empty batch (B == 0 or TP B_local == 0 or non-gather 2D T == 0) after full contract validation
+    if (B == 0 || (has_tp && B_local == 0) || (!has_tp && !has_sg_src && hidden_is_2d && T_2d == 0)) {
+        if (has_out) {
+            at::Tensor out_t = out.value();
+            if (out_t.numel() > 0) {
+                out_t.zero_();
+            }
+            return out_t;
+        }
+        if (has_tp || has_sg_dst || has_sg_src) {
+            if (hidden_is_2d) {
+                return (B_out_local > 0) ? at::zeros({B_out_local * S, H}, hidden_states.options().dtype(at::kBFloat16))
+                                         : at::empty({0, H}, hidden_states.options().dtype(at::kBFloat16));
+            }
+            return (B_out_local > 0) ? at::zeros({B_out_local, S, H}, hidden_states.options().dtype(at::kBFloat16))
+                                     : at::empty({0, S, H}, hidden_states.options().dtype(at::kBFloat16));
+        }
         if (hidden_is_2d) {
             return (T_2d > 0) ? at::zeros({T_2d, H}, hidden_states.options().dtype(at::kBFloat16))
                               : at::empty({0, H}, hidden_states.options().dtype(at::kBFloat16));
@@ -1523,17 +1943,24 @@ at::Tensor mega_recurrent_kda_npu(
          (megakda::use_bal28_single_group(group_m_tiles, sc.group_rows, static_cast<uint32_t>(N), runtime_flags) ||
           megakda::use_head_panel_stream_ws(group_m_tiles, static_cast<uint32_t>(B), static_cast<uint32_t>(S), static_cast<uint32_t>(N), runtime_flags)));
     const uint32_t ragged_rows = need_ragged_2d ? static_cast<uint32_t>(B * S) : 0u;
-    const bool need_x_fp8_buf = weight_mxfp8 && (need_ragged_2d || !hidden_is_prequant_fp8);
+    const bool need_x_fp8_buf = weight_mxfp8 && (need_ragged_2d || !hidden_is_prequant_fp8 || has_sg_src || has_tp);
+    const bool need_out_packed_buf = (!has_tp) && has_sg_dst;
     const auto ws_layout = megakda::compute_workspace_layout(
         sc.group_rows, static_cast<uint32_t>(N), sc.num_slots, has_ext_gate, need_raw_qkv, gate_rank,
         ragged_rows, static_cast<uint32_t>(H), ext_gate_is_ragged_2d,
-        weight_mxfp8, static_cast<uint32_t>(B * S), need_x_fp8_buf);
+        weight_mxfp8, static_cast<uint32_t>(B * S), need_x_fp8_buf, need_out_packed_buf);
 
     const at::Tensor ws = at::empty(
         {static_cast<int64_t>(ws_layout.total_bytes)}, hidden_states.options().dtype(at::kByte));
-    at::Tensor output = hidden_is_2d
-        ? at::empty({T_2d, H}, hidden_states.options().dtype(at::kBFloat16))
-        : at::empty({B, S, H}, hidden_states.options().dtype(at::kBFloat16));
+    at::Tensor output = has_out
+        ? out.value()
+        : ((has_tp || has_sg_dst || has_sg_src)
+            ? (hidden_is_2d
+                ? at::empty({B_out_local * S, H}, hidden_states.options().dtype(at::kBFloat16))
+                : at::empty({B_out_local, S, H}, hidden_states.options().dtype(at::kBFloat16)))
+            : (hidden_is_2d
+                ? at::empty({T_2d, H}, hidden_states.options().dtype(at::kBFloat16))
+                : at::empty({B, S, H}, hidden_states.options().dtype(at::kBFloat16))));
 
     // Never call recordStream on same-stream local allocations (ws, output), and skip all
     // recordStream calls during NPUGraph capture: in torch_npu, recordStream during capture
@@ -1600,13 +2027,34 @@ at::Tensor mega_recurrent_kda_npu(
         c10_npu::NPUCachingAllocator::recordStream(initial_state_source->storage().data_ptr(), npu_stream);
         c10_npu::NPUCachingAllocator::recordStream(initial_state_indices->storage().data_ptr(), npu_stream);
     }
+    if (has_sg_src) {
+        c10_npu::NPUCachingAllocator::recordStream(seq_gather_src->storage().data_ptr(), npu_stream);
+    }
+    if (has_sg_dst) {
+        c10_npu::NPUCachingAllocator::recordStream(seq_gather_dst->storage().data_ptr(), npu_stream);
+    }
+    if (has_pad_msk) {
+        c10_npu::NPUCachingAllocator::recordStream(seq_pad_mask->storage().data_ptr(), npu_stream);
+    }
+    if (has_out_msk) {
+        c10_npu::NPUCachingAllocator::recordStream(seq_out_zero_mask->storage().data_ptr(), npu_stream);
+    }
+    if (has_out) {
+        c10_npu::NPUCachingAllocator::recordStream(output.storage().data_ptr(), npu_stream);
+    }
+    if (has_tp) {
+        c10_npu::NPUCachingAllocator::recordStream(tp_peer_sym_ptrs->storage().data_ptr(), npu_stream);
+        c10_npu::NPUCachingAllocator::recordStream(tp_epoch->storage().data_ptr(), npu_stream);
+    }
     }  // !is_capturing
 
     // 4. Populate POD params & dispatch specialized CCE kernel (HasExtGate x WeightND)
     auto *ws_base_u8 = static_cast<uint8_t *>(ws.data_ptr());
     megakda::MegaKdaParams p{};
-    p.hidden                   = need_ragged_2d ? static_cast<const void *>(ws_base_u8 + ws_layout.off_hidden_packed)
-                                                : hidden_states.data_ptr();
+    p.hidden                   = (has_sg_src || has_tp)
+                                     ? static_cast<const void *>(ws_base_u8 + ws_layout.off_x_fp8)
+                                     : (need_ragged_2d ? static_cast<const void *>(ws_base_u8 + ws_layout.off_hidden_packed)
+                                                       : hidden_states.data_ptr());
     p.w_qkv                    = qkv_projection_weight.data_ptr();
     p.w_fa                     = decay_projection_a_weight.data_ptr();
     p.w_fb                     = decay_projection_b_weight.data_ptr();
@@ -1625,8 +2073,9 @@ at::Tensor mega_recurrent_kda_npu(
     p.num_accepted_tokens      = num_acc_ptr;
     p.A_log                    = a_log_ptr;
     p.dt_bias                  = dt_bias_ptr;
-    p.output                   = need_ragged_2d ? static_cast<void *>(ws_base_u8 + ws_layout.off_output_packed)
-                                                : output.data_ptr();
+    p.output                   = ((!has_tp && has_sg_dst) || need_ragged_2d)
+                                     ? static_cast<void *>(ws_base_u8 + ws_layout.off_output_packed)
+                                     : output.data_ptr();
     p.workspace                = ws.data_ptr();
 
     p.B              = static_cast<uint32_t>(B);
@@ -1672,7 +2121,7 @@ at::Tensor mega_recurrent_kda_npu(
                 sc.num_groups, sc.group_rows, static_cast<uint32_t>(B), static_cast<uint32_t>(S),
                 static_cast<uint32_t>(N), static_cast<uint32_t>(H),
                 static_cast<uint32_t>(num_cores), runtime_flags,
-                weight_mxfp8, use_fused_conv_g1_host, ext_gate_is_ragged_2d)) {
+                weight_mxfp8, use_fused_conv_g1_host, ext_gate_is_ragged_2d, has_tp)) {
             launch_flags |= megakda::MKDA_FLAG_USE_HP_STREAM_DUAL_M;
         }
     }
@@ -1759,24 +2208,40 @@ at::Tensor mega_recurrent_kda_npu(
     p.hidden_2d_rows           = need_ragged_2d ? static_cast<uint32_t>(T_2d) : 0u;
     p.ext_gate_is_ragged_2d    = ext_gate_is_ragged_2d ? 1u : 0u;
     p.ext_gate_raw_2d_stride   = ext_gate_raw_2d_stride;
-    p.hidden_raw_2d            = need_ragged_2d ? hidden_states.data_ptr() : nullptr;
-    p.output_raw_2d            = need_ragged_2d ? output.data_ptr() : nullptr;
+    p.hidden_raw_2d            = (has_tp || has_sg_src || need_ragged_2d) ? hidden_states.data_ptr() : nullptr;
+    p.output_raw_2d            = (has_tp || has_sg_dst || need_ragged_2d) ? output.data_ptr() : nullptr;
     p.ext_gate_raw_2d          = ext_gate_is_ragged_2d ? ext_gate_raw_2d_ptr : nullptr;
     p.w_qkv_scale              = w_qkv_scale_ptr;
     p.w_fa_scale               = w_fa_scale_ptr;
     p.w_beta_scale             = w_beta_scale_ptr;
     p.w_o_scale                = w_o_scale_ptr;
     p.w_gate_a_scale           = w_ga_scale_ptr;
-    p.hidden_scale             = (!need_ragged_2d && hidden_is_prequant_fp8) ? hidden_scale_ptr : nullptr;
-    p.hidden_scale_raw_2d      = (need_ragged_2d && hidden_is_prequant_fp8) ? hidden_scale_ptr : nullptr;
+    p.hidden_scale             = (has_tp || has_sg_src)
+                                     ? static_cast<const void *>(ws_base_u8 + ws_layout.off_x_scale)
+                                     : ((!need_ragged_2d && hidden_is_prequant_fp8) ? hidden_scale_ptr : nullptr);
+    p.hidden_scale_raw_2d      = ((has_tp || has_sg_src || need_ragged_2d) && hidden_is_prequant_fp8) ? hidden_scale_ptr : nullptr;
     p.ws_off_x_fp8             = ws_layout.off_x_fp8;
     p.ws_off_x_scale           = ws_layout.off_x_scale;
     p.ws_off_yg_fp8            = ws_layout.off_yg_fp8;
     p.ws_off_yg_scale          = ws_layout.off_yg_scale;
     p.w_o_k_offset             = w_o_k_offset;
     p.fb_is_nd                 = fb_is_nd ? 1u : 0u;
-    p.hidden_is_prequant_fp8   = hidden_is_prequant_fp8 ? 1u : 0u;
+    p.hidden_is_prequant_fp8   = (has_tp || has_sg_src || hidden_is_prequant_fp8) ? 1u : 0u;
     p.mx_quant_scale_alg       = static_cast<uint32_t>(mx_quant_scale_alg);
+    p.seq_gather_src           = sg_src_ptr;
+    p.seq_gather_dst           = sg_dst_ptr;
+    p.seq_pad_mask             = sg_pad_ptr;
+    p.seq_out_zero_mask        = sg_out_zero_ptr;
+    p.seq_gather_b_in          = static_cast<uint32_t>(has_tp ? (tp_world_size * B_local) : B_in);
+    p.seq_gather_b_out         = static_cast<uint32_t>(B_out);
+    p.seq_gather_flags         = ((has_tp || has_sg_src) && !hidden_is_prequant_fp8) ? megakda::MKDA_SG_SRC_IS_BF16 : 0u;
+    p.seq_gather_reserved      = 0u;
+    p.tp_peer_sym_ptrs         = tp_ptrs_dev;
+    p.tp_epoch                 = tp_epoch_dev;
+    p.tp_rank                  = static_cast<uint32_t>(tp_rank);
+    p.tp_world_size            = static_cast<uint32_t>(tp_world_size);
+    p.tp_b_local               = static_cast<uint32_t>(B_local);
+    p.tp_b_out_local           = static_cast<uint32_t>(B_out_local);
 
     const uint32_t gate_mode = has_ext_gate
         ? megakda::GATE_MODE_EXT_PRECOMP
@@ -2078,6 +2543,259 @@ void commit_kda_replayssm_npu(
     TORCH_CHECK(status == ACL_SUCCESS, "cce::commit_kda_replayssm kernel launch failed: ", status);
 }
 
+int64_t kda_tp_can_access_peer_impl(int64_t dev, int64_t peer)
+{
+    if (dev == peer) return 1;
+    int32_t can = 0;
+    const aclError rc = aclrtDeviceCanAccessPeer(&can, static_cast<int32_t>(dev), static_cast<int32_t>(peer));
+    if (rc != ACL_SUCCESS) return -static_cast<int64_t>(rc);
+    return static_cast<int64_t>(can);
+}
+
+int64_t kda_tp_enable_peer_access_impl(int64_t peer)
+{
+    return static_cast<int64_t>(aclrtDeviceEnablePeerAccess(static_cast<int32_t>(peer), 0u));
+}
+
+int64_t kda_tp_alloc_sym_impl(int64_t nbytes)
+{
+    TORCH_CHECK(nbytes > 0, "kda_tp_alloc_sym nbytes must be positive, got ", nbytes);
+    void *ptr = nullptr;
+    aclError rc = aclrtMalloc(&ptr, static_cast<size_t>(nbytes), ACL_MEM_MALLOC_HUGE_FIRST);
+    TORCH_CHECK(rc == ACL_SUCCESS && ptr != nullptr, "kda_tp_alloc_sym aclrtMalloc failed rc=", rc);
+    rc = aclrtMemset(ptr, static_cast<size_t>(nbytes), 0, static_cast<size_t>(nbytes));
+    TORCH_CHECK(rc == ACL_SUCCESS, "kda_tp_alloc_sym aclrtMemset failed rc=", rc);
+    return reinterpret_cast<int64_t>(ptr);
+}
+
+int64_t kda_tp_write_sym_header_impl(int64_t sym_ptr_i64, const at::Tensor &hdr_i64)
+{
+    TORCH_CHECK(sym_ptr_i64 != 0, "kda_tp_write_sym_header sym_ptr is null");
+    at::Tensor h_cpu = hdr_i64.to(at::kCPU, at::kLong).contiguous();
+    TORCH_CHECK(h_cpu.numel() == 16, "kda_tp_write_sym_header expects 16 int64 entries, got ", h_cpu.numel());
+    const size_t nbytes = 16u * sizeof(int64_t);
+    const aclError rc = aclrtMemcpy(
+        reinterpret_cast<void *>(sym_ptr_i64), nbytes, h_cpu.data_ptr(), nbytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    return static_cast<int64_t>(rc);
+}
+
+int64_t kda_tp_free_sym_impl(int64_t ptr_i64)
+{
+    if (ptr_i64 == 0) return 0;
+    return static_cast<int64_t>(aclrtFree(reinterpret_cast<void *>(ptr_i64)));
+}
+
+at::Tensor kda_tp_ipc_export_key_impl(int64_t ptr_i64, int64_t nbytes, int64_t flags)
+{
+    at::Tensor out = at::zeros({136}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    char *key = reinterpret_cast<char *>(out.data_ptr<uint8_t>());
+    const aclError rc = aclrtIpcMemGetExportKey(
+        reinterpret_cast<void *>(ptr_i64), static_cast<size_t>(nbytes), key, 128u, static_cast<uint64_t>(flags));
+    const int32_t rc_i32 = static_cast<int32_t>(rc);
+    std::memcpy(out.data_ptr<uint8_t>() + 128, &rc_i32, 4);
+    return out;
+}
+
+int64_t kda_tp_ipc_set_import_pids_impl(const at::Tensor &key_t, const at::Tensor &pids_t)
+{
+    const at::Tensor k_cpu = key_t.to(at::kCPU, at::kByte).contiguous();
+    const at::Tensor p_cpu = pids_t.to(at::kCPU, at::kInt).contiguous();
+    const char *key = reinterpret_cast<const char *>(k_cpu.data_ptr<uint8_t>());
+    const aclError rc = aclrtIpcMemSetImportPid(key, p_cpu.data_ptr<int32_t>(), static_cast<size_t>(p_cpu.numel()));
+    return static_cast<int64_t>(rc);
+}
+
+at::Tensor kda_tp_ipc_import_key_impl(const at::Tensor &key_t, int64_t flags)
+{
+    const at::Tensor k_cpu = key_t.to(at::kCPU, at::kByte).contiguous();
+    const char *key = reinterpret_cast<const char *>(k_cpu.data_ptr<uint8_t>());
+    void *ptr = nullptr;
+    const aclError rc = aclrtIpcMemImportByKey(&ptr, key, static_cast<uint64_t>(flags));
+    at::Tensor out = at::zeros({2}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+    out.data_ptr<int64_t>()[0] = static_cast<int64_t>(rc);
+    out.data_ptr<int64_t>()[1] = reinterpret_cast<int64_t>(ptr);
+    return out;
+}
+
+int64_t kda_tp_ipc_close_impl(const at::Tensor &key_t)
+{
+    const at::Tensor k_cpu = key_t.to(at::kCPU, at::kByte).contiguous();
+    const char *key = reinterpret_cast<const char *>(k_cpu.data_ptr<uint8_t>());
+    return static_cast<int64_t>(aclrtIpcMemClose(key));
+}
+
+int64_t kda_tp_get_effective_cores_impl(int64_t dev_arg)
+{
+    int32_t dev_id = static_cast<int32_t>(dev_arg);
+    if (dev_id < 0) {
+        TORCH_CHECK(aclrtGetDevice(&dev_id) == ACL_SUCCESS && dev_id >= 0,
+                    "kda_tp_get_effective_cores: failed to query current NPU device");
+    }
+    const auto npu_stream = c10_npu::getCurrentNPUStream(static_cast<c10::DeviceIndex>(dev_id));
+    const aclrtStream stream = npu_stream.stream();
+    TORCH_CHECK(stream != nullptr, "kda_tp_get_effective_cores: could not acquire current NPU stream");
+    return static_cast<int64_t>(cce_mega_kda_effective_ai_cores(dev_id, stream));
+}
+
+at::Tensor kda_tp_query_dispatch_signature_impl(
+    int64_t b_local,
+    int64_t seq_len,
+    int64_t num_heads,
+    int64_t hidden_size,
+    int64_t world_size,
+    bool weight_nd,
+    bool has_replayssm,
+    bool rec_state_is_bf16,
+    bool has_seq_gather,
+    bool is_mxfp8,
+    int64_t gate_rank,
+    int64_t dev_arg)
+{
+    TORCH_CHECK(b_local > 0 && seq_len > 0 && num_heads > 0 && hidden_size > 0 && (hidden_size % 128) == 0 &&
+                    world_size >= 1 && world_size <= 8 && gate_rank >= 0,
+                "kda_tp_query_dispatch_signature: invalid shape/args (b_local=", b_local,
+                ", seq_len=", seq_len, ", num_heads=", num_heads, ", hidden_size=", hidden_size,
+                ", world_size=", world_size, ", gate_rank=", gate_rank, ")");
+
+    int32_t dev_id = static_cast<int32_t>(dev_arg);
+    if (dev_id < 0) {
+        TORCH_CHECK(aclrtGetDevice(&dev_id) == ACL_SUCCESS && dev_id >= 0,
+                    "kda_tp_query_dispatch_signature: failed to query current NPU device");
+    }
+    const auto npu_stream = c10_npu::getCurrentNPUStream(static_cast<c10::DeviceIndex>(dev_id));
+    const aclrtStream stream = npu_stream.stream();
+    TORCH_CHECK(stream != nullptr, "kda_tp_query_dispatch_signature: could not acquire current NPU stream");
+
+    const int32_t num_cores = cce_mega_kda_effective_ai_cores(dev_id, stream);
+    const uint32_t B = static_cast<uint32_t>(b_local * world_size);
+    const uint32_t S = static_cast<uint32_t>(seq_len);
+    const uint32_t N = static_cast<uint32_t>(num_heads);
+    const uint32_t H = static_cast<uint32_t>(hidden_size);
+    const uint32_t P = N * megakda::HEAD_DIM;
+    const uint32_t N_pad = megakda::mkda_ceil_align(N, megakda::FRACTAL_W);
+    const bool has_tp = (world_size > 1);
+    const bool has_lowrank_gate = (gate_rank > 0);
+
+    const uint32_t runtime_flags = get_env_runtime_flags();
+    const auto sc = megakda::plan_group_schedule(B, S, N, get_env_max_group_rows(), is_mxfp8);
+    const uint32_t group_m_tiles = megakda::mkda_ceil_div(sc.group_b, sc.m_tile_seqs);
+    const bool need_raw_qkv =
+        (sc.num_slots > 1u) ||
+        ((sc.num_groups == 1u) &&
+         (megakda::use_bal28_single_group(group_m_tiles, sc.group_rows, N, runtime_flags) ||
+          megakda::use_head_panel_stream_ws(group_m_tiles, B, S, N, runtime_flags)));
+    const bool need_x_fp8_buf = is_mxfp8 && (has_seq_gather || has_tp);
+    const bool need_out_packed_buf = (!has_tp) && has_seq_gather;
+    const auto ws_layout = megakda::compute_workspace_layout(
+        sc.group_rows, N, sc.num_slots, /*has_ext_gate=*/false, need_raw_qkv,
+        static_cast<uint32_t>(gate_rank), /*ragged_rows=*/0u, H, /*ext_gate_is_ragged_2d=*/false,
+        is_mxfp8, B * S, need_x_fp8_buf, need_out_packed_buf);
+
+    uint32_t launch_flags = runtime_flags;
+    if (sc.num_groups == 1u && sc.m_tile_seqs > 0u) {
+        const uint32_t g_m_tiles = (sc.group_b + sc.m_tile_seqs - 1u) / sc.m_tile_seqs;
+        const auto hp = megakda::plan_head_panel_stream(
+            sc.num_groups, g_m_tiles, B, S, N, H, static_cast<uint32_t>(num_cores),
+            runtime_flags, is_mxfp8, weight_nd);
+        if (hp.enabled != 0u) {
+            launch_flags |= megakda::MKDA_FLAG_USE_HP_STREAM;
+        } else if (is_mxfp8 && has_lowrank_gate) {
+            const bool use_fused_conv_g1_host = rec_state_is_bf16 && has_replayssm;
+            const auto hp_dm = megakda::plan_head_panel_stream_dual_m(
+                sc.num_groups, g_m_tiles, B, S, N, H, static_cast<uint32_t>(num_cores),
+                runtime_flags, is_mxfp8, use_fused_conv_g1_host);
+            if (hp_dm.enabled != 0u) {
+                launch_flags |= megakda::MKDA_FLAG_USE_HP_STREAM_DUAL_M;
+            }
+        }
+    } else if (sc.num_groups > 1u && sc.m_tile_seqs > 0u && is_mxfp8 && has_lowrank_gate) {
+        const bool use_fused_conv_g1_host = rec_state_is_bf16 && has_replayssm;
+        if (megakda::use_m384_multi_group_stream(
+                sc.num_groups, sc.group_rows, B, S, N, H, static_cast<uint32_t>(num_cores),
+                runtime_flags, is_mxfp8, use_fused_conv_g1_host, false, has_tp)) {
+            launch_flags |= megakda::MKDA_FLAG_USE_HP_STREAM_DUAL_M;
+        }
+    }
+    if (is_mxfp8 && has_replayssm && rec_state_is_bf16 &&
+        static_cast<uint64_t>(B) * static_cast<uint64_t>(N) <= 768ull) {
+        launch_flags |= megakda::MKDA_FLAG_STATE_L2_NORMAL;
+    }
+
+    megakda::MegaKdaParams sim{};
+    sim.B = B;
+    sim.S = S;
+    sim.H = H;
+    sim.N = N;
+    sim.P = P;
+    sim.N_pad = N_pad;
+    sim.num_cores = static_cast<uint32_t>(num_cores);
+    sim.group_b = sc.group_b;
+    sim.group_rows = sc.group_rows;
+    sim.num_groups = sc.num_groups;
+    sim.num_slots = sc.num_slots;
+    sim.m_tile_seqs = sc.m_tile_seqs;
+    sim.m_tile_rows = sc.m_tile_rows;
+    sim.runtime_flags = launch_flags;
+    sim.replayssm_enabled = has_replayssm ? 1u : 0u;
+    sim.rec_state_is_bf16 = rec_state_is_bf16 ? 1u : 0u;
+    sim.conv_state_is_fp32 = 0u;
+    sim.init_state_is_bf16 = 0u;
+    sim.ext_gate_is_ragged_2d = 0u;
+
+    const bool is_dm = is_mxfp8 && megakda::should_launch_stream_g1_dual_m(sim);
+    const bool is_n12_mg = is_mxfp8 && has_lowrank_gate && is_dm && megakda::should_launch_n12_mg(sim);
+
+    const uint64_t raw_slot_b = ((static_cast<uint64_t>(sc.group_rows) * 3ull * P * 2ull) + 511ull) & ~511ull;
+    const uint64_t mat_b      = ((static_cast<uint64_t>(sc.group_rows) * P * 2ull) + 511ull) & ~511ull;
+    const uint64_t beta_b     = ((static_cast<uint64_t>(sc.group_rows) * N_pad * 2ull) + 511ull) & ~511ull;
+    const uint64_t yg_b       = (((static_cast<uint64_t>(sc.group_rows) * P) + 511ull) & ~511ull) +
+                                (((static_cast<uint64_t>(sc.group_rows) * (P >> 5)) + 511ull) & ~511ull);
+    constexpr uint64_t N12_CH0_SLOT_B = 768ull * (8192ull + 6144ull + 1024ull);
+    const uint64_t need_bytes = 4ull * raw_slot_b + 2ull * mat_b + 2ull * beta_b + 2ull * yg_b + 2ull * N12_CH0_SLOT_B;
+    const bool ch0_ws_ok = (ws_layout.off_fa_tmp > ws_layout.off_raw_qkv) &&
+                           ((ws_layout.off_fa_tmp - ws_layout.off_raw_qkv) >= need_bytes);
+
+    const bool tp_g2_direct =
+        has_tp && is_n12_mg && (b_local <= 64) && (sc.num_groups == 2u) && (sc.num_slots >= 2u) &&
+        (N == 12u) && (sc.group_b <= 64u) && (S >= 2u) && ((S <= 6u) || (S == 8u && sc.group_b <= 32u)) &&
+        has_replayssm && rec_state_is_bf16 && ch0_ws_ok;
+    const bool tp_g4_s8_direct =
+        has_tp && is_n12_mg && (!has_seq_gather) && (world_size == 8) && (b_local == 16) &&
+        (sc.num_groups == 4u) && (sc.num_slots >= 2u) && (N == 12u) && (B == 128u) &&
+        (sc.group_b == 32u) && (S == 8u) && (P == 1536u) && (H == 7168u) && (num_cores == 32) &&
+        has_replayssm && rec_state_is_bf16 && ch0_ws_ok;
+    const uint32_t bc0 = (sc.group_b < B) ? sc.group_b : B;
+    const uint32_t bc1 = (B > sc.group_b) ? ((B - sc.group_b < sc.group_b) ? (B - sc.group_b) : sc.group_b) : 0u;
+    const bool is_tp_fast =
+        (N == 12u) &&
+        (((B == 128u) && (bc0 == 64u) && (bc1 == 64u) && ((S == 6u) || (S == 4u))) ||
+         ((B == 64u) && (bc0 == 32u) && (bc1 == 32u) && (S == 8u)));
+    const bool use_tp_ilv =
+        tp_g4_s8_direct ||
+        (tp_g2_direct && is_tp_fast && ((b_local & 1) == 0) &&
+         (static_cast<uint32_t>(num_cores) * 2u >= static_cast<uint32_t>(world_size) + 7u));
+    const bool use_rc4_tilepipe =
+        tp_g4_s8_direct ||
+        (use_tp_ilv && (num_cores == 32) && (!has_seq_gather) &&
+         (world_size == 8) && (P == 1536u) && (H == 7168u) &&
+         (((b_local == 16) && ((S == 6u) || (S == 4u))) || ((b_local == 8) && (S == 8u))));
+    const int64_t protocol_id = use_rc4_tilepipe ? 2 : (tp_g2_direct ? 1 : 0);
+
+    at::Tensor out = at::zeros({10}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+    int64_t *d = out.data_ptr<int64_t>();
+    d[0] = static_cast<int64_t>(num_cores);
+    d[1] = static_cast<int64_t>(B);
+    d[2] = static_cast<int64_t>(sc.num_groups);
+    d[3] = static_cast<int64_t>(sc.group_b);
+    d[4] = is_dm ? 1 : 0;
+    d[5] = is_n12_mg ? 1 : 0;
+    d[6] = protocol_id;
+    d[7] = use_tp_ilv ? 1 : 0;
+    d[8] = use_rc4_tilepipe ? 1 : 0;
+    d[9] = static_cast<int64_t>(launch_flags);
+    return out;
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(cce, m)
@@ -2127,7 +2845,16 @@ TORCH_LIBRARY_FRAGMENT(cce, m)
         "Tensor? output_projection_weight_scale=None, "
         "Tensor? output_gate_a_weight_scale=None, "
         "Tensor? hidden_states_scale=None, "
-        "int mx_quant_scale_alg=0) -> Tensor");
+        "int mx_quant_scale_alg=0, "
+        "Tensor? seq_gather_src=None, "
+        "Tensor? seq_gather_dst=None, "
+        "Tensor? seq_pad_mask=None, "
+        "Tensor? seq_out_zero_mask=None, "
+        "Tensor(g!)? out=None, "
+        "Tensor? tp_peer_sym_ptrs=None, "
+        "int tp_rank=0, "
+        "int tp_world_size=1, "
+        "Tensor(h!)? tp_epoch=None) -> Tensor");
     m.def(
         "commit_kda_replayssm("
         "Tensor(a!) checkpoint_state, "
@@ -2145,6 +2872,22 @@ TORCH_LIBRARY_FRAGMENT(cce, m)
           &mega_kda_workspace_bytes_impl);
     m.def("mega_kda_cached_workspace_bytes() -> int", &mega_kda_cached_workspace_bytes_impl);
     m.def("mega_kda_clear_workspace_cache() -> ()", &mega_kda_clear_workspace_cache_impl);
+    m.def("kda_tp_can_access_peer(int dev, int peer) -> int", &kda_tp_can_access_peer_impl);
+    m.def("kda_tp_enable_peer_access(int peer) -> int", &kda_tp_enable_peer_access_impl);
+    m.def("kda_tp_alloc_sym(int nbytes) -> int", &kda_tp_alloc_sym_impl);
+    m.def("kda_tp_write_sym_header(int sym_ptr, Tensor hdr_i64) -> int", &kda_tp_write_sym_header_impl);
+    m.def("kda_tp_free_sym(int ptr) -> int", &kda_tp_free_sym_impl);
+    m.def("kda_tp_ipc_export_key(int ptr, int nbytes, int flags) -> Tensor", &kda_tp_ipc_export_key_impl);
+    m.def("kda_tp_ipc_set_import_pids(Tensor key, Tensor pids) -> int", &kda_tp_ipc_set_import_pids_impl);
+    m.def("kda_tp_ipc_import_key(Tensor key, int flags) -> Tensor", &kda_tp_ipc_import_key_impl);
+    m.def("kda_tp_ipc_close(Tensor key) -> int", &kda_tp_ipc_close_impl);
+    m.def("kda_tp_get_effective_cores(int dev=-1) -> int", &kda_tp_get_effective_cores_impl);
+    m.def(
+        "kda_tp_query_dispatch_signature("
+        "int b_local, int seq_len, int num_heads, int hidden_size, int world_size, "
+        "bool weight_nd=True, bool has_replayssm=True, bool rec_state_is_bf16=True, "
+        "bool has_seq_gather=False, bool is_mxfp8=True, int gate_rank=128, int dev=-1) -> Tensor",
+        &kda_tp_query_dispatch_signature_impl);
 }
 
 TORCH_LIBRARY_IMPL(cce, PrivateUse1, m)

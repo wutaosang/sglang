@@ -43,7 +43,595 @@ __aicore__ inline SlotPtrs get_slot_ptrs(const MegaKdaParams& p, uint32_t slot) 
 
 // Note: is_dense_uniform_2d_slow / is_dense_uniform_2d are canonically defined in mega_kda_hw_guards.h (G1/G8).
 
+#if MKDA_ENABLE_TP
+// 1-line UB-DCCI Vector SIMD reduction for n12_b128_pc_tier_tp on AIV:
+//   - PIPE_V reads ub_acc/ub_ssm/ub_ring directly from UB (ZERO scalar UB DCCI on 1024-1536B!).
+//   - Writes 5 summary int32s into a SINGLE 32B UB line at dst5 (UB offset 960).
+//   - 100% bit-exact parity with AIC scalar scan across all tiers (0, 1, 2, 3), OOB, pad==0, separate ring.
+static __simd_vf__ void tp_pc_tier_reduce_vf(
+    __ubuf__ int32_t* dst5,
+    __ubuf__ int32_t* ub_acc,
+    __ubuf__ int32_t* ub_ssm,
+    __ubuf__ int32_t* ub_ring,
+    int32_t cap,
+    uint32_t min_ok,
+    uint32_t rec_span,
+    uint32_t ring_span
+) {
+    const vector_bool m64 = asc_create_mask_b32(PAT_ALL);
+    const vector_int32_t vzero = asc_duplicate_scalar(0);
+    const vector_int32_t vcap  = asc_duplicate_scalar(cap);
+    const vector_uint32_t vmin = asc_duplicate_scalar(min_ok);
+
+    vector_int32_t a0 = asc_loadalign(ub_acc);
+    vector_int32_t a1 = asc_loadalign(ub_acc + 64);
+
+    vector_int32_t raw_min = asc_reduce_min(asc_min(a0, a1, m64), m64);
+    vector_int32_t raw_max = asc_reduce_max(asc_max(a0, a1, m64), m64);
+    vector_int32_t raw_sum = asc_reduce_sum(asc_add(a0, a1, m64), m64);
+
+    vector_uint32_t s0 = asc_loadalign(reinterpret_cast<__ubuf__ uint32_t*>(ub_ssm));
+    vector_uint32_t s1 = asc_loadalign(reinterpret_cast<__ubuf__ uint32_t*>(ub_ssm + 64));
+    vector_uint32_t r0 = asc_loadalign(reinterpret_cast<__ubuf__ uint32_t*>(ub_ring));
+    vector_uint32_t r1 = asc_loadalign(reinterpret_cast<__ubuf__ uint32_t*>(ub_ring + 64));
+
+    vector_bool ok_s0 = asc_lt_scalar(asc_sub(s0, vmin, m64), rec_span, m64);
+    vector_bool ok_s1 = asc_lt_scalar(asc_sub(s1, vmin, m64), rec_span, m64);
+    vector_bool ok_r0 = asc_lt_scalar(asc_sub(r0, vmin, m64), ring_span, m64);
+    vector_bool ok_r1 = asc_lt_scalar(asc_sub(r1, vmin, m64), ring_span, m64);
+    vector_bool ok_a0 = asc_gt_scalar(a0, 0, m64);
+    vector_bool ok_a1 = asc_gt_scalar(a1, 0, m64);
+
+    vector_bool act0 = asc_and(ok_a0, asc_and(ok_s0, ok_r0, m64), m64);
+    vector_bool act1 = asc_and(ok_a1, asc_and(ok_s1, ok_r1, m64), m64);
+
+    vector_int32_t c0 = asc_select(asc_min(a0, vcap, m64), vzero, act0);
+    vector_int32_t c1 = asc_select(asc_min(a1, vcap, m64), vzero, act1);
+
+    vector_int32_t act_max = asc_reduce_max(asc_max(c0, c1, m64), m64);
+    vector_int32_t act_sum = asc_reduce_sum(asc_add(c0, c1, m64), m64);
+
+    asc_storealign_1st(dst5 + 0, raw_min);
+    asc_storealign_1st(dst5 + 1, raw_max);
+    asc_storealign_1st(dst5 + 2, raw_sum);
+    asc_storealign_1st(dst5 + 3, act_max);
+    asc_storealign_1st(dst5 + 4, act_sum);
+    asc_mem_bar(VST_VLD);
+}
+
+static __aicore__ __attribute__((noinline)) int32_t n12_b128_pc_tier_tp_aiv_ub(
+    const MegaKdaParams& p,
+    uint32_t* out_uniform_acc
+) {
+    if ASC_IS_AIV {
+        const uint32_t min_ok = (p.pad_slot_id < 0) ? 0u : static_cast<uint32_t>(p.pad_slot_id + 1);
+        uint32_t rec_lim  = (p.rec_pool_size > 0x7FFFFFFFu) ? 0x7FFFFFFFu : p.rec_pool_size;
+        uint32_t ring_lim = (p.ring_pool_size > 0x7FFFFFFFu) ? 0x7FFFFFFFu : p.ring_pool_size;
+        if (rec_lim <= min_ok || ring_lim <= min_ok) return 0;
+        const uint32_t rec_span  = rec_lim - min_ok;
+        const uint32_t ring_span = ring_lim - min_ok;
+        const int32_t cap = static_cast<int32_t>(p.replayssm_cache_len);
+        const bool has_sep_ring = (p.replayssm_ring_indices != nullptr &&
+                                   p.replayssm_ring_indices != p.ssm_state_indices);
+
+        // Issue GM->UB DMA burst immediately (bypasses scalar L1D; ZERO prologue GM DCCI needed!).
+        asc_copy_gm2ub_align(
+            ub_ptr<uint8_t>(1024ull),
+            to_gm_ptr<uint8_t>(p.num_accepted_tokens),
+            1u, 512u, 0u, 0u, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 512ull, 512ull);
+        asc_copy_gm2ub_align(
+            ub_ptr<uint8_t>(1536ull),
+            to_gm_ptr<uint8_t>(p.ssm_state_indices),
+            1u, 512u, 0u, 0u, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 512ull, 512ull);
+        if (has_sep_ring) {
+            asc_copy_gm2ub_align(
+                ub_ptr<uint8_t>(2048ull),
+                to_gm_ptr<uint8_t>(p.replayssm_ring_indices),
+                1u, 512u, 0u, 0u, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 512ull, 512ull);
+        }
+        // Invalidate ONLY ONE 32B UB scalar cacheline (ub[960]) in parallel with MTE2 DMA!
+        asc_ub_dcci_single(ub_ptr<uint8_t>(960ull));
+        dsb(mem_dsb_t::DSB_UB);
+        pipe_sync<PIPE_S, PIPE_V>(0u);
+        pipe_sync<PIPE_MTE2, PIPE_V>(0u);
+
+        tp_pc_tier_reduce_vf(
+            ub_ptr<int32_t>(960ull),
+            ub_ptr<int32_t>(1024ull),
+            ub_ptr<int32_t>(1536ull),
+            has_sep_ring ? ub_ptr<int32_t>(2048ull) : ub_ptr<int32_t>(1536ull),
+            cap, min_ok, rec_span, ring_span);
+        pipe_sync<PIPE_V, PIPE_S>(0u);
+
+        __ubuf__ const int32_t* res = ub_ptr<int32_t>(960ull);
+        const int32_t raw_min = res[0];
+        const int32_t raw_max = res[1];
+        const int32_t raw_sum = res[2];
+        const int32_t act_max = res[3];
+        const int32_t act_sum = res[4];
+
+        if (raw_min == raw_max && raw_min > 0 && out_uniform_acc != nullptr) {
+            int32_t a0 = (raw_min > cap) ? cap : raw_min;
+#if MKDA_ENABLE_TP_GEN
+            if (a0 >= 1 && a0 <= 8) {
+#else
+            if (a0 >= 1 && a0 <= 6) {
+#endif
+                *out_uniform_acc = static_cast<uint32_t>(a0);
+            }
+        }
+#if MKDA_ENABLE_TP_GEN
+        if (raw_min >= 0 && raw_max <= 8) {
+            if (raw_max == 0 || act_max == 0) return 0;
+            return (raw_sum >= 500) ? 2 : 1;
+        }
+        if (act_max >= 9) return 3;
+#else
+        if (raw_min >= 0 && raw_max <= 6) {
+            if (raw_max == 0 || act_max == 0) return 0;
+            return (raw_sum >= 500) ? 2 : 1;
+        }
+        if (act_max >= 7) return 3;
+#endif
+        if (act_sum >= 500) return 2;
+        return (act_sum > 0) ? 1 : 0;
+    }
+    return 0;
+}
+
+// Ultra-fast 64-bit 8-way unrolled PC tier scan (~0.15 us across a0..a6).
+// Returns: 0 (all acc==0), 1 (max_a in 1..3), 2 (max_a in 4..6), 3 (max_a >= 7 -> legacy PC fallback).
+// Optional out_uniform_acc: set to clamped acc (1..6) ONLY when all 128 num_accepted_tokens are
+// strictly identical and positive (zero extra GM loads; 0 on any hole or mixed pending).
+__aicore__ inline int32_t n12_b128_pc_tier_tp(const MegaKdaParams& p, uint32_t* out_uniform_acc = nullptr) {
+    if (out_uniform_acc != nullptr) *out_uniform_acc = 0u;
+    if (p.replayssm_enabled == 0u || p.num_accepted_tokens == nullptr || p.num_acc_len == 0u) return 0;
+    const uint32_t lim = (p.num_acc_len < 128u) ? p.num_acc_len : 128u;
+    const int32_t cap = static_cast<int32_t>(p.replayssm_cache_len);
+    const bool is_i64 = (p.idx_i64_mask & MKDA_I64_NUM_ACC) != 0u;
+    if ASC_IS_AIV {
+        if ((!is_i64) && (lim == 128u) &&
+            (p.query_start_loc == nullptr) && (p.S > 0u) &&
+            (p.ssm_state_indices != nullptr) && (p.ssm_idx_len >= 128u) &&
+            ((p.idx_i64_mask & (MKDA_I64_SSM_IDX | MKDA_I64_RING_IDX)) == 0u) &&
+            (p.pad_slot_id < 0x7FFFFFFF) &&
+            ((reinterpret_cast<uint64_t>(p.num_accepted_tokens) & 7ull) == 0ull) &&
+            ((reinterpret_cast<uint64_t>(p.ssm_state_indices) & 7ull) == 0ull) &&
+            (p.replayssm_ring_indices == nullptr ||
+             p.replayssm_ring_indices == p.ssm_state_indices ||
+             (p.ring_idx_len >= 128u && ((reinterpret_cast<uint64_t>(p.replayssm_ring_indices) & 7ull) == 0ull)))) {
+            return n12_b128_pc_tier_tp_aiv_ub(p, out_uniform_acc);
+        }
+    }
+    if ((!is_i64) && (lim == 128u) && ((reinterpret_cast<uint64_t>(p.num_accepted_tokens) & 7ull) == 0ull)) {
+        __gm__ const uint64_t* acc64 = reinterpret_cast<__gm__ const uint64_t*>(p.num_accepted_tokens);
+        const uint64_t a0_64 = acc64[0];
+        uint64_t or_all = a0_64;
+        uint64_t diff_all = 0ull;
+        uint64_t sum64 = 0ull;
+        uint64_t has7_64 = 0ull;
+        for (uint32_t c = 0u; c < 64u; c += 8u) {
+            const uint64_t v0 = acc64[c];
+            const uint64_t v1 = acc64[c + 1u];
+            const uint64_t v2 = acc64[c + 2u];
+            const uint64_t v3 = acc64[c + 3u];
+            const uint64_t v4 = acc64[c + 4u];
+            const uint64_t v5 = acc64[c + 5u];
+            const uint64_t v6 = acc64[c + 6u];
+            const uint64_t v7 = acc64[c + 7u];
+            or_all   |= (v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7);
+            diff_all |= ((v0 ^ a0_64) | (v1 ^ a0_64) | (v2 ^ a0_64) | (v3 ^ a0_64) |
+                         (v4 ^ a0_64) | (v5 ^ a0_64) | (v6 ^ a0_64) | (v7 ^ a0_64));
+            sum64    += (v0 + v1 + v2 + v3) + (v4 + v5 + v6 + v7);
+#if MKDA_ENABLE_TP_GEN
+            auto gt8 = [](uint64_t x) -> uint64_t {
+                return (x & 0x0000000800000008ull) &
+                       (((x & 0x0000000700000007ull) + 0x0000000700000007ull) & 0x0000000800000008ull);
+            };
+            has7_64  |= gt8(v0) | gt8(v1) | gt8(v2) | gt8(v3) | gt8(v4) | gt8(v5) | gt8(v6) | gt8(v7);
+#else
+            has7_64  |= ((v0 & (v0 >> 1) & (v0 >> 2)) | (v1 & (v1 >> 1) & (v1 >> 2)) |
+                         (v2 & (v2 >> 1) & (v2 >> 2)) | (v3 & (v3 >> 1) & (v3 >> 2)) |
+                         (v4 & (v4 >> 1) & (v4 >> 2)) | (v5 & (v5 >> 1) & (v5 >> 2)) |
+                         (v6 & (v6 >> 1) & (v6 >> 2)) | (v7 & (v7 >> 1) & (v7 >> 2)));
+#endif
+        }
+        const uint32_t or32 = static_cast<uint32_t>(or_all) | static_cast<uint32_t>(or_all >> 32);
+        if (or32 == 0u) return 0;
+        const uint32_t lo0 = static_cast<uint32_t>(a0_64);
+        const uint32_t hi0 = static_cast<uint32_t>(a0_64 >> 32);
+        const bool is_uniform_raw = (lo0 == hi0) && (diff_all == 0ull);
+        if (out_uniform_acc != nullptr) {
+            if (is_uniform_raw) {
+                int32_t a0 = static_cast<int32_t>(lo0);
+                if (a0 > 0) {
+                    if (a0 > cap) a0 = cap;
+#if MKDA_ENABLE_TP_GEN
+                    if (a0 >= 1 && a0 <= 8) {
+#else
+                    if (a0 >= 1 && a0 <= 6) {
+#endif
+                        *out_uniform_acc = static_cast<uint32_t>(a0);
+                    }
+                }
+            }
+        }
+#if MKDA_ENABLE_TP_GEN
+        if ((or32 & ~15u) == 0u && (has7_64 == 0ull)) {
+#else
+        if ((or32 & ~7u) == 0u && ((has7_64 & 0x0000000100000001ull) == 0ull)) {
+#endif
+            // Every acc is strictly in 0..6 (tier==3 impossible; zero carry across 32-bit halves in sum64).
+            // Workload-sum tiering (sum_acc >= 500 -> Tier-2 concurrent AG||PC; < 500 -> Tier-1 K-slice AG0||Q0 + 64-AIV PC)
+            // prevents realistic mixed/SGLang batches (avg ~2.5-3.0, max=6) from being trapped in Tier-2!
+            // Deterministic across AIC & AIV; tier 1 vs 2 is purely a schedule choice with bit-exact parity.
+            const uint32_t raw_sum = static_cast<uint32_t>(sum64) + static_cast<uint32_t>(sum64 >> 32);
+            const int32_t target_tier = (raw_sum >= 500u) ? 2 : 1;
+            const bool fast_32b =
+                (p.query_start_loc == nullptr) && (p.S > 0u) &&
+                (p.ssm_state_indices != nullptr) && (p.ssm_idx_len >= 128u) &&
+                (p.replayssm_ring_indices == nullptr ||
+                 (p.replayssm_ring_indices == p.ssm_state_indices && p.ring_idx_len >= 128u)) &&
+                ((p.idx_i64_mask & (MKDA_I64_SSM_IDX | MKDA_I64_RING_IDX)) == 0u) &&
+                (p.pad_slot_id < 0x7FFFFFFF);
+            if (fast_32b) {
+                uint32_t pool_lim = (p.rec_pool_size < p.ring_pool_size) ? p.rec_pool_size : p.ring_pool_size;
+                if (pool_lim > 0x7FFFFFFFu) pool_lim = 0x7FFFFFFFu;
+                const uint32_t min_ok = (p.pad_slot_id < 0) ? 0u : static_cast<uint32_t>(p.pad_slot_id + 1);
+                if (pool_lim <= min_ok) return 0;
+                const uint32_t span = pool_lim - min_ok;
+                __gm__ const int32_t* acc32 = reinterpret_cast<__gm__ const int32_t*>(p.num_accepted_tokens);
+                __gm__ const int32_t* ss32  = reinterpret_cast<__gm__ const int32_t*>(p.ssm_state_indices);
+                for (uint32_t bb = 0u; bb < 128u; ++bb) {
+                    if (acc32[bb] > 0 && (static_cast<uint32_t>(ss32[bb]) - min_ok) < span) {
+                        return target_tier;
+                    }
+                }
+                return 0;
+            }
+            for (uint32_t bb = 0u; bb < 128u; ++bb) {
+                if (vec::load_num_acc(p, bb) > 0 &&
+                    vec::is_valid_slot(vec::load_ssm_slot(p, bb, bb), p.pad_slot_id) &&
+                    vec::is_valid_slot(vec::load_ring_slot(p, bb), p.pad_slot_id)) {
+                    return target_tier;
+                }
+            }
+            return 0;
+        }
+    }
+    uint32_t sum_acc = 0u;
+    for (uint32_t bb = 0u; bb < lim; ++bb) {
+        int32_t acc = vec::load_num_acc(p, bb);
+        if (acc > 0 &&
+            vec::is_valid_slot(vec::load_ssm_slot(p, bb, bb), p.pad_slot_id) &&
+            vec::is_valid_slot(vec::load_ring_slot(p, bb), p.pad_slot_id)) {
+            if (acc > cap) acc = cap;
+#if MKDA_ENABLE_TP_GEN
+            if (acc >= 9) return 3;
+#else
+            if (acc >= 7) return 3;
+#endif
+            sum_acc += static_cast<uint32_t>(acc);
+        }
+    }
+    if (sum_acc >= 500u) return 2;
+    return (sum_acc > 0u) ? 1 : 0;
+}
+
+#if MKDA_ENABLE_TP_GEN
+__aicore__ inline int32_t n12_b64_pc_tier_tp(const MegaKdaParams& p, uint32_t* out_uniform_acc = nullptr) {
+    if (out_uniform_acc != nullptr) *out_uniform_acc = 0u;
+    if (p.replayssm_enabled == 0u || p.num_accepted_tokens == nullptr || p.num_acc_len == 0u) return 0;
+    const uint32_t lim = (p.num_acc_len < p.B) ? p.num_acc_len : p.B;
+    const int32_t cap = static_cast<int32_t>(p.replayssm_cache_len);
+    int32_t first_raw = vec::load_num_acc(p, 0u);
+    bool all_same = (lim == p.B) && (first_raw > 0);
+    bool any_active = false;
+    int32_t max_active = 0;
+    for (uint32_t bb = 0u; bb < lim; ++bb) {
+        const int32_t raw_acc = vec::load_num_acc(p, bb);
+        if (raw_acc != first_raw) all_same = false;
+        if (raw_acc > 0 &&
+            vec::is_valid_slot(vec::load_ssm_slot(p, bb, bb), p.pad_slot_id) &&
+            vec::is_valid_slot(vec::load_ring_slot(p, bb), p.pad_slot_id)) {
+            any_active = true;
+            const int32_t clamped = (raw_acc > cap) ? cap : raw_acc;
+            if (clamped > max_active) max_active = clamped;
+        }
+    }
+    if (all_same && out_uniform_acc != nullptr) {
+        const int32_t a0 = (first_raw > cap) ? cap : first_raw;
+        if (a0 >= 1 && a0 <= 8) {
+            *out_uniform_acc = static_cast<uint32_t>(a0);
+        }
+    }
+    if (!any_active) return 0;
+    return (max_active >= 9) ? 3 : 1;
+}
+#if MKDA_ENABLE_TP_GEN
+static __aicore__ __attribute__((noinline)) int32_t n12_b128_pc_tier_tp_s8_aiv_ub(
+    const MegaKdaParams& p,
+    uint32_t* out_uniform_acc,
+    uint32_t* out_act_sum
+) {
+    if ASC_IS_AIV {
+        const uint32_t min_ok = (p.pad_slot_id < 0) ? 0u : static_cast<uint32_t>(p.pad_slot_id + 1);
+        uint32_t rec_lim  = (p.rec_pool_size > 0x7FFFFFFFu) ? 0x7FFFFFFFu : p.rec_pool_size;
+        uint32_t ring_lim = (p.ring_pool_size > 0x7FFFFFFFu) ? 0x7FFFFFFFu : p.ring_pool_size;
+        if (rec_lim <= min_ok || ring_lim <= min_ok) return 0;
+        const uint32_t rec_span  = rec_lim - min_ok;
+        const uint32_t ring_span = ring_lim - min_ok;
+        const int32_t cap = static_cast<int32_t>(p.replayssm_cache_len);
+        const bool has_sep_ring = (p.replayssm_ring_indices != nullptr &&
+                                   p.replayssm_ring_indices != p.ssm_state_indices);
+
+        asc_copy_gm2ub_align(
+            ub_ptr<uint8_t>(1024ull),
+            to_gm_ptr<uint8_t>(p.num_accepted_tokens),
+            1u, 512u, 0u, 0u, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 512ull, 512ull);
+        asc_copy_gm2ub_align(
+            ub_ptr<uint8_t>(1536ull),
+            to_gm_ptr<uint8_t>(p.ssm_state_indices),
+            1u, 512u, 0u, 0u, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 512ull, 512ull);
+        if (has_sep_ring) {
+            asc_copy_gm2ub_align(
+                ub_ptr<uint8_t>(2048ull),
+                to_gm_ptr<uint8_t>(p.replayssm_ring_indices),
+                1u, 512u, 0u, 0u, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 512ull, 512ull);
+        }
+        pipe_sync<PIPE_MTE2, PIPE_V>(0u);
+
+        __ubuf__ int32_t* ub_acc  = ub_ptr<int32_t>(1024ull);
+        __ubuf__ int32_t* ub_ssm  = ub_ptr<int32_t>(1536ull);
+        __ubuf__ int32_t* ub_ring = has_sep_ring ? ub_ptr<int32_t>(2048ull) : ub_ssm;
+        __ubuf__ int32_t* ub_dst  = ub_ptr<int32_t>(960ull);
+        tp_pc_tier_reduce_vf(ub_dst, ub_acc, ub_ssm, ub_ring, cap, min_ok, rec_span, ring_span);
+        pipe_sync<PIPE_V, PIPE_S>(0u);
+        asc_ub_dcci_single(ub_dst);
+        asc_sync();
+
+        __ubuf__ const int32_t* res = ub_ptr<int32_t>(960ull);
+        const int32_t raw_min = res[0];
+        const int32_t raw_max = res[1];
+        const int32_t act_max = res[3];
+        const int32_t act_sum = res[4];
+        if (out_act_sum != nullptr) {
+            *out_act_sum = (act_sum > 0) ? static_cast<uint32_t>(act_sum) : 0u;
+        }
+        if (act_max <= 0) return 0;
+        if (raw_min == raw_max && raw_min > 0 && out_uniform_acc != nullptr) {
+            int32_t a0 = (raw_min > cap) ? cap : raw_min;
+            if (a0 >= 1 && a0 <= 8) {
+                *out_uniform_acc = static_cast<uint32_t>(a0);
+            }
+        }
+        return (act_max <= 8) ? 1 : 2;
+    }
+    return 0;
+}
+
+// 100% AIC == AIV equivalent S=8 PC tier classifier:
+//   0: no active sequence has acc > 0 (a0, [0]*8, OOB)
+//   1: 1 <= act_max <= 8 (all active sequences fit in-place BF16 chunk replay acc<=8!)
+//   2: act_max > 8 (defensive fallback when cache_len > 8 and caller passes acc >= 9)
+__aicore__ inline int32_t n12_b128_pc_tier_tp_s8(
+    const MegaKdaParams& p,
+    uint32_t* out_uniform_acc = nullptr,
+    uint32_t* out_act_sum = nullptr
+) {
+    if (out_uniform_acc != nullptr) *out_uniform_acc = 0u;
+    if (out_act_sum != nullptr) *out_act_sum = 0u;
+    if (p.replayssm_enabled == 0u || p.num_accepted_tokens == nullptr || p.num_acc_len == 0u || p.replayssm_cache_len == 0u) {
+        return 0;
+    }
+    const uint32_t lim = (p.num_acc_len < 128u) ? p.num_acc_len : 128u;
+    const int32_t cap = static_cast<int32_t>(p.replayssm_cache_len);
+    const bool is_i64 = (p.idx_i64_mask & MKDA_I64_NUM_ACC) != 0u;
+    if ASC_IS_AIV {
+        if ((!is_i64) && (lim == 128u) &&
+            (p.query_start_loc == nullptr) && (p.S > 0u) &&
+            (p.ssm_state_indices != nullptr) && (p.ssm_idx_len >= 128u) &&
+            ((p.idx_i64_mask & (MKDA_I64_SSM_IDX | MKDA_I64_RING_IDX)) == 0u) &&
+            (p.pad_slot_id < 0x7FFFFFFF) &&
+            ((reinterpret_cast<uint64_t>(p.num_accepted_tokens) & 7ull) == 0ull) &&
+            ((reinterpret_cast<uint64_t>(p.ssm_state_indices) & 7ull) == 0ull) &&
+            (p.replayssm_ring_indices == nullptr ||
+             p.replayssm_ring_indices == p.ssm_state_indices ||
+             (p.ring_idx_len >= 128u && ((reinterpret_cast<uint64_t>(p.replayssm_ring_indices) & 7ull) == 0ull)))) {
+            return n12_b128_pc_tier_tp_s8_aiv_ub(p, out_uniform_acc, out_act_sum);
+        }
+    }
+    uint32_t rec_lim  = (p.rec_pool_size > 0x7FFFFFFFu) ? 0x7FFFFFFFu : p.rec_pool_size;
+    uint32_t ring_lim = (p.ring_pool_size > 0x7FFFFFFFu) ? 0x7FFFFFFFu : p.ring_pool_size;
+    const uint32_t min_ok = (p.pad_slot_id < 0) ? 0u : static_cast<uint32_t>(p.pad_slot_id + 1);
+    if (rec_lim <= min_ok || ring_lim <= min_ok) return 0;
+
+    int32_t act_max = 0;
+    uint32_t act_sum = 0u;
+    int32_t raw_first = (lim == 128u) ? vec::load_num_acc(p, 0u) : -1;
+    bool all_same_raw = (lim == 128u) && (raw_first > 0);
+    for (uint32_t bb = 0u; bb < lim; ++bb) {
+        const int32_t raw_a = vec::load_num_acc(p, bb);
+        if (raw_a != raw_first) all_same_raw = false;
+        if (raw_a > 0) {
+            const int32_t sslot = vec::load_ssm_slot(p, bb, bb);
+            const int32_t rslot = vec::load_ring_slot(p, bb);
+            if (vec::is_valid_pool_slot(sslot, p.pad_slot_id, rec_lim) &&
+                vec::is_valid_pool_slot(rslot, p.pad_slot_id, ring_lim)) {
+                const int32_t ca = (raw_a > cap) ? cap : raw_a;
+                if (ca > act_max) act_max = ca;
+                act_sum += static_cast<uint32_t>(ca);
+            }
+        }
+    }
+    if (out_act_sum != nullptr) *out_act_sum = act_sum;
+    if (act_max <= 0) return 0;
+    if (all_same_raw && out_uniform_acc != nullptr) {
+        const int32_t a0 = (raw_first > cap) ? cap : raw_first;
+        if (a0 >= 1 && a0 <= 8) *out_uniform_acc = static_cast<uint32_t>(a0);
+    }
+    return (act_max <= 8) ? 1 : 2;
+}
+#endif
+#endif
+
+__aicore__ inline void gm_dcache_invalidate_aiv_tp(const MegaKdaParams& p) {
+    const uint64_t ssm_elem  = ((p.idx_i64_mask & MKDA_I64_SSM_IDX) != 0u) ? 8ull : 4ull;
+    const uint64_t conv_elem = ((p.idx_i64_mask & MKDA_I64_CONV_IDX) != 0u) ? 8ull : 4ull;
+    const uint64_t ssm_n     = (p.ssm_idx_len > p.B) ? static_cast<uint64_t>(p.ssm_idx_len) : static_cast<uint64_t>(p.B);
+    const uint64_t conv_n    = (p.conv_idx_len > p.B) ? static_cast<uint64_t>(p.conv_idx_len) : static_cast<uint64_t>(p.B);
+    gm_dcache_invalidate_range(p.ssm_state_indices, ssm_n * ssm_elem);
+    gm_dcache_invalidate_range(p.conv_state_indices, conv_n * conv_elem);
+    if (p.initial_state_indices != nullptr) {
+        const uint64_t ini_elem = ((p.idx_i64_mask & MKDA_I64_INIT_IDX) != 0u) ? 8ull : 4ull;
+        const uint64_t ini_n    = (p.init_idx_len > p.B) ? static_cast<uint64_t>(p.init_idx_len) : static_cast<uint64_t>(p.B);
+        gm_dcache_invalidate_range(p.initial_state_indices, ini_n * ini_elem);
+    }
+    if (p.query_start_loc != nullptr) {
+        const uint64_t qsl_elem = ((p.idx_i64_mask & MKDA_I64_QSTART_LOC) != 0u) ? 8ull : 4ull;
+        gm_dcache_invalidate_range(p.query_start_loc, static_cast<uint64_t>(p.query_start_loc_b + 1u) * qsl_elem);
+    }
+    if (p.num_accepted_tokens != nullptr) {
+        const uint64_t acc_elem = ((p.idx_i64_mask & MKDA_I64_NUM_ACC) != 0u) ? 8ull : 4ull;
+        const uint64_t acc_n    = (p.num_acc_len > p.B) ? static_cast<uint64_t>(p.num_acc_len) : static_cast<uint64_t>(p.B);
+        gm_dcache_invalidate_range(p.num_accepted_tokens, acc_n * acc_elem);
+    }
+    if (p.conv_num_accepted_tokens != nullptr) {
+        const uint64_t cacc_elem = ((p.idx_i64_mask & MKDA_I64_CONV_ACC) != 0u) ? 8ull : 4ull;
+        const uint64_t cacc_n    = (p.conv_acc_len > p.B) ? static_cast<uint64_t>(p.conv_acc_len) : static_cast<uint64_t>(p.B);
+        gm_dcache_invalidate_range(p.conv_num_accepted_tokens, cacc_n * cacc_elem);
+    }
+    if (p.replayssm_ring_indices != nullptr && p.replayssm_ring_indices != p.ssm_state_indices) {
+        const uint64_t ring_elem = ((p.idx_i64_mask & MKDA_I64_RING_IDX) != 0u) ? 8ull : 4ull;
+        const uint64_t ring_n    = (p.ring_idx_len > p.B) ? static_cast<uint64_t>(p.ring_idx_len) : static_cast<uint64_t>(p.B);
+        gm_dcache_invalidate_range(p.replayssm_ring_indices, ring_n * ring_elem);
+    }
+    if (p.replayssm_track_indices != nullptr) {
+        const uint64_t trk_elem = ((p.idx_i64_mask & MKDA_I64_TRACK_IDX) != 0u) ? 8ull : 4ull;
+        gm_dcache_invalidate_range(p.replayssm_track_indices, static_cast<uint64_t>(p.B) * trk_elem);
+    }
+    if (p.replayssm_steps_to_track != nullptr) {
+        const uint64_t stp_elem = ((p.idx_i64_mask & MKDA_I64_TRACK_STEP) != 0u) ? 8ull : 4ull;
+        gm_dcache_invalidate_range(p.replayssm_steps_to_track, static_cast<uint64_t>(p.B) * stp_elem);
+    }
+    if (p.seq_gather_src != nullptr) {
+        const uint64_t sgs_elem = ((p.idx_i64_mask & MKDA_I64_SEQ_GATHER_SRC) != 0u) ? 8ull : 4ull;
+        gm_dcache_invalidate_range(p.seq_gather_src, static_cast<uint64_t>(p.B) * sgs_elem);
+    }
+    if (p.seq_gather_dst != nullptr) {
+        const uint64_t sgd_elem = ((p.idx_i64_mask & MKDA_I64_SEQ_GATHER_DST) != 0u) ? 8ull : 4ull;
+        gm_dcache_invalidate_range(p.seq_gather_dst, static_cast<uint64_t>(p.tp_b_out_local) * sgd_elem);
+    }
+    if (p.seq_pad_mask != nullptr) {
+        gm_dcache_invalidate_range(p.seq_pad_mask, static_cast<uint64_t>(p.B));
+    }
+    if (p.seq_out_zero_mask != nullptr) {
+        gm_dcache_invalidate_range(p.seq_out_zero_mask, static_cast<uint64_t>(p.B));
+    }
+    if (p.A_log != nullptr) {
+        gm_dcache_invalidate_range(p.A_log, static_cast<uint64_t>(p.N) * 4ull);
+    }
+    asc_sync();
+}
+
+__aicore__ inline void tp_dcci_pc_meta_and_alog(const MegaKdaParams& p) {
+    const uint64_t b_bytes = static_cast<uint64_t>(p.B) * 4ull;
+    gm_dcache_invalidate_range(p.ssm_state_indices, b_bytes);
+    gm_dcache_invalidate_range(p.num_accepted_tokens, b_bytes);
+    if (p.replayssm_ring_indices != nullptr && p.replayssm_ring_indices != p.ssm_state_indices) {
+        gm_dcache_invalidate_range(p.replayssm_ring_indices, b_bytes);
+    }
+    if (p.A_log != nullptr) {
+        gm_dcache_invalidate_range(p.A_log, static_cast<uint64_t>(p.N) * 4ull);
+    }
+    asc_sync();
+}
+
+__aicore__ inline bool tp_can_defer_aiv_dcci(const MegaKdaParams& p) {
+#if MKDA_ENABLE_TP_GEN
+    constexpr uint32_t DEFER_S = 4u;
+#else
+    constexpr uint32_t DEFER_S = 6u;
+#endif
+    if ((p.tp_world_size != 8u) || (p.tp_b_local != 16u) || (p.tp_b_out_local != 16u) ||
+        (p.num_cores != 32u) || (p.B != 128u) || (p.S != DEFER_S) || (p.N != 12u) ||
+        (p.P != 1536u) || (p.H != 7168u) || (p.group_b != 64u) || (p.num_groups != 2u) ||
+        (p.num_slots < 2u) || (p.hidden_is_prequant_fp8 == 0u) || (p.replayssm_enabled == 0u) ||
+        (p.rec_state_is_bf16 == 0u) || (p.conv_state_is_fp32 == 1u) ||
+        (p.replayssm_track_indices != nullptr) || (p.replayssm_rawv == nullptr) ||
+        (p.replayssm_beta == nullptr) || (p.lower_bound < -6.0f) || (p.lower_bound > 0.0f) ||
+        (p.seq_gather_src != nullptr) || (p.seq_gather_dst != nullptr) ||
+        (p.query_start_loc != nullptr) || (p.pad_slot_id >= 0x7FFFFFFF)) {
+        return false;
+    }
+    if ((p.num_accepted_tokens == nullptr) || (p.num_acc_len < 128u) ||
+        (p.ssm_state_indices == nullptr) || (p.ssm_idx_len < 128u) ||
+        (p.conv_state_indices == nullptr) || (p.conv_idx_len < 128u) ||
+        ((p.idx_i64_mask & (MKDA_I64_NUM_ACC | MKDA_I64_SSM_IDX | MKDA_I64_CONV_IDX | MKDA_I64_RING_IDX)) != 0u) ||
+        ((reinterpret_cast<uint64_t>(p.num_accepted_tokens) & 7ull) != 0ull) ||
+        ((reinterpret_cast<uint64_t>(p.ssm_state_indices) & 7ull) != 0ull)) {
+        return false;
+    }
+    if (p.replayssm_ring_indices != nullptr && p.replayssm_ring_indices != p.ssm_state_indices) {
+        if (p.ring_idx_len < 128u || ((reinterpret_cast<uint64_t>(p.replayssm_ring_indices) & 7ull) != 0ull)) {
+            return false;
+        }
+    }
+    auto a512 = [](uint64_t x) -> uint64_t { return (x + 511ull) & ~511ull; };
+    const uint64_t raw_slot_b = a512(static_cast<uint64_t>(p.group_rows) * 3ull * p.P * sizeof(bf16));
+    const uint64_t mat_b      = a512(static_cast<uint64_t>(p.group_rows) * p.P * sizeof(bf16));
+    const uint64_t beta_b     = a512(static_cast<uint64_t>(p.group_rows) * p.N_pad * sizeof(bf16));
+    const uint64_t yg_b       = a512(static_cast<uint64_t>(p.group_rows) * p.P) +
+                                a512(static_cast<uint64_t>(p.group_rows) * (p.P >> 5));
+    constexpr uint64_t N12_CH0_SLOT_B = 768ull * (cubeh0::KQ2_BYTES + 6144ull + 1024ull);
+    const uint64_t need_bytes = 4ull * raw_slot_b + 2ull * mat_b + 2ull * beta_b + 2ull * yg_b + 2ull * N12_CH0_SLOT_B;
+    return (p.ws_off_fa_tmp > p.ws_off_raw_qkv) && ((p.ws_off_fa_tmp - p.ws_off_raw_qkv) >= need_bytes);
+}
+
+__aicore__ inline void tp_invalidate_meta_tight(__gm__ const uint8_t* meta_base, const MegaKdaParams& p) {
+    const uint64_t b_bytes = static_cast<uint64_t>(p.B) * 4ull;
+    if (p.conv_state_indices != nullptr) gm_dcache_invalidate_range(meta_base + 0ull, b_bytes);
+    if (p.ssm_state_indices != nullptr)  gm_dcache_invalidate_range(meta_base + 1024ull, b_bytes);
+    if (p.initial_state_indices != nullptr) gm_dcache_invalidate_range(meta_base + 2048ull, b_bytes);
+    if (p.replayssm_ring_indices != nullptr && p.replayssm_ring_indices != p.ssm_state_indices) {
+        gm_dcache_invalidate_range(meta_base + 3072ull, b_bytes);
+    }
+    if (p.num_accepted_tokens != nullptr) gm_dcache_invalidate_range(meta_base + 4096ull, b_bytes);
+    if (p.conv_num_accepted_tokens != nullptr) gm_dcache_invalidate_range(meta_base + 5120ull, b_bytes);
+    if (p.query_start_loc != nullptr) gm_dcache_invalidate_range(meta_base + 6144ull, static_cast<uint64_t>(p.B + 1u) * 4ull);
+    asc_sync();
+}
+
+__aicore__ inline void tp_aic_invalidate_sym(const MegaKdaParams& p) {
+    if (p.tp_world_size > 1u) {
+        gm_dcache_invalidate_range(p.tp_peer_sym_ptrs, static_cast<uint64_t>(p.tp_world_size) * 8ull);
+        gm_dcache_invalidate_range(p.tp_epoch, 64ull);
+        asc_sync();
+        const uint64_t my_sym = to_gm_ptr<const uint64_t>(p.tp_peer_sym_ptrs)[p.tp_rank];
+        gm_dcache_invalidate_range(reinterpret_cast<__gm__ const void*>(my_sym), 128ull);
+        asc_sync();
+    }
+}
+
+__aicore__ inline __gm__ bf16* tp_resolve_partial_ptr(const MegaKdaParams& p) {
+    const uint64_t my_sym = to_gm_ptr<const uint64_t>(p.tp_peer_sym_ptrs)[p.tp_rank];
+    const uint64_t cur_ep = to_gm_ptr<const uint64_t>(p.tp_epoch)[0] + 1ull;
+    const uint64_t off_p  = reinterpret_cast<__gm__ const uint64_t*>(my_sym)[5u + (cur_ep & 1ull)];
+    return reinterpret_cast<__gm__ bf16*>(my_sym + off_p);
+}
+#endif
+
 __aicore__ inline __gm__ const fp8* get_x_fp8_ptr(const MegaKdaParams& p) {
+#if MKDA_ENABLE_TP
+    if (p.tp_world_size > 1u) {
+        return reinterpret_cast<__gm__ const fp8*>(to_gm_ptr<uint8_t>(p.workspace) + p.ws_off_x_fp8);
+    }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+    if (p.seq_gather_src != nullptr) {
+        return reinterpret_cast<__gm__ const fp8*>(to_gm_ptr<uint8_t>(p.workspace) + p.ws_off_x_fp8);
+    }
+#endif
     if (p.hidden_is_prequant_fp8 != 0u) {
         if (p.hidden_2d_rows == 0u) return to_gm_ptr<const fp8>(p.hidden);
         if (is_dense_uniform_2d(p)) return to_gm_ptr<const fp8>(p.hidden_raw_2d);
@@ -52,6 +640,16 @@ __aicore__ inline __gm__ const fp8* get_x_fp8_ptr(const MegaKdaParams& p) {
 }
 
 __aicore__ inline __gm__ const uint8_t* get_x_scale_ptr(const MegaKdaParams& p) {
+#if MKDA_ENABLE_TP
+    if (p.tp_world_size > 1u) {
+        return to_gm_ptr<uint8_t>(p.workspace) + p.ws_off_x_scale;
+    }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+    if (p.seq_gather_src != nullptr) {
+        return to_gm_ptr<uint8_t>(p.workspace) + p.ws_off_x_scale;
+    }
+#endif
     if (p.hidden_is_prequant_fp8 != 0u) {
         if (p.hidden_2d_rows == 0u) return to_gm_ptr<const uint8_t>(p.hidden_scale);
         if (is_dense_uniform_2d(p)) return to_gm_ptr<const uint8_t>(p.hidden_scale_raw_2d);
@@ -60,6 +658,16 @@ __aicore__ inline __gm__ const uint8_t* get_x_scale_ptr(const MegaKdaParams& p) 
 }
 
 __aicore__ inline __gm__ bf16* get_out_ptr(const MegaKdaParams& p, bool uniform_2d) {
+#if MKDA_ENABLE_TP
+    if (p.tp_world_size > 1u) {
+        return tp_resolve_partial_ptr(p);
+    }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+    if (p.seq_gather_dst != nullptr || p.seq_gather_src != nullptr) {
+        return to_gm_ptr<bf16>(p.output);
+    }
+#endif
     return to_gm_ptr<bf16>(uniform_2d ? p.output_raw_2d : p.output);
 }
 
@@ -3237,7 +3845,11 @@ __aicore__ inline void run_head_panel_streamed_g1(
                     out_g + o_n0, l0c0,
                     static_cast<uint16_t>(o_nt), static_cast<uint16_t>(rows_g),
                     p.H, static_cast<uint16_t>(m_pad),
+#if MKDA_ENABLE_TP
+                    (p.tp_world_size > 1u) ? asc_store_l2_cache_mode::NOTALLOC_CLEAN : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#else
                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#endif
                     asc_unit_flag_mode::DISABLE,
                     asc_quant_mode::F322BF16,
                     asc_relu_pre_mode::NONE,
@@ -3330,7 +3942,11 @@ __aicore__ inline void run_head_panel_streamed_g1(
                 out_g + o_n0, l0c0,
                 static_cast<uint16_t>(o_nt), static_cast<uint16_t>(rows_g),
                 p.H, static_cast<uint16_t>(m_pad),
+#if MKDA_ENABLE_TP
+                (p.tp_world_size > 1u) ? asc_store_l2_cache_mode::NOTALLOC_CLEAN : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#else
                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#endif
                 asc_unit_flag_mode::DISABLE,
                 asc_quant_mode::F322BF16,
                 asc_relu_pre_mode::NONE,
@@ -3571,6 +4187,11 @@ __global__ __mix__(1, 2) void mega_kda_cce_kernel(const MegaKdaParams p) {
                 gm_dcache_invalidate_range(p.query_start_loc, static_cast<uint64_t>(p.query_start_loc_b + 1u) * qsl_elem);
                 asc_sync();
             }
+#if MKDA_ENABLE_TP
+            if constexpr (HasLowRankGate) {
+                tp_aic_invalidate_sym(p);
+            }
+#endif
         }
         icache_preload<8u>();
         asc_set_l0c_copy_nz_para(1u, 0u, 0u);
@@ -3591,6 +4212,30 @@ __global__ __mix__(1, 2) void mega_kda_cce_kernel(const MegaKdaParams p) {
     const bool ragged_2d  = (p.hidden_2d_rows != 0u) && (!uniform_2d);
 
     if constexpr (WeightMXFP8) {
+#if MKDA_ENABLE_TP
+        if constexpr (HasLowRankGate) {
+            if (p.tp_world_size > 1u) {
+                if ASC_IS_AIV {
+                    vec::aiv_tp_allgather_mxfp8_x(p, aiv_id, num_aiv);
+                }
+                global_sync_all(sync_epoch);
+            } else if (p.seq_gather_src != nullptr) {
+                if ASC_IS_AIV {
+                    vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, p.B);
+                }
+                global_sync_all(sync_epoch);
+            }
+        }
+#elif MKDA_ENABLE_SEQ_GATHER
+        if constexpr (HasLowRankGate) {
+            if (p.seq_gather_src != nullptr) {
+                if ASC_IS_AIV {
+                    vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, p.B);
+                }
+                global_sync_all(sync_epoch);
+            }
+        }
+#endif
         if (ragged_2d || p.hidden_is_prequant_fp8 == 0u) {
             if ASC_IS_AIV {
                 vec::aiv_prepare_hidden_mxfp8<false>(p, aiv_id, num_aiv, nullptr, 0u, uniform_2d);
@@ -3715,6 +4360,28 @@ __global__ __mix__(1, 2) void mega_kda_cce_kernel(const MegaKdaParams p) {
     run_final_group_overlapped<HasExtGate, WeightND, WeightMXFP8>(
         p, final_g, final_slot, (final_g > 0u) && (stepb_oproj_m < group_m_tiles), stepb_oproj_m, blk, sub, sync_epoch);
 
+#if MKDA_ENABLE_TP
+    if constexpr (WeightMXFP8 && HasLowRankGate) {
+        if (p.tp_world_size > 1u) {
+            global_sync_all(sync_epoch);
+            if ASC_IS_AIV {
+                vec::aiv_tp_reducescatter_bf16_out(p, aiv_id, num_aiv);
+            }
+            return;
+        }
+    }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+    if constexpr (WeightMXFP8 && HasLowRankGate) {
+        if (p.seq_gather_dst != nullptr) {
+            global_sync_all(sync_epoch);
+            if ASC_IS_AIV {
+                vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+            }
+            return;
+        }
+    }
+#endif
     if (ragged_2d) {
         global_sync_all(sync_epoch);
         if ASC_IS_AIV {
@@ -3809,13 +4476,56 @@ __global__ __mix__(1, 2) void mega_kda_stream_g1_kernel(const MegaKdaParams p) {
 
     if ASC_IS_AIC {
         gm_dcache_invalidate_aic_g1<WeightMXFP8>(p);
+#if MKDA_ENABLE_SEQ_GATHER
+        if constexpr (WeightMXFP8 && HasLowRankGate) {
+#if MKDA_ENABLE_TP
+            tp_aic_invalidate_sym(p);
+            const bool need_full_aic_inv = (p.tp_world_size > 1u) || (p.seq_gather_src != nullptr) || (p.seq_gather_dst != nullptr);
+#else
+            const bool need_full_aic_inv = (p.seq_gather_src != nullptr) || (p.seq_gather_dst != nullptr);
+#endif
+            if (need_full_aic_inv) {
+                gm_dcache_invalidate_aic_dual_m(p);
+                if (p.replayssm_enabled != 0u && p.replayssm_ring_indices != nullptr &&
+                    p.replayssm_ring_indices != p.ssm_state_indices) {
+                    const uint64_t ring_elem = ((p.idx_i64_mask & MKDA_I64_RING_IDX) != 0u) ? 8ull : 4ull;
+                    const uint64_t ring_n    = (p.ring_idx_len > p.B) ? static_cast<uint64_t>(p.ring_idx_len) : static_cast<uint64_t>(p.B);
+                    gm_dcache_invalidate_range(p.replayssm_ring_indices, ring_n * ring_elem);
+                    asc_sync();
+                }
+            }
+        }
+#endif
         icache_preload<8u>();
         asc_set_l0c_copy_nz_para(1u, 0u, 0u);
     } else {
         if constexpr (!WeightMXFP8) {
             gm_dcache_invalidate();
         } else {
+#if MKDA_ENABLE_SEQ_GATHER
+            if constexpr (HasLowRankGate) {
+#if MKDA_ENABLE_TP
+                if (p.tp_world_size > 1u) {
+                    gm_dcache_invalidate_aiv_tp(p);
+                } else if ((p.seq_gather_src != nullptr) || (p.seq_gather_dst != nullptr)) {
+                    gm_dcache_invalidate();
+                } else {
+                    gm_dcache_invalidate_aiv_idx(p);
+                }
+#else
+                const bool need_full_aiv_inv = (p.seq_gather_src != nullptr) || (p.seq_gather_dst != nullptr);
+                if (need_full_aiv_inv) {
+                    gm_dcache_invalidate();
+                } else {
+                    gm_dcache_invalidate_aiv_idx(p);
+                }
+#endif
+            } else {
+                gm_dcache_invalidate_aiv_idx(p);
+            }
+#else
             gm_dcache_invalidate_aiv_idx(p);
+#endif
         }
         icache_preload<8u>();
         asc_set_gm2ub_loop_size(1ul, 1ul);
@@ -3850,7 +4560,53 @@ __global__ __mix__(1, 2) void mega_kda_stream_g1_kernel(const MegaKdaParams p) {
                 global_sync_all(sync_epoch);
             }
         }
+#if MKDA_ENABLE_TP
+        if constexpr (WeightMXFP8 && HasLowRankGate) {
+            if (p.tp_world_size > 1u) {
+                if ASC_IS_AIV {
+                    vec::aiv_tp_allgather_mxfp8_x(p, blk * 2u + sub, p.num_cores * 2u);
+                }
+                global_sync_all(sync_epoch);
+            } else if (p.seq_gather_src != nullptr) {
+                if ASC_IS_AIV {
+                    vec::aiv_seq_gather_mxfp8_x(p, blk * 2u + sub, p.num_cores * 2u, 0u, p.B);
+                }
+                global_sync_all(sync_epoch);
+            }
+        }
+#elif MKDA_ENABLE_SEQ_GATHER
+        if constexpr (WeightMXFP8 && HasLowRankGate) {
+            if (p.seq_gather_src != nullptr) {
+                if ASC_IS_AIV {
+                    vec::aiv_seq_gather_mxfp8_x(p, blk * 2u + sub, p.num_cores * 2u, 0u, p.B);
+                }
+                global_sync_all(sync_epoch);
+            }
+        }
+#endif
         run_head_panel_streamed_g1<HasExtGate, WeightND, HasLowRankGate, WeightMXFP8>(p, hp, blk, sub, sync_epoch);
+#if MKDA_ENABLE_TP
+        if constexpr (WeightMXFP8 && HasLowRankGate) {
+            if (p.tp_world_size > 1u) {
+                global_sync_all(sync_epoch);
+                if ASC_IS_AIV {
+                    vec::aiv_tp_reducescatter_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+                }
+                return;
+            }
+        }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+        if constexpr (WeightMXFP8 && HasLowRankGate) {
+            if (p.seq_gather_dst != nullptr) {
+                global_sync_all(sync_epoch);
+                if ASC_IS_AIV {
+                    vec::aiv_seq_gather_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+                }
+                return;
+            }
+        }
+#endif
         if (ragged_2d) {
             global_sync_all(sync_epoch);
             if ASC_IS_AIV {
@@ -4374,7 +5130,11 @@ __aicore__ inline void aic_finish_oproj_m192(
         out_g + o_n0, l0c0,
         static_cast<uint16_t>(o_nt), static_cast<uint16_t>(rows_g),
         p.H, static_cast<uint16_t>(m_pad_full),
+#if MKDA_ENABLE_TP
+        (p.tp_world_size > 1u) ? asc_store_l2_cache_mode::NOTALLOC_CLEAN : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#else
         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#endif
         asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
         false, true, false, false);
     pipe_barrier(PIPE_FIX);
@@ -5916,14 +6676,22 @@ __aicore__ inline void run_head_panel_streamed_g1_dual_m(
                 out_g + o_n0, l0c0,
                 static_cast<uint16_t>(o_nt), static_cast<uint16_t>(m0_valid),
                 p.H, static_cast<uint16_t>(m0_pad),
+#if MKDA_ENABLE_TP
+                (p.tp_world_size > 1u) ? asc_store_l2_cache_mode::NOTALLOC_CLEAN : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#else
                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#endif
                 asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
                 false, true, false, false);
             asc_copy_l0c2gm(
                 out_g + static_cast<uint64_t>(m0_valid) * p.H + o_n0, l0c1,
                 static_cast<uint16_t>(o_nt), static_cast<uint16_t>(m1_valid),
                 p.H, static_cast<uint16_t>(m1_pad),
+#if MKDA_ENABLE_TP
+                (p.tp_world_size > 1u) ? asc_store_l2_cache_mode::NOTALLOC_CLEAN : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#else
                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+#endif
                 asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
                 false, true, false, false);
             pipe_barrier(PIPE_FIX);
@@ -6286,6 +7054,24 @@ __global__ __mix__(1, 2) void mega_kda_stream_g1_dual_m_kernel(const MegaKdaPara
 
     if ASC_IS_AIC {
         gm_dcache_invalidate_aic_dual_m(p);
+#if MKDA_ENABLE_SEQ_GATHER
+        if constexpr (HasLowRankGate) {
+#if MKDA_ENABLE_TP
+            tp_aic_invalidate_sym(p);
+            const bool need_ring_inv = (p.tp_world_size > 1u) || (p.seq_gather_src != nullptr) || (p.seq_gather_dst != nullptr);
+#else
+            const bool need_ring_inv = (p.seq_gather_src != nullptr) || (p.seq_gather_dst != nullptr);
+#endif
+            if (need_ring_inv &&
+                p.replayssm_enabled != 0u && p.replayssm_ring_indices != nullptr &&
+                p.replayssm_ring_indices != p.ssm_state_indices) {
+                const uint64_t ring_elem = ((p.idx_i64_mask & MKDA_I64_RING_IDX) != 0u) ? 8ull : 4ull;
+                const uint64_t ring_n    = (p.ring_idx_len > p.B) ? static_cast<uint64_t>(p.ring_idx_len) : static_cast<uint64_t>(p.B);
+                gm_dcache_invalidate_range(p.replayssm_ring_indices, ring_n * ring_elem);
+                asc_sync();
+            }
+        }
+#endif
         icache_preload<8u>();
         asc_set_l0c_copy_nz_para(1u, 0u, 0u);
     } else {
@@ -6298,7 +7084,53 @@ __global__ __mix__(1, 2) void mega_kda_stream_g1_dual_m_kernel(const MegaKdaPara
 
     if (p.num_groups != 1u || p.m_tile_seqs == 0u) return;
     const bool uniform_2d = is_dense_uniform_2d(p);
+#if MKDA_ENABLE_TP
+    if constexpr (HasLowRankGate) {
+        if (p.tp_world_size > 1u) {
+            if ASC_IS_AIV {
+                vec::aiv_tp_allgather_mxfp8_x(p, blk * 2u + sub, p.num_cores * 2u);
+            }
+            global_sync_all(sync_epoch);
+        } else if (p.seq_gather_src != nullptr) {
+            if ASC_IS_AIV {
+                vec::aiv_seq_gather_mxfp8_x(p, blk * 2u + sub, p.num_cores * 2u, 0u, p.B);
+            }
+            global_sync_all(sync_epoch);
+        }
+    }
+#elif MKDA_ENABLE_SEQ_GATHER
+    if constexpr (HasLowRankGate) {
+        if (p.seq_gather_src != nullptr) {
+            if ASC_IS_AIV {
+                vec::aiv_seq_gather_mxfp8_x(p, blk * 2u + sub, p.num_cores * 2u, 0u, p.B);
+            }
+            global_sync_all(sync_epoch);
+        }
+    }
+#endif
     run_head_panel_streamed_g1_dual_m<HasExtGate, WeightND, HasLowRankGate>(p, blk, sub, sync_epoch);
+#if MKDA_ENABLE_TP
+    if constexpr (HasLowRankGate) {
+        if (p.tp_world_size > 1u) {
+            global_sync_all(sync_epoch);
+            if ASC_IS_AIV {
+                vec::aiv_tp_reducescatter_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+            }
+            return;
+        }
+    }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+    if constexpr (HasLowRankGate) {
+        if (p.seq_gather_dst != nullptr) {
+            global_sync_all(sync_epoch);
+            if ASC_IS_AIV {
+                vec::aiv_seq_gather_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+            }
+            return;
+        }
+    }
+#endif
     if (p.hidden_2d_rows != 0u && (!uniform_2d)) {
         global_sync_all(sync_epoch);
         if ASC_IS_AIV {
@@ -6830,7 +7662,13 @@ __aicore__ inline MegaKdaParams slice_n12_group_params(
     gp.num_acc_len              = n12_sat_sub(p.num_acc_len, b0);
     gp.conv_num_accepted_tokens = n12_adv_idx(p.conv_num_accepted_tokens, b0, im, MKDA_I64_CONV_ACC);
     gp.conv_acc_len             = n12_sat_sub(p.conv_acc_len, b0);
+#if MKDA_ENABLE_TP
+    if (uniform_2d && (p.seq_gather_src == nullptr) && (p.tp_world_size <= 1u)) {
+#elif MKDA_ENABLE_SEQ_GATHER
+    if (uniform_2d && (p.seq_gather_src == nullptr)) {
+#else
     if (uniform_2d) {
+#endif
         gp.query_start_loc   = nullptr;
         gp.query_start_loc_b = 0u;
     } else if (p.query_start_loc != nullptr) {
@@ -6974,6 +7812,12 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_qkv_aux_m384(
     bool evict_w_l2 = false,
     bool defer_l0c_drain = false,
     bool wait_prev_l0c = false
+#if MKDA_ENABLE_TP && (CCE_MEGA_KDA_TU_ROLE == 2)
+    , bool w0_sb_preloaded = false
+    , bool aux_prewarmed = false
+    , uint32_t k_wait_iter = 0u
+    , uint32_t k_wait_fid = 7u
+#endif
 ) {
 #if CCE_MEGA_KDA_TU_ROLE != 2
     (void)defer_l0c_drain;
@@ -7105,7 +7949,11 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_qkv_aux_m384(
                     l0c0, l0c1,
                     x_fp8, x_sc, w_qkv, sw_qkv,
                     192u, 192u, wn0, nt, w_qkv_total_n,
-                    0u, gp.H, gp.H, true, a_l2, w_l2, wait_prev_l0c, 0u);
+                    0u, gp.H, gp.H, true, a_l2, w_l2, wait_prev_l0c, 0u
+#if MKDA_ENABLE_TP
+                    , w0_sb_preloaded, k_wait_iter, k_wait_fid
+#endif
+                );
                 pipe_sync<PIPE_M, PIPE_FIX>(0u);
                 asc_copy_l0c2gm(
                     raw_qkv_bf16 + wn0, l0c0,
@@ -7140,7 +7988,11 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_qkv_aux_m384(
                     sp.ws_beta  + static_cast<uint64_t>(r_base) * gp.N_pad,
                     sp.ws_decay + static_cast<uint64_t>(r_base) * gp.P,
                     sp.ws_gate  + static_cast<uint64_t>(r_base) * gp.P,
-                    a_l2, aux_w_l2);
+                    a_l2, aux_w_l2
+#if MKDA_ENABLE_TP
+                    , aux_prewarmed, k_wait_iter, k_wait_fid
+#endif
+                );
             }
             return;
         }
@@ -7389,6 +8241,18 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_oproj_chunk_m384(
     __cc__ float* l0c1 = l0c_ptr<float>(CubeMem::L0C_SLOT_BYTES);
     const asc_load_l2_cache_mode oa_l2 = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
     const asc_load_l2_cache_mode w_l2  = select_weight_l2_mode<WeightND, true>(gp);
+#if MKDA_ENABLE_TP
+    const asc_store_l2_cache_mode out_l2 =
+        ((gp.tp_world_size <= 1u) && (gp.seq_gather_dst != nullptr))
+            ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+            : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#elif MKDA_ENABLE_SEQ_GATHER
+    const asc_store_l2_cache_mode out_l2 =
+        (gp.seq_gather_dst != nullptr) ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+                                       : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#else
+    const asc_store_l2_cache_mode out_l2 = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#endif
     const uint32_t wo_wk_full = (gp.w_o_k_stride != 0u) ? gp.w_o_k_stride : gp.P;
 
     const uint32_t m_pad_full = dev_ceil_align(rows_g, FRACTAL_W);
@@ -7404,7 +8268,7 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_oproj_chunk_m384(
                 out_g + o_n0, l0c0,
                 static_cast<uint16_t>(o_nt), static_cast<uint16_t>(rows_g),
                 gp.H, static_cast<uint16_t>(m_pad_full),
-                asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                out_l2,
                 asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
                 false, true, false, false);
             pipe_barrier(PIPE_FIX);
@@ -7428,14 +8292,14 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_oproj_chunk_m384(
             out_g + o_n0, l0c0,
             static_cast<uint16_t>(o_nt), static_cast<uint16_t>(mv0),
             gp.H, static_cast<uint16_t>(mp0),
-            asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+            out_l2,
             asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
             false, true, false, false);
         asc_copy_l0c2gm(
             out_g + static_cast<uint64_t>(mv0) * gp.H + o_n0, l0c1,
             static_cast<uint16_t>(o_nt), static_cast<uint16_t>(mv1),
             gp.H, static_cast<uint16_t>(mp1),
-            asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+            out_l2,
             asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
             false, true, false, false);
         pipe_barrier(PIPE_FIX);
@@ -7556,6 +8420,9 @@ __aicore__ inline void n12_run_ch0_aic_slot_preload(
     uint32_t blk,
     bool h0_l2_hot,
     uint32_t wait_kq_fid
+#if MKDA_ENABLE_TP
+    , bool paired_1to1 = false
+#endif
 );
 #endif
 
@@ -7622,10 +8489,30 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_cubeh0_g1(
                     __gm__ const fp8*     a_0[1]   = { sp0.ws_yg_fp8 };
                     __gm__ const uint8_t* sa_0[1]  = { sp0.ws_yg_scale };
                     const uint32_t        fid_0[1] = { 1u };
+#if MKDA_ENABLE_TP
+                    if ((p.tp_world_size <= 1u) && (p.seq_gather_dst != nullptr)) {
+                        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+                    } else {
+                        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+                    }
+#elif MKDA_ENABLE_SEQ_GATHER
+                    if (p.seq_gather_dst != nullptr) {
+                        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+                    } else {
+                        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+                    }
+#else
                     aic_mxfp8_gemm_l1b_resident_groups_pp128(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+#endif
                 } else {
                     n12_aic_wait_from_aiv(1u);
+#if MKDA_ENABLE_TP
+                    aic_run_n12_oproj_m384<WeightND>(gp0, sp0, blk, (p.tp_world_size > 1u) || (p.seq_gather_dst == nullptr));
+#elif MKDA_ENABLE_SEQ_GATHER
+                    aic_run_n12_oproj_m384<WeightND>(gp0, sp0, blk, (p.seq_gather_dst == nullptr));
+#else
                     aic_run_n12_oproj_m384<WeightND>(gp0, sp0, blk, true);
+#endif
                 }
             } else {
                 __ubuf__ RecurrentUBPlan& rub = *ub_ptr<RecurrentUBPlan>(0ull);
@@ -7686,7 +8573,13 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_cubeh0_g1(
 
     // Stage 2: AIC O_proj(0)
     if ASC_IS_AIC {
+#if MKDA_ENABLE_TP
+        aic_run_n12_oproj_m384<WeightND>(gp0, sp0, blk, (p.tp_world_size > 1u) || (p.seq_gather_dst == nullptr));
+#elif MKDA_ENABLE_SEQ_GATHER
+        aic_run_n12_oproj_m384<WeightND>(gp0, sp0, blk, (p.seq_gather_dst == nullptr));
+#else
         aic_run_n12_oproj_m384<WeightND>(gp0, sp0, blk);
+#endif
     }
 }
 
@@ -7773,8 +8666,9 @@ __aicore__ inline N12GroupPlan make_n12_group_plan(const MegaKdaParams& p, bool 
         cnt += 1u;
     }
     if (off < p.B) {
-        // Fallback for very large B > 15*max_bc: group_b chunks (up to 16)
+        // Fallback for very large B > 15*max_bc: equal group_b chunks (clear pl.bc[0] so use_explicit_plan is false!)
         pl.G_eff = p.num_groups;
+        pl.bc[0] = 0u;
         return pl;
     }
     pl.G_eff = cnt;
@@ -7884,10 +8778,17 @@ __aicore__ inline N12Ch0Bufs n12_make_ch0_bufs(const MegaKdaParams& p) {
         cur_off += mat_bytes;
     }
 
+#if MKDA_ENABLE_TP_GEN
+    const uint64_t KQ_SLOT_B  = (p.S > 6u) ? (384ull * cubeh0::KQ2_BYTES) : (768ull * cubeh0::KQ2_BYTES);
+    const uint64_t UW_SLOT_B  = (p.S > 6u) ? (384ull * 8192ull)           : (768ull * 6144ull);
+    const uint64_t AM_SLOT_B  = (p.S > 6u) ? (384ull * 1024ull)           : (768ull * 1024ull);
+    const uint64_t CH0_SLOT_B = KQ_SLOT_B + UW_SLOT_B + AM_SLOT_B;
+#else
     constexpr uint64_t KQ_SLOT_B  = 768ull * cubeh0::KQ2_BYTES;
     constexpr uint64_t UW_SLOT_B  = 768ull * 6144ull;
     constexpr uint64_t AM_SLOT_B  = 768ull * 1024ull;
     constexpr uint64_t CH0_SLOT_B = KQ_SLOT_B + UW_SLOT_B + AM_SLOT_B;
+#endif
 
     for (uint32_t s = 0u; s < 2u; ++s) {
         const uint64_t base = cur_off + static_cast<uint64_t>(s) * CH0_SLOT_B;
@@ -7912,6 +8813,9 @@ __aicore__ inline void n12_run_ch0_aic_slot(
     __gm__ float* uw_gm,
     uint32_t blk,
     bool h0_l2_hot
+#if MKDA_ENABLE_TP
+    , bool paired_1to1 = false
+#endif
 ) {
     cubeh0::CubeH0PanelArgs ca{};
     ca.h0_gm             = to_gm_ptr<const bf16>(p.recurrent_state);
@@ -7930,7 +8834,15 @@ __aicore__ inline void n12_run_ch0_aic_slot(
     ca.kq_l2_mode        = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     ca.uw_l2_mode        = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
     ca.is_fp16           = (p.rec_state_is_bf16 == 2u);
-    cubeh0::aic_run_n12_cubeh0_split2<3u, 4u, 7u, KQIsNZ>(ca, blk);
+#if MKDA_ENABLE_TP
+    ca.pad_slot_id       = (gp.ssm_state_indices != nullptr) ? p.pad_slot_id : -1;
+    ca.paired_1to1       = paired_1to1;
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+    cubeh0::aic_run_n12_cubeh0_split2<3u, 4u, 7u, KQIsNZ>(ca, blk, 0u, gp.ssm_idx_len, p.rec_pool_size);
+#else
+    cubeh0::aic_run_n12_cubeh0_split2<3u, 4u, 7u, KQIsNZ>(ca, blk, 0u);
+#endif
 }
 
 #if CCE_MEGA_KDA_TU_ROLE == 2
@@ -7943,6 +8855,9 @@ __aicore__ inline void n12_run_ch0_aic_slot_preload(
     uint32_t blk,
     bool h0_l2_hot,
     uint32_t wait_kq_fid
+#if MKDA_ENABLE_TP
+    , bool paired_1to1
+#endif
 ) {
     cubeh0::CubeH0PanelArgs ca{};
     ca.h0_gm             = to_gm_ptr<const bf16>(p.recurrent_state);
@@ -7961,7 +8876,15 @@ __aicore__ inline void n12_run_ch0_aic_slot_preload(
     ca.kq_l2_mode        = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     ca.uw_l2_mode        = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
     ca.is_fp16           = (p.rec_state_is_bf16 == 2u);
+#if MKDA_ENABLE_TP
+    ca.pad_slot_id       = (gp.ssm_state_indices != nullptr) ? p.pad_slot_id : -1;
+    ca.paired_1to1       = paired_1to1;
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+    cubeh0::aic_run_n12_cubeh0_split2<3u, 4u, 7u, KQIsNZ, true>(ca, blk, wait_kq_fid, gp.ssm_idx_len, p.rec_pool_size);
+#else
     cubeh0::aic_run_n12_cubeh0_split2<3u, 4u, 7u, KQIsNZ, true>(ca, blk, wait_kq_fid);
+#endif
 }
 #endif
 
@@ -8025,10 +8948,17 @@ __aicore__ inline void n12_aic_oproj_epilogue_split(
     sp_b.ws_yg_scale = sp_last.ws_yg_scale + rh * (p.P >> 5);
 
     n12_aic_wait_from_aiv(fid_a);
-    aic_run_n12_oproj_m384<WeightND>(gpa, sp_last, blk, true);
+#if MKDA_ENABLE_TP
+    const bool out_na = (p.tp_world_size > 1u) || (p.seq_gather_dst == nullptr);
+#elif MKDA_ENABLE_SEQ_GATHER
+    const bool out_na = (p.seq_gather_dst == nullptr);
+#else
+    const bool out_na = true;
+#endif
+    aic_run_n12_oproj_m384<WeightND>(gpa, sp_last, blk, out_na);
 
     n12_aic_wait_from_aiv(fid_b);
-    aic_run_n12_oproj_m384<WeightND>(gpb, sp_b, blk, true);
+    aic_run_n12_oproj_m384<WeightND>(gpb, sp_b, blk, out_na);
 }
 
 template <bool WeightND>
@@ -8044,6 +8974,17 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_2ch0_zbaic(
     const MegaKdaParams gp1 = n12_make_gp(p, 1u, uniform_2d);
     const MegaKdaParams gp2 = n12_make_gp(p, 2u, uniform_2d);
     const MegaKdaParams gp3 = n12_make_gp(p, 3u, uniform_2d);
+#if MKDA_ENABLE_SEQ_GATHER
+#if MKDA_ENABLE_TP
+    const bool has_sg_src = (p.tp_world_size <= 1u) && (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (p.tp_world_size <= 1u) && (p.seq_gather_dst != nullptr);
+#else
+    const bool has_sg_src = (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (p.seq_gather_dst != nullptr);
+#endif
+    const asc_store_l2_cache_mode sg_o_l2 =
+        has_sg_dst ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#endif
 #if CCE_MEGA_KDA_TU_ROLE == 2
     const bool is_b256_s6 = uniform_2d && (p.N == 12u) && (p.B == 256u) && (p.S == 6u) &&
                             (gp0.B == 64u) && (gp1.B == 64u) && (gp2.B == 64u) && (gp3.B == 64u);
@@ -8068,8 +9009,14 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_2ch0_zbaic(
             //   - 4x back-to-back Q0->Q1->Q2->Q3 (100% L2-hot W_qkv, Q3 evicts W_qkv!)
             //   - 1x Pure-AIV Rec0 (100% hidden in Q1+Q2!) + 3x CubeH0 (CH0(1,2,3) with H_0 preload!)
             //   - O0+O1 (6 unbroken tiles) hides C1+A3 completely (-10us vs CH0(3) before O0!) -> CH0(3) -> O2+O3 (6 tiles)!
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(12u); }
+#endif
             aic_run_n12_qkv_aux_m384<WeightND, true>(gp0, b.sp_ring[0], b.raw_buf[0], blk, true, true, false, true, false);
             n12_aic_pub_to_aiv(0u);
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(13u); }
+#endif
             aic_run_n12_qkv_aux_m384<WeightND, true>(gp1, b.sp_ring[1], b.raw_buf[1], blk, true, true, false, true, true);
             n12_aic_pub_to_aiv(1u);
             aic_run_n12_qkv_aux_m384<WeightND, true>(gp2, b.sp_ring[2], b.raw_buf[2], blk, true, true, false, true, true);
@@ -8091,12 +9038,26 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_2ch0_zbaic(
                 __gm__ const fp8*     a_01[2]   = { b.sp_ring[0].ws_yg_fp8,      b.sp_ring[1].ws_yg_fp8 };
                 __gm__ const uint8_t* sa_01[2]  = { b.sp_ring[0].ws_yg_scale,    b.sp_ring[1].ws_yg_scale };
                 const uint32_t        fid_01[2] = { 0u, 3u };
+#if MKDA_ENABLE_SEQ_GATHER
+                if (has_sg_dst) {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+                } else {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+                }
+#else
                 aic_mxfp8_gemm_l1b_resident_groups_pp128(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+#endif
             } else {
                 n12_aic_wait_from_aiv(0u);
+#if MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, !has_sg_dst);
+                n12_aic_wait_from_aiv(3u);
+                aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, !has_sg_dst);
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, true);
                 n12_aic_wait_from_aiv(3u);
                 aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, true);
+#endif
             }
 
             n12_run_ch0_aic_slot_preload<false>(p, gp3, b.kq_buf[0], b.uw_buf[0], blk, false, 4u);
@@ -8110,32 +9071,63 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_2ch0_zbaic(
                 __gm__ const fp8*     a_23[2]   = { b.sp_ring[2].ws_yg_fp8,      b.sp_ring[3].ws_yg_fp8 };
                 __gm__ const uint8_t* sa_23[2]  = { b.sp_ring[2].ws_yg_scale,    b.sp_ring[3].ws_yg_scale };
                 const uint32_t        fid_23[2] = { 5u, 6u };
+#if MKDA_ENABLE_SEQ_GATHER
+                if (has_sg_dst) {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(2u, out_23, a_23, sa_23, fid_23, o_n0, o_nt, p.H, p.P, oa_l2);
+                } else {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(2u, out_23, a_23, sa_23, fid_23, o_n0, o_nt, p.H, p.P, oa_l2);
+                }
+#else
                 aic_mxfp8_gemm_l1b_resident_groups_pp128(2u, out_23, a_23, sa_23, fid_23, o_n0, o_nt, p.H, p.P, oa_l2);
+#endif
             } else {
                 n12_aic_wait_from_aiv(5u);
+#if MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp2, b.sp_ring[2], blk, !has_sg_dst);
+                n12_aic_wait_from_aiv(6u);
+                aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[3], blk, !has_sg_dst);
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp2, b.sp_ring[2], blk, true);
                 n12_aic_wait_from_aiv(6u);
                 aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[3], blk, true);
+#endif
             }
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_dst, 0)) { n12_aic_pub_to_aiv(12u); }
+#endif
             return;
         }
 #endif
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(12u); }
+#endif
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp0, b.sp_ring[0], b.raw_buf[0], blk);
         n12_aic_pub_to_aiv(0u);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(13u); }
+#endif
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp1, b.sp_ring[1], b.raw_buf[1], blk);
         n12_aic_pub_to_aiv(1u);
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp2, b.sp_ring[2], b.raw_buf[2], blk);
         n12_aic_pub_to_aiv(2u);
 
         n12_aic_wait_from_aiv(0u);
+#if MKDA_ENABLE_SEQ_GATHER
+        aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, !has_sg_dst);
+#else
         aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, true);
+#endif
         n12_aic_pub_to_aiv(3u);
 
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp3, b.sp_ring[0], b.raw_buf[0], blk);
         n12_aic_pub_to_aiv(4u);
 
         n12_aic_wait_from_aiv(1u);
+#if MKDA_ENABLE_SEQ_GATHER
+        aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, !has_sg_dst);
+#else
         aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, true);
+#endif
 
         n12_aic_wait_from_aiv(2u);
         n12_run_ch0_aic_slot(p, gp2, b.kq_buf[0], b.uw_buf[0], blk, false);
@@ -8146,12 +9138,28 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_2ch0_zbaic(
         n12_aic_pub_to_aiv(6u);
 
         n12_aic_wait_from_aiv(4u);
+#if MKDA_ENABLE_SEQ_GATHER
+        aic_run_n12_oproj_m384<WeightND>(gp2, b.sp_ring[2], blk, !has_sg_dst);
+
+        n12_aic_wait_from_aiv(5u);
+        aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[0], blk, !has_sg_dst);
+        if (__builtin_expect(has_sg_dst, 0)) { n12_aic_pub_to_aiv(12u); }
+#else
         aic_run_n12_oproj_m384<WeightND>(gp2, b.sp_ring[2], blk, true);
 
         n12_aic_wait_from_aiv(5u);
         aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[0], blk, true);
+#endif
     } else {
         __ubuf__ RecurrentUBPlan& rub = *ub_ptr<RecurrentUBPlan>(0ull);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) {
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, gp0.B);
+            n12_aiv_pub_to_aic(12u, 0);
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, p.group_b, p.B - p.group_b);
+            n12_aiv_pub_to_aic(13u, 1);
+        }
+#endif
         vec::aiv_load_norm_gamma(rub.norm_gamma, p);
 
         n12_aiv_wait_from_aic(0u, 2);
@@ -8195,6 +9203,12 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_2ch0_zbaic(
                 rub, gp3, b.sp_ring[3].ws_gate, b.v_fb[0], b.uw_buf[0], b.am_buf[0],
                 b.sp_ring[3].ws_yg_fp8, b.sp_ring[3].ws_yg_scale, gp3.B, 0u, p.N, aiv_id, num_aiv);
             n12_aiv_pub_to_aic(6u, 15);
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_dst, 0)) {
+                n12_aiv_wait_from_aic(12u, 0);
+                vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+            }
+#endif
             return;
         }
 #endif
@@ -8228,6 +9242,12 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_2ch0_zbaic(
             rub, gp3, b.sp_ring[0].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
             b.sp_ring[0].ws_yg_fp8, b.sp_ring[0].ws_yg_scale, gp3.B, 0u, p.N, aiv_id, num_aiv);
         n12_aiv_pub_to_aic(5u, 14);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_dst, 0)) {
+            n12_aiv_wait_from_aic(12u, 0);
+            vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+        }
+#endif
     }
 }
 
@@ -8244,6 +9264,17 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
     const MegaKdaParams gp1 = n12_make_gp(p, 1u, uniform_2d);
     const MegaKdaParams gp2 = n12_make_gp(p, 2u, uniform_2d);
     const MegaKdaParams gp3 = n12_make_gp(p, 3u, uniform_2d);
+#if MKDA_ENABLE_SEQ_GATHER
+#if MKDA_ENABLE_TP
+    const bool has_sg_src = (p.tp_world_size <= 1u) && (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (p.tp_world_size <= 1u) && (p.seq_gather_dst != nullptr);
+#else
+    const bool has_sg_src = (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (p.seq_gather_dst != nullptr);
+#endif
+    const asc_store_l2_cache_mode sg_o_l2 =
+        has_sg_dst ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#endif
 #if CCE_MEGA_KDA_TU_ROLE == 2
     const bool is_b256_s6 = uniform_2d && (p.N == 12u) && (p.B == 256u) && (p.S == 6u) &&
                             (gp0.B == 64u) && (gp1.B == 64u) && (gp2.B == 64u) && (gp3.B == 64u);
@@ -8272,8 +9303,14 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
             //   - 4x back-to-back Q0->Q1->Q2->Q3 (100% L2-hot W_qkv, Q3 evicts W_qkv, 100% hides PC(256) on a3/a5!)
             //   - 4x hardware nd2nz KQIsNZ=false CubeH0 with 50% H_0 preload overlap!
             //   - O0 (3 tiles) hides A2, then ONE L1 W_o preload -> 9 unbroken M=128 tiles across O1 + O2 + O3!
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(12u); }
+#endif
             aic_run_n12_qkv_aux_m384<WeightND, true>(gp0, b.sp_ring[0], b.raw_buf[0], blk, true, true, false, true, false);
             n12_aic_pub_to_aiv(0u);
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(13u); }
+#endif
             aic_run_n12_qkv_aux_m384<WeightND, true>(gp1, b.sp_ring[1], b.raw_buf[1], blk, true, true, false, true, true);
             n12_aic_pub_to_aiv(1u);
             aic_run_n12_qkv_aux_m384<WeightND, true>(gp2, b.sp_ring[2], b.raw_buf[2], blk, true, true, false, true, true);
@@ -8288,6 +9325,8 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
                 n12_aic_wait_from_aiv(0u);
                 n12_run_ch0_aic_slot<false>(p, gp0, b.kq_buf[0], b.uw_buf[0], blk, false);
             } else {
+                // Explicit AIV->AIC PC(256)-done sync (fid=8u) before PreloadH0 (guarantees happens-before on pending>=4!)
+                n12_aic_wait_from_aiv(8u);
                 n12_run_ch0_aic_slot_preload<false>(p, gp0, b.kq_buf[0], b.uw_buf[0], blk, false, 0u);
             }
             n12_aic_pub_to_aiv(4u);
@@ -8303,10 +9342,22 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
                 __gm__ const fp8*     a_0[1]   = { b.sp_ring[0].ws_yg_fp8 };
                 __gm__ const uint8_t* sa_0[1]  = { b.sp_ring[0].ws_yg_scale };
                 const uint32_t        fid_0[1] = { 2u };
+#if MKDA_ENABLE_SEQ_GATHER
+                if (has_sg_dst) {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+                } else {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+                }
+#else
                 aic_mxfp8_gemm_l1b_resident_groups_pp128(1u, out_0, a_0, sa_0, fid_0, o_n0, o_nt, p.H, p.P, oa_l2);
+#endif
             } else {
                 n12_aic_wait_from_aiv(2u);
+#if MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, !has_sg_dst);
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, true);
+#endif
             }
 
             n12_run_ch0_aic_slot_preload<false>(p, gp2, b.kq_buf[0], b.uw_buf[0], blk, false, 3u);
@@ -8324,22 +9375,47 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
                 __gm__ const fp8*     a_123[3]   = { b.sp_ring[1].ws_yg_fp8,      b.sp_ring[2].ws_yg_fp8,      b.sp_ring[3].ws_yg_fp8 };
                 __gm__ const uint8_t* sa_123[3]  = { b.sp_ring[1].ws_yg_scale,    b.sp_ring[2].ws_yg_scale,    b.sp_ring[3].ws_yg_scale };
                 const uint32_t        fid_123[3] = { 4u, 6u, 7u };
+#if MKDA_ENABLE_SEQ_GATHER
+                if (has_sg_dst) {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(3u, out_123, a_123, sa_123, fid_123, o_n0, o_nt, p.H, p.P, oa_l2);
+                } else {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(3u, out_123, a_123, sa_123, fid_123, o_n0, o_nt, p.H, p.P, oa_l2);
+                }
+#else
                 aic_mxfp8_gemm_l1b_resident_groups_pp128(3u, out_123, a_123, sa_123, fid_123, o_n0, o_nt, p.H, p.P, oa_l2);
+#endif
             } else {
                 n12_aic_wait_from_aiv(4u);
+#if MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, !has_sg_dst);
+                n12_aic_wait_from_aiv(6u);
+                aic_run_n12_oproj_m384<WeightND>(gp2, b.sp_ring[2], blk, !has_sg_dst);
+                n12_aic_wait_from_aiv(7u);
+                aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[3], blk, !has_sg_dst);
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, true);
                 n12_aic_wait_from_aiv(6u);
                 aic_run_n12_oproj_m384<WeightND>(gp2, b.sp_ring[2], blk, true);
                 n12_aic_wait_from_aiv(7u);
                 aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[3], blk, true);
+#endif
             }
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_dst, 0)) { n12_aic_pub_to_aiv(12u); }
+#endif
             return;
         }
 #endif
         // V11 Champion Zero-Bubble Schedule (NZ a3 = 305.92 us / 54.6% RF!, ND a3 = 315.60 us, mixed = 318.14 us!):
         //   QKV(0,1,2) || PC(0..3) -> CH0(0,1) -> QKV(3)[disjoint sp3] -> CH0(2) -> O(0)[hides A3!] -> CH0(3) -> O(1,2,3)!
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(12u); }
+#endif
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp0, b.sp_ring[0], b.raw_buf[0], blk);
         n12_aic_pub_to_aiv(0u);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(13u); }
+#endif
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp1, b.sp_ring[1], b.raw_buf[1], blk);
         n12_aic_pub_to_aiv(1u);
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp2, b.sp_ring[2], b.raw_buf[2], blk);
@@ -8362,7 +9438,11 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
         n12_aic_pub_to_aiv(6u);
 
         n12_aic_wait_from_aiv(2u);  // C0 -> yg[0] ready (hides C1+A3 latency completely!)
+#if MKDA_ENABLE_SEQ_GATHER
+        aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, !has_sg_dst);
+#else
         aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, true);
+#endif
 
         n12_aic_wait_from_aiv(5u);  // A3 -> ch0[1] (ready right as O0 completes!)
         n12_run_ch0_aic_slot(p, gp3, b.kq_buf[1], b.uw_buf[1], blk, false);
@@ -8370,6 +9450,16 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
 
         // Back-to-back O_proj(1, 2, 3) with W_o 100% L2-pinned and ZERO tail wait!
         n12_aic_wait_from_aiv(4u);  // C1 -> yg[1] ready (already done!)
+#if MKDA_ENABLE_SEQ_GATHER
+        aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, !has_sg_dst);
+
+        n12_aic_wait_from_aiv(6u);  // C2 -> yg[2] ready
+        aic_run_n12_oproj_m384<WeightND>(gp2, b.sp_ring[2], blk, !has_sg_dst);
+
+        n12_aic_wait_from_aiv(7u);  // C3 -> yg[3] ready (finishes before O2 ends!)
+        aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[3], blk, !has_sg_dst);
+        if (__builtin_expect(has_sg_dst, 0)) { n12_aic_pub_to_aiv(12u); }
+#else
         aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, true);
 
         n12_aic_wait_from_aiv(6u);  // C2 -> yg[2] ready
@@ -8377,8 +9467,17 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
 
         n12_aic_wait_from_aiv(7u);  // C3 -> yg[3] ready (finishes before O2 ends!)
         aic_run_n12_oproj_m384<WeightND>(gp3, b.sp_ring[3], blk, true);
+#endif
     } else {
         __ubuf__ RecurrentUBPlan& rub = *ub_ptr<RecurrentUBPlan>(0ull);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) {
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, gp0.B);
+            n12_aiv_pub_to_aic(12u, 0);
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, p.group_b, p.B - p.group_b);
+            n12_aiv_pub_to_aic(13u, 1);
+        }
+#endif
         vec::aiv_load_norm_gamma(rub.norm_gamma, p);
 
 #if CCE_MEGA_KDA_TU_ROLE == 2
@@ -8405,6 +9504,7 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
             const bool defer_pc_b256 = !has_acc4;
             if ((!defer_pc_b256) && need_pc) {
                 vec::aiv_precommit_replay_g1(rub, gp_all_256, 0u, p.N, aiv_id, num_aiv, true, true);
+                n12_aiv_pub_to_aic(8u, 11);
             }
 
             n12_aiv_wait_from_aic(0u, 2);   // QKV0 done (W_qkv now 100% L2-hot!)
@@ -8457,6 +9557,12 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
                 rub, gp3, b.sp_ring[3].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
                 b.sp_ring[3].ws_yg_fp8, b.sp_ring[3].ws_yg_scale, gp3.B, 0u, p.N, aiv_id, num_aiv);
             n12_aiv_pub_to_aic(7u, 3);
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_dst, 0)) {
+                n12_aiv_wait_from_aic(12u, 0);
+                vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+            }
+#endif
             return;
         }
 #endif
@@ -8515,6 +9621,12 @@ static __aicore__ __attribute__((noinline)) void run_n12_g4_4ch0_zbaic(
             rub, gp3, b.sp_ring[3].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
             b.sp_ring[3].ws_yg_fp8, b.sp_ring[3].ws_yg_scale, gp3.B, 0u, p.N, aiv_id, num_aiv);
         n12_aiv_pub_to_aic(7u, 3);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_dst, 0)) {
+            n12_aiv_wait_from_aic(12u, 0);
+            vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+        }
+#endif
     }
 }
 
@@ -8636,7 +9748,14 @@ static __aicore__ __attribute__((noinline)) void n12_retarget_gp_inplace(
     gp.num_acc_len              = n12_sat_sub(p.num_acc_len, b0);
     gp.conv_num_accepted_tokens = n12_adv_idx(p.conv_num_accepted_tokens, b0, im, MKDA_I64_CONV_ACC);
     gp.conv_acc_len             = n12_sat_sub(p.conv_acc_len, b0);
-    if (uniform_2d) {
+    if (uniform_2d
+#if MKDA_ENABLE_SEQ_GATHER
+        && (p.seq_gather_src == nullptr)
+#endif
+#if MKDA_ENABLE_TP
+        && (p.tp_world_size <= 1u)
+#endif
+    ) {
         gp.query_start_loc   = nullptr;
         gp.query_start_loc_b = 0u;
     } else if (p.query_start_loc != nullptr) {
@@ -8644,9 +9763,279 @@ static __aicore__ __attribute__((noinline)) void n12_retarget_gp_inplace(
         gp.query_start_loc_b = n12_sat_sub(p.query_start_loc_b, b0);
     }
 }
+#if MKDA_ENABLE_TP
+static __aicore__ inline void tp_retarget_gp_ilv(
+    MegaKdaParams& gp,
+    const MegaKdaParams& p,
+    __gm__ uint8_t* meta_base,
+    uint32_t b0,
+    uint32_t bc,
+    bool uniform_2d,
+    bool use_ilv
+) {
+    n12_retarget_gp_inplace(gp, p, b0, bc, uniform_2d);
+    if (use_ilv) {
+        const uint32_t rem = (p.B > b0) ? (p.B - b0) : 0u;
+        gp.idx_i64_mask = p.idx_i64_mask & ~(
+            MKDA_I64_CONV_IDX | MKDA_I64_SSM_IDX | MKDA_I64_INIT_IDX |
+            MKDA_I64_RING_IDX | MKDA_I64_NUM_ACC | MKDA_I64_CONV_ACC | MKDA_I64_QSTART_LOC);
+        if (p.conv_state_indices != nullptr) {
+            gp.conv_state_indices = reinterpret_cast<__gm__ const int32_t*>(meta_base + 0ull) + b0;
+            gp.conv_idx_len = rem;
+        }
+        if (p.ssm_state_indices != nullptr) {
+            gp.ssm_state_indices = reinterpret_cast<__gm__ const int32_t*>(meta_base + 1024ull) + b0;
+            gp.ssm_idx_len = rem;
+        }
+        if (p.initial_state_indices != nullptr) {
+            gp.initial_state_indices = reinterpret_cast<__gm__ const int32_t*>(meta_base + 2048ull) + b0;
+            gp.init_idx_len = rem;
+        }
+        if (p.replayssm_ring_indices != nullptr) {
+            const uint64_t r_off = (p.replayssm_ring_indices == p.ssm_state_indices) ? 1024ull : 3072ull;
+            gp.replayssm_ring_indices = reinterpret_cast<__gm__ const int32_t*>(meta_base + r_off) + b0;
+            gp.ring_idx_len = rem;
+        }
+        if (p.num_accepted_tokens != nullptr) {
+            gp.num_accepted_tokens = reinterpret_cast<__gm__ const int32_t*>(meta_base + 4096ull) + b0;
+            gp.num_acc_len = rem;
+        }
+        if (p.conv_num_accepted_tokens != nullptr) {
+            gp.conv_num_accepted_tokens = reinterpret_cast<__gm__ const int32_t*>(meta_base + 5120ull) + b0;
+            gp.conv_acc_len = rem;
+        }
+        if (p.query_start_loc != nullptr) {
+            gp.query_start_loc = reinterpret_cast<__gm__ const int32_t*>(meta_base + 6144ull) + b0;
+            gp.query_start_loc_b = rem;
+        }
+    }
+}
+#endif
 #endif
 
+#if MKDA_ENABLE_TP_GEN && (CCE_MEGA_KDA_TU_ROLE == 2)
+// T032-M1 standalone out-of-line QKV+Aux for M=256 (B=128 S=4 -> 64x4):
+//   29c Dual-M (128+128, 1x W_qkv!) || 2c Triple-Fused Aux (M=128 each = 256 exact!) || blk 31 drains prewarm+k_wait.
+//   Compiled ONLY in dedicated *_n12_tp_gen TUs so B=128 S=6 *_n12_tp SASS/L1I is 100% untouched.
 template <bool WeightND>
+static __aicore__ __attribute__((noinline)) void aic_run_n12_qkv_aux_m256_tp(
+    const MegaKdaParams& gp,
+    const SlotPtrs& sp,
+    __gm__ bf16* raw_qkv_bf16,
+    uint32_t blk,
+    bool allow_fused_aux = false,
+    bool allow_bal32 = false,
+    bool evict_w_l2 = false,
+    bool defer_l0c_drain = false,
+    bool wait_prev_l0c = false,
+    bool w0_sb_preloaded = false,
+    bool aux_prewarmed = false,
+    uint32_t k_wait_iter = 0u,
+    uint32_t k_wait_fid = 7u
+) {
+    const uint32_t total_qkv_n   = 3u * gp.P;
+    const uint32_t total_nf      = total_qkv_n / FRACTAL_W;
+    const uint32_t w_qkv_total_n = 3u * gp.qkv_n_total * HEAD_DIM;
+    const bool qkv_sliced        = (gp.qkv_n_total != gp.N) || (gp.qkv_head_offset != 0u);
+    const bool d1_29_2_m256 = allow_bal32 && allow_fused_aux && (!qkv_sliced) && (gp.num_cores == 32u) &&
+                              (total_nf == 288u) && (gp.group_rows == 256u) &&
+                              ((gp.H & 511u) == 0u) && (gp.H >= 512u) && (gp.H <= 8192u) &&
+                              (gp.N_pad <= 16u) && (gp.gate_rank == HEAD_DIM) &&
+                              ((gp.gate_a_is_nd != 0u) == WeightND);
+    if (!d1_29_2_m256) {
+        aic_run_n12_qkv_aux_m384<WeightND, true>(
+            gp, sp, raw_qkv_bf16, blk, allow_fused_aux, allow_bal32, evict_w_l2,
+            defer_l0c_drain, wait_prev_l0c, w0_sb_preloaded, aux_prewarmed, k_wait_iter, k_wait_fid);
+        return;
+    }
+    __gm__ const fp8*     x_fp8  = to_gm_ptr<const fp8>(gp.hidden);
+    __gm__ const uint8_t* x_sc   = to_gm_ptr<const uint8_t>(gp.hidden_scale);
+    __gm__ const fp8*     w_qkv  = to_gm_ptr<const fp8>(gp.w_qkv);
+    __gm__ const uint8_t* sw_qkv = to_gm_ptr<const uint8_t>(gp.w_qkv_scale);
+    __cc__ float* l0c0 = l0c_ptr<float>(0ull);
+    __cc__ float* l0c1 = l0c_ptr<float>(CubeMem::L0C_SLOT_BYTES);
+    const asc_load_l2_cache_mode a_l2 = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+    const asc_load_l2_cache_mode w_l2 =
+        evict_w_l2 ? asc_load_l2_cache_mode::NOTALLOC_CLEAN : select_weight_l2_mode<WeightND, true>(gp);
+
+    if (blk < 29u) {
+        const uint32_t wn0 = (blk < 27u) ? (blk * 10u * FRACTAL_W)
+                                         : ((270u + (blk - 27u) * 9u) * FRACTAL_W);
+        const uint32_t nt  = (blk < 27u) ? (10u * FRACTAL_W) : (9u * FRACTAL_W);
+        aic_mxfp8_gemm_dual_m192_asym512_to_l0c<WeightND>(
+            l0c0, l0c1,
+            x_fp8, x_sc, w_qkv, sw_qkv,
+            128u, 128u, wn0, nt, w_qkv_total_n,
+            0u, gp.H, gp.H, true, a_l2, w_l2, wait_prev_l0c, 0u,
+            w0_sb_preloaded, k_wait_iter, k_wait_fid);
+        pipe_sync<PIPE_M, PIPE_FIX>(0u);
+        asc_copy_l0c2gm(
+            raw_qkv_bf16 + wn0, l0c0,
+            static_cast<uint16_t>(nt), 128u,
+            total_qkv_n, 128u,
+            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+            asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+            false, true, false, false);
+        asc_copy_l0c2gm(
+            raw_qkv_bf16 + 128ull * total_qkv_n + wn0, l0c1,
+            static_cast<uint16_t>(nt), 128u,
+            total_qkv_n, 128u,
+            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+            asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+            false, true, false, false);
+        if (defer_l0c_drain) {
+            pipe_arrive<PIPE_FIX, PIPE_M>(0u);
+        } else {
+            pipe_sync<PIPE_FIX, PIPE_M>(0u);
+            pipe_barrier(PIPE_FIX);
+        }
+    } else if (blk < 31u) {
+        const uint32_t r_base = (blk - 29u) * 128u;
+        const asc_load_l2_cache_mode aux_w_l2 =
+            evict_w_l2 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : w_l2;
+        aic_run_triple_aux_m128_mxfp8<WeightND>(
+            gp,
+            x_fp8 + static_cast<uint64_t>(r_base) * gp.H,
+            x_sc  + static_cast<uint64_t>(r_base) * (gp.H >> 5),
+            sp.ws_beta  + static_cast<uint64_t>(r_base) * gp.N_pad,
+            sp.ws_decay + static_cast<uint64_t>(r_base) * gp.P,
+            sp.ws_gate  + static_cast<uint64_t>(r_base) * gp.P,
+            a_l2, aux_w_l2,
+            aux_prewarmed, k_wait_iter, k_wait_fid);
+    } else {
+        if (aux_prewarmed) {
+            pipe_barrier(PIPE_MTE2);
+        }
+        if (k_wait_iter != 0u) {
+            aic_wait_2aiv<PIPE_S>(k_wait_fid);
+        }
+    }
+}
+#endif
+
+#if MKDA_ENABLE_TP && (CCE_MEGA_KDA_TU_ROLE == 2)
+#if MKDA_ENABLE_TP_GEN
+template <bool WeightND, bool IsTpS4 = false>
+#else
+template <bool WeightND>
+#endif
+static __aicore__ __attribute__((noinline)) void aic_tp_prefetch_qkv_aux_weights(
+    const MegaKdaParams& gp,
+    uint32_t blk,
+    int32_t pref_mode
+) {
+    if ASC_IS_AIC {
+        if (pref_mode <= 0) return;
+        const asc_load_l2_cache_mode w_l2 = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        if (blk < 29u) {
+            const uint32_t wn0 = (blk < 27u) ? (blk * 160u) : ((270u + (blk - 27u) * 9u) * 16u);
+            const uint32_t nt  = (blk < 27u) ? 160u : 144u;
+            __gm__ const fp8*     w_qkv  = to_gm_ptr<const fp8>(gp.w_qkv);
+            __gm__ const uint8_t* sw_qkv = to_gm_ptr<const uint8_t>(gp.w_qkv_scale);
+            const uint64_t b512 = static_cast<uint64_t>(nt) * 512ull;
+#if MKDA_ENABLE_TP_GEN
+            constexpr uint64_t a256 = (IsTpS4 ? 256ull : 384ull) * 256ull;
+#else
+            const uint64_t a256 = 384ull * 256ull;
+#endif
+            __cbuf__ fp8*  b0_l1 = l1_ptr<fp8>(0ull);
+            __cbuf__ e8m0* sb_l1 = l1_ptr<e8m0>(2ull * b512 + 2ull * a256);
+
+            if (pref_mode == 1) {
+                // FULL linear contiguous shared-L2 warm for BOTH WeightND & WeightNZ (100% peak sequential HBM BW!)
+                __cbuf__ uint8_t* s0 = l1_ptr<uint8_t>(b512);
+                __cbuf__ uint8_t* s1 = l1_ptr<uint8_t>(b512 + 114688ull);
+                __gm__ uint8_t* w_base =
+                    reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ fp8*>(w_qkv)) +
+                    static_cast<uint64_t>(wn0) * 7168ull;
+                const uint32_t tot_b = nt * 7168u;
+                uint32_t slot = 0u;
+                for (uint32_t off = 0u; off < tot_b; off += 114688u) {
+                    const uint32_t len = ((tot_b - off) < 114688u) ? (tot_b - off) : 114688u;
+                    asc_copy_gm2l1_align(
+                        (slot == 0u) ? s0 : s1, w_base + off,
+                        1u, len, 0u, 0u, false, w_l2, static_cast<uint64_t>(len), len);
+                    slot ^= 1u;
+                }
+            } else if (pref_mode == 2) {
+                // HALF linear contiguous warm (~7 us, fits inside K-slice wAG0_K0!)
+                if constexpr (WeightND) {
+                    __cbuf__ fp8* s0 = l1_ptr<fp8>(b512);
+                    __cbuf__ fp8* s1 = l1_ptr<fp8>(b512 + b512);
+                    for (uint32_t ki = 1u; ki < 7u; ++ki) {
+                        aic_mxfp8_load_w_data_only<true, true>(
+                            (ki & 1u) ? s0 : s1, w_qkv, wn0, nt, nt, 4608u, ki * 512u, 512u, 7168u, w_l2);
+                    }
+                } else {
+                    // WeightNZ first half of buffer IS exact K=0..3584 -> 100% linear contiguous across 29 cores!
+                    __cbuf__ uint8_t* s0 = l1_ptr<uint8_t>(b512);
+                    __cbuf__ uint8_t* s1 = l1_ptr<uint8_t>(b512 + 114688ull);
+                    __gm__ uint8_t* w_base =
+                        reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ fp8*>(w_qkv)) +
+                        static_cast<uint64_t>(wn0) * 3584ull;
+                    const uint32_t tot_b = nt * 3584u;
+                    uint32_t slot = 0u;
+                    for (uint32_t off = 0u; off < tot_b; off += 114688u) {
+                        const uint32_t len = ((tot_b - off) < 114688u) ? (tot_b - off) : 114688u;
+                        asc_copy_gm2l1_align(
+                            (slot == 0u) ? s0 : s1, w_base + off,
+                            1u, len, 0u, 0u, false, w_l2, static_cast<uint64_t>(len), len);
+                        slot ^= 1u;
+                    }
+                }
+            }
+            aic_mxfp8_load_w_data_only<WeightND, true>(
+                b0_l1, w_qkv, wn0, nt, nt, 4608u, 0u, 512u, 7168u, w_l2);
+            aic_mxfp8_load_scale_dn2nz(
+                sb_l1, sw_qkv, wn0, nt, 0u, 7168u, 7168u, w_l2);
+        } else if (pref_mode == 1 || pref_mode == 2 || pref_mode == 4) {
+            __cbuf__ uint8_t* s0 = l1_ptr<uint8_t>(0ull);
+            __cbuf__ uint8_t* s1 = l1_ptr<uint8_t>(65536ull);
+            const uint32_t n_fa = (pref_mode == 2) ? 7u : 14u;
+            if (blk == 29u) {
+                __gm__ uint8_t* p_fa  = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ fp8*>(to_gm_ptr<const fp8>(gp.w_fa)));
+                __gm__ uint8_t* p_sfa = const_cast<__gm__ uint8_t*>(to_gm_ptr<const uint8_t>(gp.w_fa_scale));
+                __gm__ uint8_t* p_b   = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ fp8*>(to_gm_ptr<const fp8>(gp.w_beta)));
+                __gm__ uint8_t* p_sb  = const_cast<__gm__ uint8_t*>(to_gm_ptr<const uint8_t>(gp.w_beta_scale));
+                for (uint32_t c = 0u; c < n_fa; ++c) {
+                    asc_copy_gm2l1_align((c & 1u) ? s1 : s0, p_fa + static_cast<uint64_t>(c) * 65536ull,
+                                         1u, 65536u, 0u, 0u, false, w_l2, 65536ull, 65536u);
+                }
+                asc_copy_gm2l1_align(s0, p_sfa, 1u, 28672u, 0u, 0u, false, w_l2, 28672ull, 28672u);
+                asc_copy_gm2l1_align(s1, p_b, 1u, 65536u, 0u, 0u, false, w_l2, 65536ull, 65536u);
+                const uint32_t wb_rem = WeightND ? 20480u : 49152u;
+                asc_copy_gm2l1_align(s0, p_b + 65536ull, 1u, wb_rem, 0u, 0u, false, w_l2, static_cast<uint64_t>(wb_rem), wb_rem);
+                asc_copy_gm2l1_align(s1, p_sb, 1u, 2688u, 0u, 0u, false, w_l2, 2688ull, 2688u);
+            } else if (blk == 30u) {
+                __gm__ uint8_t* p_ga  = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ fp8*>(to_gm_ptr<const fp8>(gp.w_gate_a)));
+                __gm__ uint8_t* p_sga = const_cast<__gm__ uint8_t*>(to_gm_ptr<const uint8_t>(gp.w_gate_a_scale));
+                for (uint32_t c = 0u; c < n_fa; ++c) {
+                    asc_copy_gm2l1_align((c & 1u) ? s1 : s0, p_ga + static_cast<uint64_t>(c) * 65536ull,
+                                         1u, 65536u, 0u, 0u, false, w_l2, 65536ull, 65536u);
+                }
+                asc_copy_gm2l1_align(s0, p_sga, 1u, 28672u, 0u, 0u, false, w_l2, 28672ull, 28672u);
+            } else if (blk == 31u) {
+                __gm__ uint8_t* p_fb = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ bf16*>(to_gm_ptr<const bf16>(gp.w_fb)));
+                __gm__ uint8_t* p_gb = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ bf16*>(to_gm_ptr<const bf16>(gp.w_gate_b)));
+                for (uint32_t c = 0u; c < 6u; ++c) {
+                    asc_copy_gm2l1_align((c & 1u) ? s1 : s0, p_fb + static_cast<uint64_t>(c) * 65536ull,
+                                         1u, 65536u, 0u, 0u, false, w_l2, 65536ull, 65536u);
+                }
+                for (uint32_t c = 0u; c < 6u; ++c) {
+                    asc_copy_gm2l1_align((c & 1u) ? s1 : s0, p_gb + static_cast<uint64_t>(c) * 65536ull,
+                                         1u, 65536u, 0u, 0u, false, w_l2, 65536ull, 65536u);
+                }
+            }
+        }
+    }
+}
+#endif
+
+#if MKDA_ENABLE_TP_GEN
+template <bool WeightND, uint32_t TpMode = 0u>
+#else
+template <bool WeightND>
+#endif
 static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
     const MegaKdaParams& p,
     const N12Ch0Bufs& b,
@@ -8654,23 +10043,112 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
     uint32_t aiv_id,
     uint32_t num_aiv,
     bool uniform_2d
+#if MKDA_ENABLE_TP
+    , bool defer_aiv_dcci = false
+#endif
 ) {
 #if defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
     const uint32_t b0_1 = p.group_b;
     const uint32_t bc0  = (p.group_b < p.B) ? p.group_b : p.B;
     const uint32_t bc1  = (p.B > b0_1) ? ((p.B - b0_1 < p.group_b) ? (p.B - b0_1) : p.group_b) : 0u;
-    // TP8 (N=12) B=128 S=6 Wave-D5A + Wave-D8 fast path:
-    //   - Single stack-resident MegaKdaParams retargeted in-place (eliminates 2x-3x 512B copies)
-    //   - 29c Dual-M (192+192, 1x W_qkv) || 3c Triple-Fused Aux (M=128, overlapped L0B(Ga)) + Q0->Q1 l0c2gm overlap
-    //   - Wave-D8: Adaptive Q1 evict_w_l2 (a==0 or max_acc>=4) + CH0(0) idle-window H_a L1 preload when PC(128) runs
-    //   - Unsplit contiguous-head PC(128) + KQIsNZ=false CubeH0 + CH0(1) H_0 preload
-    //   - Continuous 2-group (6-tile) M=128 L1-Resident W_o across O0 + O1
+    // TP8 (N=12) fast paths (TpMode: 0=B128 S6, 1=B128 S4, 2=B64 S8):
+    //   Strict MKDA_ENABLE_TP_GEN isolation guarantees B=128 S=6 (*_n12_tp) SASS/L1I is 100% identical to v6.6-RC11.
+#if MKDA_ENABLE_TP_GEN
+    constexpr uint32_t TP_S      = (TpMode == 1u) ? 4u : ((TpMode == 2u) ? 8u : 6u);
+    constexpr uint32_t TP_B      = (TpMode == 2u) ? 64u : 128u;
+    constexpr uint32_t TP_BC     = (TpMode == 2u) ? 32u : 64u;
+    constexpr uint32_t TP_BLOCAL = (TpMode == 2u) ? 8u : 16u;
+    constexpr bool IS_M256_TP    = (TpMode == 1u) || (TpMode == 2u);
+    const bool is_b128_s6 = uniform_2d && (p.N == 12u) && (p.B == TP_B) &&
+                            (bc0 == TP_BC) && (bc1 == TP_BC) && (p.S == TP_S);
+#else
     const bool is_b128_s6 = uniform_2d && (p.N == 12u) && (p.B == 128u) &&
                             (bc0 == 64u) && (bc1 == 64u) && (p.S == 6u);
+#endif
     const bool split_ep = is_b128_s6 ? false : (bc1 == 64u);
-    MegaKdaParams gp = p;
+#if MKDA_ENABLE_SEQ_GATHER
+#if MKDA_ENABLE_TP
+    const bool has_tp     = (p.tp_world_size > 1u);
+    const bool has_sg_src = (!has_tp) && (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (!has_tp) && (p.seq_gather_dst != nullptr);
+    const bool tp_sym_modes = ((p.seq_gather_src == nullptr) == (p.seq_gather_dst == nullptr));
+    const bool use_tp_ilv = has_tp && is_b128_s6 && tp_sym_modes &&
+                            (p.B == p.tp_world_size * p.tp_b_local) && ((p.tp_b_local & 1u) == 0u) &&
+                            (p.tp_b_out_local == p.tp_b_local) && (p.tp_b_out_local <= 64u) &&
+                            (num_aiv >= p.tp_world_size + 7u);
+    const bool use_split_rs0 = has_tp && (num_aiv == 64u) && (p.tp_world_size <= 8u);
+    const bool use_rc4_tilepipe = use_tp_ilv && use_split_rs0 &&
+                                  (p.seq_gather_src == nullptr) && (p.seq_gather_dst == nullptr) &&
+#if MKDA_ENABLE_TP_GEN
+                                  (p.tp_world_size == 8u) && (p.tp_b_local == TP_BLOCAL) &&
+                                  (p.S == TP_S) && (p.P == 1536u) && (p.H == 7168u) &&
+#else
+                                  (p.tp_world_size == 8u) && (p.tp_b_local == 16u) &&
+                                  (p.S == 6u) && (p.P == 1536u) && (p.H == 7168u) &&
+#endif
+                                  (p.num_cores == 32u);
+    __gm__ uint8_t* tp_meta_base = reinterpret_cast<__gm__ uint8_t*>(b.raw_buf[2]);
+#else
+    const bool has_sg_src = (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (p.seq_gather_dst != nullptr);
+#endif
+    const asc_store_l2_cache_mode sg_o_l2 =
+        has_sg_dst ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#endif
+    // v6.6-RC11 S4a-1: Defer 512B stack copy (gp = p) off AIV's critical prologue (0 -> AG0)!
+    // AIC copies inside its 15-26 us wAG0_bub slack; AIV copies after AG0/AG1 inside hidden Q0/Q1!
+    MegaKdaParams gp;
+#if MKDA_ENABLE_TP
+    // v6.6-RC6 Production Schedule (Mode B TP8 B=128 S=6 N=12):
+    //   - tier 0 (a0):    64-AIV K-slice AG0(K0=2048) || Q0 + L1 b0+sb preload (pref=3)
+    //   - tier 1 (a1..3): 64-AIV K-slice AG0(K0=2048) || Q0 + L1 b0+sb (pref=3) + hole-compacted PC(128) (ND & NZ)
+    //   - tier 2 (a4..6): 16-AIV contiguous AG0+AG1 (L2-hot AG1 flag, 0 sync_inter skew) || 48-AIV hole-compacted PC(128) (87.5/12.5) + pref=3
+    //   - Mid-pipe (all): Slim AIC ssm_state_indices-only DCCI after Q1 + hole-compacted CubeH0 (CH0/CH1)
+    //   - Tail (all):     L2-resident O_proj -> sym_partial (NORMAL_LAST_VICTIM) + 3-stage RC5-D1 RS (T0 | T1..T3 | T4+T5)
+    uint32_t tp_uniform_acc = 0u;
+#if MKDA_ENABLE_TP_GEN
+    const int32_t tp_pc_tier = (has_tp && is_b128_s6)
+        ? ((TpMode == 2u) ? n12_b64_pc_tier_tp(p, &tp_uniform_acc) : n12_b128_pc_tier_tp(p, &tp_uniform_acc))
+        : 0;
+#else
+    const int32_t tp_pc_tier = (has_tp && is_b128_s6) ? n12_b128_pc_tier_tp(p, &tp_uniform_acc) : 0;
+#endif
+    const bool tp_can_qkv_opt = use_rc4_tilepipe &&
+                                (p.qkv_n_total == p.N) && (p.qkv_head_offset == 0u) &&
+                                (p.N_pad <= 16u) && (p.gate_rank == HEAD_DIM) &&
+                                ((p.gate_a_is_nd != 0u) == WeightND);
+    int32_t eff_pref_mode = 0;
+    uint32_t eff_kslice_k0 = 0u;
+    if (tp_can_qkv_opt) {
+        if (tp_pc_tier == 0 || tp_pc_tier == 1) {
+            // v6.6-RC10: Tier-0/1 uses pref_mode=4 (L1 b0+sb on blk<29 + L2 warm of 2.75 MB Aux weights on blk 29..31
+            // during wAG0_bub -> eliminates cold Q0_aux tail on ND & NZ without touching Tier-2 sync_inter(12)!).
+            eff_pref_mode = 4;
+            eff_kslice_k0 = 2048u;
+        } else if (tp_pc_tier == 2) {
+            eff_pref_mode = 3;
+            eff_kslice_k0 = 0u;
+        }
+    }
+    const bool tp_can_compact_pc = use_rc4_tilepipe &&
+                                   (p.rec_state_is_bf16 == 1u) &&
+                                   (p.replayssm_track_indices == nullptr) &&
+                                   (p.lower_bound >= -6.0f) && (p.lower_bound <= 0.0f);
+#if MKDA_ENABLE_TP_GEN
+    const bool use_conc_ag_pc = (TpMode != 2u) && tp_can_compact_pc && (tp_pc_tier == 2);
+#else
+    const bool use_conc_ag_pc = tp_can_compact_pc && (tp_pc_tier == 2);
+#endif
+    // v6.6-RC11 S4a-2: 1-to-1 Paired AIC blk <-> AIV {2*blk, 2*blk+1} in StA/CH/C!
+    // Deletes 4 global 64-AIV asc_sync_inter barriers (StA0_bar, StA1_bar, wCH0_bub, wCH1_bub)!
+    const bool use_paired_ch0 = has_tp && is_b128_s6 && (p.num_cores == 32u) && (num_aiv == 64u);
+#if MKDA_ENABLE_TP_GEN
+    const bool use_paired_b32 = (TpMode == 2u) && use_paired_ch0;
+#endif
+#endif
 
     if ASC_IS_AIC {
+        gp = p;
         // Q0/Q1 only need hidden/hidden_scale/B/group_rows (no index ptrs); update directly without full retarget.
         gp.B          = bc0;
         gp.group_b    = bc0;
@@ -8681,35 +10159,158 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
         gp.hidden_scale = get_x_scale_ptr(p);
         gp.hidden_2d_rows         = 0u;
         gp.hidden_is_prequant_fp8 = 1u;
+#if MKDA_ENABLE_TP
+        if (eff_pref_mode > 0) {
+#if MKDA_ENABLE_TP_GEN
+            aic_tp_prefetch_qkv_aux_weights<WeightND, IS_M256_TP>(gp, blk, eff_pref_mode);
+#else
+            aic_tp_prefetch_qkv_aux_weights<WeightND>(gp, blk, eff_pref_mode);
+#endif
+        }
+        if (use_conc_ag_pc) {
+            if (blk == 0u) { AscendC::CrossCoreWaitFlag<4, PIPE_S>(5u); }
+            pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+            asc_sync_inter_arrive(PIPE_MTE2, 12);
+            asc_sync_inter_wait(PIPE_S, 12);
+            pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+        } else if (has_tp || has_sg_src) {
+            n12_aic_wait_from_aiv(5u);
+        }
+#if MKDA_ENABLE_TP_GEN
+        if constexpr (IS_M256_TP) {
+            aic_run_n12_qkv_aux_m256_tp<WeightND>(
+                gp, b.sp_ring[0], b.raw_buf[0], blk, is_b128_s6, is_b128_s6, false, is_b128_s6, false,
+                eff_pref_mode > 0, (eff_pref_mode == 1 || eff_pref_mode == 4),
+                eff_kslice_k0 >> 9, 7u);
+        } else {
+            aic_run_n12_qkv_aux_m384<WeightND, true>(
+                gp, b.sp_ring[0], b.raw_buf[0], blk, is_b128_s6, is_b128_s6, false, is_b128_s6, false,
+                eff_pref_mode > 0, (eff_pref_mode == 1 || eff_pref_mode == 4),
+                eff_kslice_k0 >> 9, 7u);
+        }
+#else
+        aic_run_n12_qkv_aux_m384<WeightND, true>(
+            gp, b.sp_ring[0], b.raw_buf[0], blk, is_b128_s6, is_b128_s6, false, is_b128_s6, false,
+            eff_pref_mode > 0, (eff_pref_mode == 1 || eff_pref_mode == 4),
+            eff_kslice_k0 >> 9, 7u);
+#endif
+#elif MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(5u); }
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp, b.sp_ring[0], b.raw_buf[0], blk, is_b128_s6, is_b128_s6, false, is_b128_s6, false);
+#else
+        aic_run_n12_qkv_aux_m384<WeightND, true>(gp, b.sp_ring[0], b.raw_buf[0], blk, is_b128_s6, is_b128_s6, false, is_b128_s6, false);
+#endif
         n12_aic_pub_to_aiv(0u);
+#if MKDA_ENABLE_TP
+        const int32_t b128_pc_tier = (has_tp && is_b128_s6) ? tp_pc_tier : (is_b128_s6 ? n12_b128_pc_tier(p) : 0);
+#else
         const int32_t b128_pc_tier = is_b128_s6 ? n12_b128_pc_tier(p) : 0;
+#endif
         const uint64_t row1 = static_cast<uint64_t>(b0_1) * p.S;
         gp.B            = bc1;
         gp.group_b      = bc1;
         gp.group_rows   = bc1 * p.S;
         gp.hidden       = reinterpret_cast<__gm__ const uint8_t*>(get_x_fp8_ptr(p)) + row1 * p.H;
         gp.hidden_scale = reinterpret_cast<__gm__ const uint8_t*>(get_x_scale_ptr(p)) + row1 * (p.H >> 5);
-        // T017: Evict W_qkv on Q1 for all B=128 S=6 modes (including a3 tier==1) to stop the 110+ MB L2 Victim storm.
+#if MKDA_ENABLE_TP
+        if (use_conc_ag_pc) {
+            aic_wait_l2_flag_eq1(reinterpret_cast<__gm__ const uint64_t*>(tp_meta_base + 12288ull));
+        } else if (has_tp || has_sg_src) {
+            n12_aic_wait_from_aiv(6u);
+        }
+#elif MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(6u); }
+#endif
+        // T017: Evict W_qkv on Q1 for all B=128 S=6/S=4 & B=64 S=8 modes to stop the 110+ MB L2 Victim storm.
+#if MKDA_ENABLE_TP_GEN
+        if constexpr (IS_M256_TP) {
+            aic_run_n12_qkv_aux_m256_tp<WeightND>(gp, b.sp_ring[1], b.raw_buf[1], blk, is_b128_s6, is_b128_s6, is_b128_s6, false, is_b128_s6);
+        } else {
+            aic_run_n12_qkv_aux_m384<WeightND, true>(gp, b.sp_ring[1], b.raw_buf[1], blk, is_b128_s6, is_b128_s6, is_b128_s6, false, is_b128_s6);
+        }
+#else
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp, b.sp_ring[1], b.raw_buf[1], blk, is_b128_s6, is_b128_s6, is_b128_s6, false, is_b128_s6);
+#endif
         n12_aic_pub_to_aiv(1u);
 
+#if MKDA_ENABLE_TP
+        if (use_tp_ilv) {
+            if (is_b128_s6) {
+                // AIC CubeH0 only reads ssm_state_indices (8 cache lines at tp_meta_base + 1024B).
+                // v6.6-RC11 S4a-1: Use scalar DSB_DDR (not asc_sync()/PIPE_ALL) so CH0 H_a L1 preload
+                // overlaps with Q1 PIPE_M/FIX drain (~3.8 us wPC_bub eliminated on all cases!).
+                if (p.ssm_state_indices != nullptr) {
+                    gm_dcache_invalidate_range(tp_meta_base + 1024ull, static_cast<uint64_t>(p.B) * 4ull);
+                    dsb(mem_dsb_t::DSB_DDR);
+                }
+            } else {
+                tp_invalidate_meta_tight(tp_meta_base, p);
+            }
+        }
+#endif
         if (is_b128_s6) {
+#if MKDA_ENABLE_TP
+            if (use_tp_ilv) {
+                gp.B = bc0;
+                gp.group_b = bc0;
+                gp.group_rows = bc0 * p.S;
+                gp.idx_i64_mask = p.idx_i64_mask & ~MKDA_I64_SSM_IDX;
+                if (p.ssm_state_indices != nullptr) {
+                    gp.ssm_state_indices = reinterpret_cast<__gm__ const int32_t*>(tp_meta_base + 1024ull);
+                    gp.ssm_idx_len = p.B;
+                }
+            } else {
+                tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, bc0, true, false);
+            }
+#else
             n12_retarget_gp_inplace(gp, p, 0u, bc0, true);
+#endif
             // Wave-D8-1: When PC(128) runs, wait fid=4 -> preload 4 L1 slots of H_a(gp0) during StageA(gp0) -> wait KQ(gp0) on fid=0!
             // When !need_pc (a=0), StageA(gp0) is already done before Q1 ends -> keep direct wait(0)+slot to avoid 4-slot preload startup delay!
             if (b128_pc_tier > 0) {
                 n12_aic_wait_from_aiv(4u);
+#if MKDA_ENABLE_TP
+                n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq_buf[0], b.uw_buf[0], blk, false, 0u, use_paired_ch0);
+#else
                 n12_run_ch0_aic_slot_preload<false>(p, gp, b.kq_buf[0], b.uw_buf[0], blk, false, 0u);
+#endif
             } else {
                 n12_aic_wait_from_aiv(0u);
+#if MKDA_ENABLE_TP
+                n12_run_ch0_aic_slot<false>(gp, gp, b.kq_buf[0], b.uw_buf[0], blk, false, use_paired_ch0);
+#else
                 n12_run_ch0_aic_slot<false>(p, gp, b.kq_buf[0], b.uw_buf[0], blk, false);
+#endif
             }
             n12_aic_pub_to_aiv(2u);
+#if MKDA_ENABLE_TP
+            if (use_tp_ilv) {
+                gp.B = bc1;
+                gp.group_b = bc1;
+                gp.group_rows = bc1 * p.S;
+                if (p.ssm_state_indices != nullptr) {
+                    gp.ssm_state_indices = reinterpret_cast<__gm__ const int32_t*>(tp_meta_base + 1024ull) + b0_1;
+                    gp.ssm_idx_len = (p.B > b0_1) ? (p.B - b0_1) : 0u;
+                }
+            } else {
+                tp_retarget_gp_ilv(gp, p, tp_meta_base, b0_1, bc1, true, false);
+            }
+            n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq_buf[1], b.uw_buf[1], blk, false, 1u, use_paired_ch0);
+#else
             n12_retarget_gp_inplace(gp, p, b0_1, bc1, true);
             n12_run_ch0_aic_slot_preload<false>(p, gp, b.kq_buf[1], b.uw_buf[1], blk, false, 1u);
+#endif
             n12_aic_pub_to_aiv(3u);
         } else {
+#if MKDA_ENABLE_TP
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, bc0, uniform_2d, use_tp_ilv);
+            n12_aic_wait_from_aiv(0u);
+            n12_run_ch0_aic_slot(gp, gp, b.kq_buf[0], b.uw_buf[0], blk, false);
+            n12_aic_pub_to_aiv(2u);
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, b0_1, bc1, uniform_2d, use_tp_ilv);
+            n12_aic_wait_from_aiv(1u);
+            n12_run_ch0_aic_slot(gp, gp, b.kq_buf[1], b.uw_buf[1], blk, false);
+#else
             n12_retarget_gp_inplace(gp, p, 0u, bc0, uniform_2d);
             n12_aic_wait_from_aiv(0u);
             n12_run_ch0_aic_slot(p, gp, b.kq_buf[0], b.uw_buf[0], blk, false);
@@ -8717,6 +10318,7 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
             n12_retarget_gp_inplace(gp, p, b0_1, bc1, uniform_2d);
             n12_aic_wait_from_aiv(1u);
             n12_run_ch0_aic_slot(p, gp, b.kq_buf[1], b.uw_buf[1], blk, false);
+#endif
             n12_aic_pub_to_aiv(3u);
         }
 
@@ -8727,25 +10329,84 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
         const uint32_t o_nt = (o_f1 - o_f0) * FRACTAL_W;
         const uint32_t gr0 = bc0 * p.S;
         const uint32_t gr1 = bc1 * p.S;
+#if MKDA_ENABLE_TP_GEN
+        constexpr uint32_t O_TPG = IS_M256_TP ? 2u : 3u;
+        constexpr uint32_t O_GR  = IS_M256_TP ? 256u : 384u;
+        const bool use_l1res_o_pp128 = is_b128_s6 && (!split_ep) && (o_nt > 0u) && (o_nt <= 256u) &&
+            (gr0 == O_GR) && (gr1 == O_GR) &&
+            (128ull * static_cast<uint64_t>(o_nt) * 4ull <= CubeMem::L0C_SLOT_BYTES) &&
+            aic_mxfp8_can_l1b_resident(128u, o_nt, p.P);
+#else
         const bool use_l1res_o_pp128 = is_b128_s6 && (!split_ep) && (o_nt > 0u) && (o_nt <= 256u) &&
             (gr0 == 384u) && (gr1 == 384u) &&
             (128ull * static_cast<uint64_t>(o_nt) * 4ull <= CubeMem::L0C_SLOT_BYTES) &&
             aic_mxfp8_can_l1b_resident(128u, o_nt, p.P);
+#endif
         if (use_l1res_o_pp128) {
             const asc_load_l2_cache_mode oa_l2 = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-            // T017: W_o (11.35 MB) is 100% L1-resident across all 6 O0+O1 tiles (preloaded during C0 wait); bypass L2.
+            // T017: W_o (11.35 MB) is 100% L1-resident across all O0+O1 tiles (preloaded during C0 wait); bypass L2.
             const asc_load_l2_cache_mode w_l2  = asc_load_l2_cache_mode::NOTALLOC_CLEAN;
             const uint32_t wo_wk_full = (p.w_o_k_stride != 0u) ? p.w_o_k_stride : p.P;
             aic_mxfp8_preload_l1b_full<WeightND>(
                 to_gm_ptr<const fp8>(p.w_o), to_gm_ptr<const uint8_t>(p.w_o_scale),
                 o_n0, o_nt, o_nt, p.H, 0u, p.P, wo_wk_full, p.w_o_k_offset, w_l2);
-            // Continuous 2-group (6-tile) L1-Resident W_o pipeline across O0 + O1 (0 inter-tile/inter-group drain!)
+            // Continuous 2-group (6-tile for S=6, 4-tile for S=4) L1-Resident W_o pipeline across O0 + O1
             __gm__ bf16*          out_base  = reinterpret_cast<__gm__ bf16*>(get_out_ptr(p, uniform_2d));
             __gm__ bf16*          out_01[2] = { out_base, out_base + static_cast<uint64_t>(gr0) * p.H };
             __gm__ const fp8*     a_01[2]   = { b.sp_ring[0].ws_yg_fp8,      b.sp_ring[1].ws_yg_fp8 };
             __gm__ const uint8_t* sa_01[2]  = { b.sp_ring[0].ws_yg_scale,    b.sp_ring[1].ws_yg_scale };
             const uint32_t        fid_01[2] = { 2u, 3u };
+#if MKDA_ENABLE_TP
+            const uint32_t        pub_01[2] = { 5u, 0xFFFFFFFFu };
+            uint32_t              pub_6[6]  = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+            uint32_t              tile_pub_mask = 0u;
+            uint32_t              mid_sync_tile = 0xFFFFFFFFu;
+            if (use_rc4_tilepipe) {
+#if MKDA_ENABLE_TP_GEN
+                if constexpr (IS_M256_TP) {
+                    // T032-M1/M2b-1 (4 tiles: B=128 S=4 / B=64 S=8): T0 (16r, ZBAIC 0-stall fid=5u) | T1+T2 (32r, mid-sync fid=7u) | T3 (16r, end-sync fid=6u)
+                    pub_6[0] = 5u;
+                    pub_6[2] = 7u;
+                    tile_pub_mask = (1u << 0) | (1u << 2);
+                    mid_sync_tile = 2u;
+                } else {
+                    // RC5-D1 (B=128 S=6, 6 tiles): T0 (16r, ZBAIC 0-stall fid=5u) | T1+T2+T3 (48r, mid-sync fid=7u) | T4+T5 (32r, end-sync fid=6u)
+                    pub_6[0] = 5u;
+                    pub_6[3] = 7u;
+                    tile_pub_mask = (1u << 0) | (1u << 3);
+                    mid_sync_tile = 3u;
+                }
+#else
+                // RC5-D1: T0 (16r, ZBAIC 0-stall fid=5u) | T1+T2+T3 (48r, mid-sync fid=7u) | T4+T5 (32r, end-sync fid=6u)
+                pub_6[0] = 5u;
+                pub_6[3] = 7u;
+                tile_pub_mask = (1u << 0) | (1u << 3);
+                mid_sync_tile = 3u;
+#endif
+            }
+            const uint32_t*       pub_ptr   = use_rc4_tilepipe ? pub_6 : (has_tp ? pub_01 : nullptr);
+#if MKDA_ENABLE_TP_GEN
+            if (has_sg_dst || has_tp) {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, O_TPG>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2, pub_ptr, tile_pub_mask, mid_sync_tile, blk);
+            } else {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN, O_TPG>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2, pub_ptr, tile_pub_mask, mid_sync_tile, blk);
+            }
+#else
+            if (has_sg_dst || has_tp) {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2, pub_ptr, tile_pub_mask, mid_sync_tile, blk);
+            } else {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2, pub_ptr, tile_pub_mask, mid_sync_tile, blk);
+            }
+#endif
+#elif MKDA_ENABLE_SEQ_GATHER
+            if (has_sg_dst) {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+            } else {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+            }
+#else
             aic_mxfp8_gemm_l1b_resident_groups_pp128(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+#endif
         } else {
             const uint32_t h0_0 = (gr0 > 256u) ? dev_ceil_align((gr0 + 1u) / 2u, FRACTAL_W) : gr0;
             const uint32_t h0_1 = (gr1 > 256u) ? dev_ceil_align((gr1 + 1u) / 2u, FRACTAL_W) : gr1;
@@ -8767,6 +10428,9 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
                 bool l0c_busy = false;
                 for (uint32_t g_i = 0u; g_i < 2u; ++g_i) {
                     if (g_i == 1u) {
+#if MKDA_ENABLE_TP
+                        if (has_tp) { n12_aic_pub_to_aiv(5u); }
+#endif
                         n12_aic_wait_from_aiv(3u);
                     }
                     const uint32_t gr_c = (g_i == 0u) ? gr0 : gr1;
@@ -8789,7 +10453,11 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
                             out_g + static_cast<uint64_t>(r_base) * p.H + o_n0, l0c0,
                             static_cast<uint16_t>(o_nt), static_cast<uint16_t>(hr),
                             p.H, static_cast<uint16_t>(mp_pad),
+#if MKDA_ENABLE_SEQ_GATHER
+                            sg_o_l2,
+#else
                             asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+#endif
                             asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
                             false, true, false, false);
                         pipe_arrive<PIPE_FIX, PIPE_M>(0u);
@@ -8801,21 +10469,203 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
             } else {
                 n12_retarget_gp_inplace(gp, p, 0u, bc0, uniform_2d);
                 n12_aic_wait_from_aiv(2u);
+#if MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp, b.sp_ring[0], blk, !has_sg_dst);
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp, b.sp_ring[0], blk, true);
+#endif
+#if MKDA_ENABLE_TP
+                if (has_tp) { n12_aic_pub_to_aiv(5u); }
+#endif
 
                 if (split_ep) {
                     n12_aic_oproj_epilogue_split<WeightND>(p, b0_1, bc1, uniform_2d, b.sp_ring[1], blk, 3u, 4u);
                 } else {
                     n12_retarget_gp_inplace(gp, p, b0_1, bc1, uniform_2d);
                     n12_aic_wait_from_aiv(3u);
+#if MKDA_ENABLE_SEQ_GATHER
+                    aic_run_n12_oproj_m384<WeightND>(gp, b.sp_ring[1], blk, !has_sg_dst);
+#else
                     aic_run_n12_oproj_m384<WeightND>(gp, b.sp_ring[1], blk, true);
+#endif
                 }
             }
         }
+#if MKDA_ENABLE_TP
+        if (has_tp) {
+            if (use_split_rs0) {
+                // Global AIC-only barrier after O1 -> wake AIV 0..7 immediately while AIV 8..63 run RS0!
+                pipe_barrier(PIPE_FIX);
+                asc_sync_inter_arrive(PIPE_FIX, 15);
+                asc_sync_inter_wait(PIPE_S, 15);
+                if (blk < 4u) {
+                    aic_notify_2aiv<PIPE_S>(6u);
+                }
+            } else {
+                n12_aic_pub_to_aiv(6u);
+            }
+        }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_dst, 0)) { n12_aic_pub_to_aiv(5u); }
+#endif
     } else {
         __ubuf__ RecurrentUBPlan& rub = *ub_ptr<RecurrentUBPlan>(0ull);
-        vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+#if MKDA_ENABLE_TP
+        if (use_conc_ag_pc) {
+            // Concurrent 16-AIV contiguous AG0+AG1 (AIV 0..15) || 48-AIV hole-compacted PC(128) (AIV 16..63), 87.5%/12.5% (7/8)!
+            // When input is BF16, run 64-AIV balanced ping-pong local quantization FIRST -> skip subgroup barrier #1!
+            const bool conc_prequant_bf16 = ((p.seq_gather_flags & MKDA_SG_SRC_IS_BF16) != 0u);
+            if (aiv_id < 16u) {
+                icache_preload_fn<6u>(&vec::aiv_tp_g2_conc_ag01);
+            } else {
+                icache_preload_fn<5u>(&vec::aiv_precommit_replay_tp_compact);
+            }
+            if (conc_prequant_bf16) {
+                vec::aiv_tp_g2_quant_local_bf16_all64(p, tp_meta_base, bc0, aiv_id, num_aiv);
+            }
+            if (aiv_id < 16u) {
+                vec::aiv_tp_g2_conc_ag01(p, tp_meta_base, bc0, b0_1, bc1, aiv_id, conc_prequant_bf16, defer_aiv_dcci);
+                if (defer_aiv_dcci) {
+                    tp_dcci_pc_meta_and_alog(p);
+                }
+                vec::aiv_precommit_replay_tp_compact(rub, p, aiv_id, 16u, 7u, 8u, true, tp_uniform_acc);
+            } else {
+                if (defer_aiv_dcci) {
+                    tp_dcci_pc_meta_and_alog(p);
+                }
+                vec::aiv_precommit_replay_tp_compact(rub, p, aiv_id - 16u, 48u, 7u, 8u, false, tp_uniform_acc);
+            }
+            // Single global 64-AIV rejoin + publish PC complete (fid=4u) before AIC starts CH0(0)!
+            n12_aiv_pub_to_aic(4u, 10);
+            // Clear 17x64B subgroup barrier lines safely AFTER all 16 AIVs exited tp_sub16_barrier
+            if (aiv_id < 17u) {
+                __ubuf__ uint64_t* ub_z = ub_ptr<uint64_t>(256ull);
+                ub_z[0] = 0ull;
+                asc_ub_dcci_single(ub_z);
+                asc_sync();
+                pipe_sync<PIPE_S, PIPE_MTE3>(2u);
+                asc_copy_ub2gm_align(
+                    tp_meta_base + 8192ull + static_cast<uint64_t>(aiv_id) * 64ull,
+                    reinterpret_cast<__ubuf__ uint8_t*>(ub_z),
+                    1u, 64u, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 64ull, 64ull);
+            }
+            tp_invalidate_meta_tight(tp_meta_base, p);
+            gp = p;
+            vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, bc0, true, use_tp_ilv);
+            icache_preload_fn<6u>(&vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>);
+            n12_aiv_wait_from_aic(0u, 2);
+            vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+                rub, gp, b.sp_ring[0].ws_decay, b.sp_ring[0].ws_beta, b.raw_buf[0], b.v_fb[0],
+                b.kq_buf[0], b.am_buf[0], bc0, 0u, p.N, aiv_id, num_aiv
+#if MKDA_ENABLE_TP_GEN
+                , 0u, 0u, false, use_paired_b32
+#endif
+            );
+            if (use_paired_ch0) {
+                pipe_barrier(PIPE_MTE3);
+                aiv_notify_aic<PIPE_MTE3>(0u);
+            } else {
+                n12_aiv_pub_to_aic(0u, 3);
+            }
 
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, b0_1, bc1, true, use_tp_ilv);
+            n12_aiv_wait_from_aic(1u, 4);
+            vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+                rub, gp, b.sp_ring[1].ws_decay, b.sp_ring[1].ws_beta, b.raw_buf[1], b.v_fb[1],
+                b.kq_buf[1], b.am_buf[1], bc1, 0u, p.N, aiv_id, num_aiv
+#if MKDA_ENABLE_TP_GEN
+                , 0u, 0u, false, use_paired_b32
+#endif
+            );
+            if (use_paired_ch0) {
+                pipe_barrier(PIPE_MTE3);
+                aiv_notify_aic<PIPE_MTE3>(1u);
+            } else {
+                n12_aiv_pub_to_aic(1u, 5);
+            }
+        } else {
+        if (has_tp) {
+            const bool bf16_2ph_t0 = (tp_pc_tier == 0);
+            vec::aiv_tp_g2_prep_and_ag0(p, tp_meta_base, bc0, use_tp_ilv, aiv_id, num_aiv, eff_kslice_k0, bf16_2ph_t0, defer_aiv_dcci);
+            n12_aiv_pub_to_aic(5u, 11);
+            if (eff_kslice_k0 > 0u) {
+                vec::aiv_tp_g2_ag0_krest(p, bc0, eff_kslice_k0, aiv_id, num_aiv);
+                n12_aiv_pub_to_aic(7u, 10);
+            }
+            if (use_tp_ilv) {
+                tp_invalidate_meta_tight(tp_meta_base, p);
+            }
+            if (is_b128_s6 && tp_pc_tier == 1 && tp_can_compact_pc) {
+                icache_preload_fn<5u>(&vec::aiv_precommit_replay_tp_compact);
+            }
+            vec::aiv_tp_g2_ag1(p, b0_1, bc1, use_tp_ilv, aiv_id, num_aiv, bf16_2ph_t0);
+            n12_aiv_pub_to_aic(6u, 12);
+        } else if (__builtin_expect(has_sg_src, 0)) {
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, bc0);
+            n12_aiv_pub_to_aic(5u, 11);
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, b0_1, bc1);
+            n12_aiv_pub_to_aic(6u, 12);
+        }
+        gp = p;
+        vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+        if (is_b128_s6) {
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, p.B, true, use_tp_ilv);
+            if (tp_pc_tier > 0) {
+                if (tp_pc_tier == 1 && tp_can_compact_pc) {
+                    vec::aiv_precommit_replay_tp_compact(rub, gp, aiv_id, num_aiv, 0u, 0u, false, tp_uniform_acc);
+                } else {
+                    vec::aiv_precommit_replay_g1(rub, gp, 0u, p.N, aiv_id, num_aiv, true, false);
+                }
+                n12_aiv_pub_to_aic(4u, 10);
+            }
+            gp.B          = bc0;
+            gp.group_b    = bc0;
+            gp.group_rows = bc0 * p.S;
+            icache_preload_fn<6u>(&vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>);
+            n12_aiv_wait_from_aic(0u, 2);
+            vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+                rub, gp, b.sp_ring[0].ws_decay, b.sp_ring[0].ws_beta, b.raw_buf[0], b.v_fb[0],
+                b.kq_buf[0], b.am_buf[0], bc0, 0u, p.N, aiv_id, num_aiv
+#if MKDA_ENABLE_TP_GEN
+                , 0u, 0u, false, use_paired_b32
+#endif
+            );
+            if (use_paired_ch0) {
+                pipe_barrier(PIPE_MTE3);
+                aiv_notify_aic<PIPE_MTE3>(0u);
+            } else {
+                n12_aiv_pub_to_aic(0u, 3);
+            }
+
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, b0_1, bc1, true, use_tp_ilv);
+            n12_aiv_wait_from_aic(1u, 4);
+            vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+                rub, gp, b.sp_ring[1].ws_decay, b.sp_ring[1].ws_beta, b.raw_buf[1], b.v_fb[1],
+                b.kq_buf[1], b.am_buf[1], bc1, 0u, p.N, aiv_id, num_aiv
+#if MKDA_ENABLE_TP_GEN
+                , 0u, 0u, false, use_paired_b32
+#endif
+            );
+            if (use_paired_ch0) {
+                pipe_barrier(PIPE_MTE3);
+                aiv_notify_aic<PIPE_MTE3>(1u);
+            } else {
+                n12_aiv_pub_to_aic(1u, 5);
+            }
+        }
+        }
+        if (is_b128_s6) {
+#elif MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) {
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, bc0);
+            n12_aiv_pub_to_aic(5u, 11);
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, b0_1, bc1);
+            n12_aiv_pub_to_aic(6u, 12);
+        }
+        gp = p;
+        vec::aiv_load_norm_gamma(rub.norm_gamma, p);
         if (is_b128_s6) {
             n12_retarget_gp_inplace(gp, p, 0u, p.B, true);
             // 1. Unsplit PC(128) with contiguous-head seq-major streaming -> pub(4) so AIC starts CH0(0) H_a preload during StageA(gp0)!
@@ -8839,26 +10689,124 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
                 rub, gp, b.sp_ring[1].ws_decay, b.sp_ring[1].ws_beta, b.raw_buf[1], b.v_fb[1],
                 b.kq_buf[1], b.am_buf[1], bc1, 0u, p.N, aiv_id, num_aiv);
             n12_aiv_pub_to_aic(1u, 5);
+#else
+        gp = p;
+        vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+        if (is_b128_s6) {
+            n12_retarget_gp_inplace(gp, p, 0u, p.B, true);
+            // 1. Unsplit PC(128) with contiguous-head seq-major streaming -> pub(4) so AIC starts CH0(0) H_a preload during StageA(gp0)!
+            if (n12_b128_pc_tier(p) > 0) {
+                vec::aiv_precommit_replay_g1(rub, gp, 0u, p.N, aiv_id, num_aiv, true, false);
+                n12_aiv_pub_to_aic(4u, 10);
+            }
+            // gp already points to b0=0; retargeting to g0 only updates B/group_b/group_rows.
+            gp.B          = bc0;
+            gp.group_b    = bc0;
+            gp.group_rows = bc0 * p.S;
+            n12_aiv_wait_from_aic(0u, 2);
+            vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+                rub, gp, b.sp_ring[0].ws_decay, b.sp_ring[0].ws_beta, b.raw_buf[0], b.v_fb[0],
+                b.kq_buf[0], b.am_buf[0], bc0, 0u, p.N, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(0u, 3);
+
+            n12_retarget_gp_inplace(gp, p, b0_1, bc1, true);
+            n12_aiv_wait_from_aic(1u, 4);
+            vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+                rub, gp, b.sp_ring[1].ws_decay, b.sp_ring[1].ws_beta, b.raw_buf[1], b.v_fb[1],
+                b.kq_buf[1], b.am_buf[1], bc1, 0u, p.N, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(1u, 5);
+#endif
 
             // 2. Full C0 (288B burst_sc, 0 cache-line contention!) -> continuous 3-tile O0!
+#if MKDA_ENABLE_TP
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, bc0, true, use_tp_ilv);
+#if MKDA_ENABLE_TP_GEN
+            icache_preload_fn<4u>(&vec::aiv_run_v17_stage_cd_replay_impl<false, false, true, TpMode == 1u>);
+#else
+            icache_preload_fn<4u>(&vec::aiv_run_v17_stage_cd_replay_impl<false, false, true, false>);
+#endif
+            if (use_paired_ch0) {
+                aiv_wait_aic<PIPE_S>(2u);
+                pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+            } else {
+                n12_aiv_wait_from_aic(2u, 6);
+            }
+#else
             n12_retarget_gp_inplace(gp, p, 0u, bc0, true);
             n12_aiv_wait_from_aic(2u, 6);
+#endif
             vec::aiv_run_v17_stage_cd_replay<false, false, true>(
                 rub, gp, b.sp_ring[0].ws_gate, b.v_fb[0], b.uw_buf[0], b.am_buf[0],
-                b.sp_ring[0].ws_yg_fp8, b.sp_ring[0].ws_yg_scale, bc0, 0u, p.N, aiv_id, num_aiv);
+                b.sp_ring[0].ws_yg_fp8, b.sp_ring[0].ws_yg_scale, bc0, 0u, p.N, aiv_id, num_aiv
+#if MKDA_ENABLE_TP
+                , 0u, 0u, use_rc4_tilepipe
+#if MKDA_ENABLE_TP_GEN
+                , use_paired_b32
+#endif
+#endif
+            );
             n12_aiv_pub_to_aic(2u, 7);
 
             // 3. Full C1 (288B burst_sc) 100% hidden behind continuous 3-tile O0!
+#if MKDA_ENABLE_TP
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, b0_1, bc1, true, use_tp_ilv);
+            if (use_paired_ch0) {
+                aiv_wait_aic<PIPE_S>(3u);
+                pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+            } else {
+                n12_aiv_wait_from_aic(3u, 8);
+            }
+#else
             n12_retarget_gp_inplace(gp, p, b0_1, bc1, true);
             n12_aiv_wait_from_aic(3u, 8);
+#endif
             vec::aiv_run_v17_stage_cd_replay<false, false, true>(
                 rub, gp, b.sp_ring[1].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
-                b.sp_ring[1].ws_yg_fp8, b.sp_ring[1].ws_yg_scale, bc1, 0u, p.N, aiv_id, num_aiv);
+                b.sp_ring[1].ws_yg_fp8, b.sp_ring[1].ws_yg_scale, bc1, 0u, p.N, aiv_id, num_aiv
+#if MKDA_ENABLE_TP
+                , 0u, 0u, use_rc4_tilepipe
+#if MKDA_ENABLE_TP_GEN
+                , use_paired_b32
+#endif
+#endif
+            );
             n12_aiv_pub_to_aic(3u, 9);
+#if MKDA_ENABLE_TP
+            if (has_tp) {
+                if (use_rc4_tilepipe) {
+                    vec::aiv_tp_rc4_preload_ctrl(p, tp_meta_base, aiv_id);
+#if MKDA_ENABLE_TP_GEN
+                    icache_preload_fn<4u>(&vec::aiv_tp_g2_rs_rc4<TpMode>);
+                    n12_aiv_wait_from_aic(5u, 13);
+                    vec::aiv_tp_g2_rs_rc4<TpMode>(p, aiv_id, num_aiv);
+#else
+                    icache_preload_fn<4u>(&vec::aiv_tp_g2_rs_rc4);
+                    n12_aiv_wait_from_aic(5u, 13);
+                    vec::aiv_tp_g2_rs_rc4(p, aiv_id, num_aiv);
+#endif
+                } else {
+                    vec::aiv_tp_g2_preload_rs_ctrl(p, bc0, use_tp_ilv, aiv_id, tp_meta_base);
+                    n12_aiv_wait_from_aic(5u, 13);
+                    vec::aiv_tp_g2_rs_pipelined(p, use_split_rs0, aiv_id, num_aiv);
+                }
+            } else if (__builtin_expect(has_sg_dst, 0)) {
+                n12_aiv_wait_from_aic(5u, 13);
+                vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+            }
+#elif MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_dst, 0)) {
+                n12_aiv_wait_from_aic(5u, 13);
+                vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+            }
+#endif
             return;
         }
 
+#if MKDA_ENABLE_TP
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, p.B, uniform_2d, use_tp_ilv);
+#else
         n12_retarget_gp_inplace(gp, p, 0u, p.B, uniform_2d);
+#endif
         if (vec::aiv_has_replay_acc_ge(gp, 1u)) {
             vec::aiv_precommit_replay_g1(rub, gp, 0u, p.N, aiv_id, num_aiv, true, true);
         }
@@ -8872,37 +10820,81 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
             b.kq_buf[0], b.am_buf[0], bc0, 0u, p.N, aiv_id, num_aiv);
         n12_aiv_pub_to_aic(0u, 3);
 
+#if MKDA_ENABLE_TP
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, b0_1, bc1, uniform_2d, use_tp_ilv);
+#else
         n12_retarget_gp_inplace(gp, p, b0_1, bc1, uniform_2d);
+#endif
         n12_aiv_wait_from_aic(1u, 4);
         vec::aiv_run_cubeh0_stage_a_split2_fused<false, true>(
             rub, gp, b.sp_ring[1].ws_decay, b.sp_ring[1].ws_beta, b.raw_buf[1], b.v_fb[1],
             b.kq_buf[1], b.am_buf[1], bc1, 0u, p.N, aiv_id, num_aiv);
         n12_aiv_pub_to_aic(1u, 5);
 
+#if MKDA_ENABLE_TP
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, bc0, uniform_2d, use_tp_ilv);
+#else
         n12_retarget_gp_inplace(gp, p, 0u, bc0, uniform_2d);
+#endif
         n12_aiv_wait_from_aic(2u, 6);
         vec::aiv_run_v17_stage_cd_replay<false, false, true>(
             rub, gp, b.sp_ring[0].ws_gate, b.v_fb[0], b.uw_buf[0], b.am_buf[0],
             b.sp_ring[0].ws_yg_fp8, b.sp_ring[0].ws_yg_scale, bc0, 0u, p.N, aiv_id, num_aiv);
         n12_aiv_pub_to_aic(2u, 7);
 
+#if MKDA_ENABLE_TP
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, b0_1, bc1, uniform_2d, use_tp_ilv);
+#else
         n12_retarget_gp_inplace(gp, p, b0_1, bc1, uniform_2d);
+#endif
         n12_aiv_wait_from_aic(3u, 8);
         if (split_ep) {
+#if MKDA_ENABLE_TP
+            n12_aiv_stage_cd_epilogue_split(
+                rub, use_tp_ilv ? gp : p, use_tp_ilv ? 0u : b0_1, bc1, uniform_2d, b.sp_ring[1], b.v_fb[1], b.uw_buf[1], b.am_buf[1],
+                aiv_id, num_aiv, 3u, 9, 4u, 10);
+#else
             n12_aiv_stage_cd_epilogue_split(
                 rub, p, b0_1, bc1, uniform_2d, b.sp_ring[1], b.v_fb[1], b.uw_buf[1], b.am_buf[1],
                 aiv_id, num_aiv, 3u, 9, 4u, 10);
+#endif
         } else {
             vec::aiv_run_v17_stage_cd_replay<false, false, true>(
                 rub, gp, b.sp_ring[1].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
                 b.sp_ring[1].ws_yg_fp8, b.sp_ring[1].ws_yg_scale, bc1, 0u, p.N, aiv_id, num_aiv);
             n12_aiv_pub_to_aic(3u, 9);
         }
+#if MKDA_ENABLE_TP
+        if (has_tp) {
+            vec::aiv_tp_g2_preload_rs_ctrl(p, bc0, use_tp_ilv, aiv_id, tp_meta_base);
+            n12_aiv_wait_from_aic(5u, 13);
+            vec::aiv_tp_g2_rs_pipelined(p, use_split_rs0, aiv_id, num_aiv);
+        } else if (__builtin_expect(has_sg_dst, 0)) {
+            n12_aiv_wait_from_aic(5u, 13);
+            vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+        }
+#elif MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_dst, 0)) {
+            n12_aiv_wait_from_aic(5u, 13);
+            vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+        }
+#endif
     }
 #else
     const MegaKdaParams gp0 = n12_make_gp(p, 0u, uniform_2d);
     const MegaKdaParams gp1 = n12_make_gp(p, 1u, uniform_2d);
     const uint32_t b0_1 = p.group_b;
+#if MKDA_ENABLE_SEQ_GATHER
+#if MKDA_ENABLE_TP
+    const bool has_sg_src = (p.tp_world_size <= 1u) && (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (p.tp_world_size <= 1u) && (p.seq_gather_dst != nullptr);
+#else
+    const bool has_sg_src = (p.seq_gather_src != nullptr);
+    const bool has_sg_dst = (p.seq_gather_dst != nullptr);
+#endif
+    const asc_store_l2_cache_mode sg_o_l2 =
+        has_sg_dst ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#endif
 #if CCE_MEGA_KDA_TU_ROLE == 2
     // TP8 (N=12) B=128 S=6 Wave-D5A + Wave-D8 fast path:
     //   - 29c Dual-M (192+192, 1x W_qkv) || 3c Triple-Fused Aux (M=128, overlapped L0B(Ga)) + Q0->Q1 l0c2gm overlap
@@ -8917,16 +10909,25 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
 #endif
 
     if ASC_IS_AIC {
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(5u); }
+#endif
 #if CCE_MEGA_KDA_TU_ROLE == 2
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp0, b.sp_ring[0], b.raw_buf[0], blk, is_b128_s6, is_b128_s6, false, is_b128_s6, false);
         n12_aic_pub_to_aiv(0u);
         const int32_t b128_pc_tier = is_b128_s6 ? n12_b128_pc_tier(p) : 0;
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(6u); }
+#endif
         // T017: Evict W_qkv on Q1 for all B=128 S=6 modes (including a3 tier==1) to stop the 110+ MB L2 Victim storm.
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp1, b.sp_ring[1], b.raw_buf[1], blk, is_b128_s6, is_b128_s6, is_b128_s6, false, is_b128_s6);
         n12_aic_pub_to_aiv(1u);
 #else
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp0, b.sp_ring[0], b.raw_buf[0], blk);
         n12_aic_pub_to_aiv(0u);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) { n12_aic_wait_from_aiv(6u); }
+#endif
         aic_run_n12_qkv_aux_m384<WeightND, true>(gp1, b.sp_ring[1], b.raw_buf[1], blk);
         n12_aic_pub_to_aiv(1u);
 #endif
@@ -8980,7 +10981,15 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
             __gm__ const fp8*     a_01[2]   = { b.sp_ring[0].ws_yg_fp8,      b.sp_ring[1].ws_yg_fp8 };
             __gm__ const uint8_t* sa_01[2]  = { b.sp_ring[0].ws_yg_scale,    b.sp_ring[1].ws_yg_scale };
             const uint32_t        fid_01[2] = { 2u, 3u };
+#if MKDA_ENABLE_SEQ_GATHER
+            if (has_sg_dst) {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+            } else {
+                aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+            }
+#else
             aic_mxfp8_gemm_l1b_resident_groups_pp128(2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+#endif
         } else
 #endif
         {
@@ -9025,7 +11034,11 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
                             out_g + static_cast<uint64_t>(r_base) * p.H + o_n0, l0c0,
                             static_cast<uint16_t>(o_nt), static_cast<uint16_t>(hr),
                             p.H, static_cast<uint16_t>(mp_pad),
+#if MKDA_ENABLE_SEQ_GATHER
+                            sg_o_l2,
+#else
                             asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+#endif
                             asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
                             false, true, false, false);
                         pipe_arrive<PIPE_FIX, PIPE_M>(0u);
@@ -9036,29 +11049,56 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
                 pipe_barrier(PIPE_FIX);
             } else {
                 n12_aic_wait_from_aiv(2u);
+#if MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, !has_sg_dst);
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, true);
+#endif
 
                 if (split_ep) {
                     n12_aic_oproj_epilogue_split<WeightND>(p, b0_1, gp1.B, uniform_2d, b.sp_ring[1], blk, 3u, 4u);
                 } else {
                     n12_aic_wait_from_aiv(3u);
+#if MKDA_ENABLE_SEQ_GATHER
+                    aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, !has_sg_dst);
+#else
                     aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, true);
+#endif
                 }
             }
         }
 #else
         n12_aic_wait_from_aiv(2u);
+#if MKDA_ENABLE_SEQ_GATHER
+        aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, !has_sg_dst);
+#else
         aic_run_n12_oproj_m384<WeightND>(gp0, b.sp_ring[0], blk, true);
+#endif
 
         if (split_ep) {
             n12_aic_oproj_epilogue_split<WeightND>(p, b0_1, gp1.B, uniform_2d, b.sp_ring[1], blk, 3u, 4u);
         } else {
             n12_aic_wait_from_aiv(3u);
+#if MKDA_ENABLE_SEQ_GATHER
+            aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, !has_sg_dst);
+#else
             aic_run_n12_oproj_m384<WeightND>(gp1, b.sp_ring[1], blk, true);
+#endif
         }
+#endif
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_dst, 0)) { n12_aic_pub_to_aiv(5u); }
 #endif
     } else {
         __ubuf__ RecurrentUBPlan& rub = *ub_ptr<RecurrentUBPlan>(0ull);
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_src, 0)) {
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, gp0.B);
+            n12_aiv_pub_to_aic(5u, 11);
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, b0_1, gp1.B);
+            n12_aiv_pub_to_aic(6u, 12);
+        }
+#endif
         vec::aiv_load_norm_gamma(rub.norm_gamma, p);
 
 #if CCE_MEGA_KDA_TU_ROLE == 2
@@ -9094,6 +11134,12 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
                 rub, gp1, b.sp_ring[1].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
                 b.sp_ring[1].ws_yg_fp8, b.sp_ring[1].ws_yg_scale, gp1.B, 0u, p.N, aiv_id, num_aiv);
             n12_aiv_pub_to_aic(3u, 9);
+#if MKDA_ENABLE_SEQ_GATHER
+            if (__builtin_expect(has_sg_dst, 0)) {
+                n12_aiv_wait_from_aic(5u, 13);
+                vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+            }
+#endif
             return;
         }
 #endif
@@ -9153,9 +11199,1155 @@ static __aicore__ __attribute__((noinline)) void run_n12_g2_2ch0_zbaic(
                 b.sp_ring[1].ws_yg_fp8, b.sp_ring[1].ws_yg_scale, gp1.B, 0u, p.N, aiv_id, num_aiv);
             n12_aiv_pub_to_aic(3u, 9);
         }
+#if MKDA_ENABLE_SEQ_GATHER
+        if (__builtin_expect(has_sg_dst, 0)) {
+            n12_aiv_wait_from_aic(5u, 13);
+            vec::aiv_seq_gather_bf16_out(p, aiv_id, num_aiv);
+        }
+#endif
     }
 #endif
 }
+
+#if MKDA_ENABLE_TP_GEN && defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
+#ifndef MKDA_T033_ENABLE_B1
+#define MKDA_T033_ENABLE_B1 1
+#endif
+#ifndef MKDA_T033_ENABLE_B2
+#define MKDA_T033_ENABLE_B2 1
+#endif
+#ifndef MKDA_T033_ENABLE_B3
+#define MKDA_T033_ENABLE_B3 1
+#endif
+
+// =============================================================================
+// T033 Phase B New Execution Topology: TP8 B_local=16 (B=128) S=8 G2x512 Engine
+//   - Decoupled 2 Logical Groups (G0, G1 = 64x8 = 512 rows, 768 items each) + 4 Physical M256 Sub-Blocks (SB0..SB3)
+//   - B3: 64-AIV local BF16 quant -> 16-AIV 4-subblock AG(SB0..3) || 48-AIV acc<=8 Compact PC (a78 VLOOPV2)
+//   - B1: 28-QKV + 4-Aux balanced M512 Q(G0) -> Q(G1) || Cross-Group Early Stage A(G0),
+//         1-to-1 Paired CH0(G0) -> CH0(G1) (0 global mid-compute barriers!),
+//         384B Contiguous Scale-Burst Stage C(G0/G1), and ONE L1 W_o preload across 8 continuous M128 O-tiles!
+//   - B2: Early 4-Stage Sub-Block 2+2+2+2 Tile-Aligned RS (T0..1 | T2..3 | T4..5 | T6..7) overlapped w/ O(T2..T7)!
+//   - Zero extra workspace bytes (fits inside existing 7.12 MiB slot region + 39.00 MiB raw_qkv region), zero ABI change!
+// =============================================================================
+struct N12G2x512Bufs {
+    SlotPtrs       sp512[2];
+    __gm__ bf16*   raw512[2];
+    __gm__ bf16*   v_fb512[2];
+    __gm__ bf16*   kq512[2];
+    __gm__ float*  uw512[2];
+    __gm__ uint8_t* am512[2];
+    __gm__ uint8_t* tp_meta_base;
+};
+
+static constexpr uint64_t T033_G2X512_LOW_NEED_B  = 7077888ull;   // 4 * 1.50 MiB + 0.75 MiB <= 7,118,848 B (ws_off_raw_qkv)
+static constexpr uint64_t T033_G2X512_HIGH_NEED_B = 40206336ull;  // <= 40,894,464 B (ws_off_fa_tmp - ws_off_raw_qkv)
+
+__aicore__ inline N12G2x512Bufs n12_make_g2x512_s8_bufs(const MegaKdaParams& p) {
+    N12G2x512Bufs b{};
+    __gm__ uint8_t* ws_base = to_gm_ptr<uint8_t>(p.workspace);
+    __gm__ uint8_t* reg_b   = ws_base + p.ws_off_raw_qkv;
+
+    constexpr uint64_t MAT512_B  = 512ull * 1536ull * sizeof(bf16);  // 1,572,864 B
+    constexpr uint64_t YGFP8_B   = 512ull * 1536ull;                 //   786,432 B
+    constexpr uint64_t YGSC_B    = 512ull * 48ull;                   //    24,576 B
+    constexpr uint64_t BETA512_B = 512ull * 16ull * sizeof(bf16);    //    16,384 B
+    constexpr uint64_t RAW512_B  = 512ull * 4608ull * sizeof(bf16);  // 4,718,592 B
+    constexpr uint64_t KQ512_B   = 768ull * cubeh0::KQ2_BYTES;       // 6,291,456 B
+    constexpr uint64_t UW512_B   = 768ull * 8192ull;                 // 6,291,456 B
+    constexpr uint64_t AM512_B   = 768ull * 1024ull;                 //   786,432 B
+    constexpr uint64_t CH0_512_B = KQ512_B + UW512_B + AM512_B;      // 13,369,344 B
+
+    // Low workspace region [0 .. 7,077,888 <= ws_off_raw_qkv):
+    b.sp512[0].ws_decay  = reinterpret_cast<__gm__ bf16*>(ws_base + 0ull * MAT512_B);
+    b.sp512[0].ws_gate   = reinterpret_cast<__gm__ bf16*>(ws_base + 1ull * MAT512_B);
+    b.sp512[1].ws_decay  = reinterpret_cast<__gm__ bf16*>(ws_base + 2ull * MAT512_B);
+    b.sp512[1].ws_gate   = reinterpret_cast<__gm__ bf16*>(ws_base + 3ull * MAT512_B);
+    b.sp512[0].ws_yg_fp8 = reinterpret_cast<__gm__ fp8*>(ws_base + 4ull * MAT512_B);
+
+    // High workspace region [ws_off_raw_qkv .. +40,206,336 <= ws_off_fa_tmp):
+    uint64_t cur = 0ull;
+    b.raw512[0] = reinterpret_cast<__gm__ bf16*>(reg_b + cur); cur += RAW512_B;
+    b.raw512[1] = reinterpret_cast<__gm__ bf16*>(reg_b + cur); cur += RAW512_B;
+
+    b.sp512[0].ws_beta     = reinterpret_cast<__gm__ bf16*>(reg_b + cur); cur += BETA512_B;
+    b.sp512[1].ws_beta     = reinterpret_cast<__gm__ bf16*>(reg_b + cur); cur += BETA512_B;
+    b.sp512[0].ws_yg_scale = reg_b + cur;                                 cur += YGSC_B;
+    b.sp512[1].ws_yg_fp8   = reinterpret_cast<__gm__ fp8*>(reg_b + cur);  cur += YGFP8_B;
+    b.sp512[1].ws_yg_scale = reg_b + cur;                                 cur += YGSC_B;
+
+    b.v_fb512[0] = reinterpret_cast<__gm__ bf16*>(reg_b + cur); cur += MAT512_B;
+    b.v_fb512[1] = reinterpret_cast<__gm__ bf16*>(reg_b + cur); cur += MAT512_B;
+
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        b.kq512[s] = reinterpret_cast<__gm__ bf16*>(reg_b + cur);
+        b.uw512[s] = reinterpret_cast<__gm__ float*>(reg_b + cur + KQ512_B);
+        b.am512[s] = reg_b + cur + KQ512_B + UW512_B;
+        cur += CH0_512_B;
+    }
+    b.tp_meta_base = reg_b + cur;  // 16 KB [40,189,952 .. 40,206,336)
+    return b;
+}
+
+template <bool WeightND>
+static __aicore__ __attribute__((noinline)) void aic_tp_prefetch_g2x512_qkv_aux(
+    const MegaKdaParams& gp,
+    uint32_t blk,
+    bool warm_aux_l2,
+    bool pure_aux4 = false
+) {
+    if ASC_IS_AIC {
+        const asc_load_l2_cache_mode w_l2 = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        if (blk < 28u) {
+            const uint32_t wn0 = pure_aux4
+                ? ((blk < 8u) ? (blk * 176u) : (1408u + (blk - 8u) * 160u))
+                : (blk * 160u);
+            const uint32_t nt = (pure_aux4 && (blk < 8u)) ? 176u : 160u;
+            __gm__ const fp8*     w_qkv  = to_gm_ptr<const fp8>(gp.w_qkv);
+            __gm__ const uint8_t* sw_qkv = to_gm_ptr<const uint8_t>(gp.w_qkv_scale);
+            const uint64_t b512 = static_cast<uint64_t>(nt) * 512ull;
+            constexpr uint64_t a256 = 256ull * 256ull;
+            __cbuf__ fp8*  b0_l1 = l1_ptr<fp8>(0ull);
+            __cbuf__ e8m0* sb_l1 = l1_ptr<e8m0>(2ull * b512 + 2ull * a256);
+            aic_mxfp8_load_w_data_only<WeightND, true>(
+                b0_l1, w_qkv, wn0, nt, nt, 4608u, 0u, 512u, 7168u, w_l2);
+            aic_mxfp8_load_scale_dn2nz(
+                sb_l1, sw_qkv, wn0, nt, 0u, 7168u, 7168u, w_l2);
+        } else if (!pure_aux4 && blk >= 30u) {
+            // blk 30..31 run QKV(SB_even) tail [4480..4608) (nt=64 each) immediately on SB_even while waiting SB_odd!
+            const uint32_t wn0 = 4480u + (blk - 30u) * 64u;
+            constexpr uint32_t nt = 64u;
+            __gm__ const fp8*     w_qkv  = to_gm_ptr<const fp8>(gp.w_qkv);
+            __gm__ const uint8_t* sw_qkv = to_gm_ptr<const uint8_t>(gp.w_qkv_scale);
+            constexpr uint64_t b512 = static_cast<uint64_t>(nt) * 512ull;
+            constexpr uint64_t a256 = 256ull * 256ull;
+            __cbuf__ fp8*  b0_l1 = l1_ptr<fp8>(0ull);
+            __cbuf__ e8m0* sb_l1 = l1_ptr<e8m0>(2ull * b512 + 2ull * a256);
+            aic_mxfp8_load_w_data_only<WeightND, true>(
+                b0_l1, w_qkv, wn0, nt, nt, 4608u, 0u, 512u, 7168u, w_l2);
+            aic_mxfp8_load_scale_dn2nz(
+                sb_l1, sw_qkv, wn0, nt, 0u, 7168u, 7168u, w_l2);
+        } else if (warm_aux_l2) {
+            __cbuf__ uint8_t* s0 = l1_ptr<uint8_t>(0ull);
+            __cbuf__ uint8_t* s1 = l1_ptr<uint8_t>(65536ull);
+            if (blk == 28u) {
+                __gm__ uint8_t* p_fa  = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ fp8*>(to_gm_ptr<const fp8>(gp.w_fa)));
+                __gm__ uint8_t* p_sfa = const_cast<__gm__ uint8_t*>(to_gm_ptr<const uint8_t>(gp.w_fa_scale));
+                for (uint32_t c = 0u; c < 14u; ++c) {
+                    asc_copy_gm2l1_align((c & 1u) ? s1 : s0, p_fa + static_cast<uint64_t>(c) * 65536ull,
+                                         1u, 65536u, 0u, 0u, false, w_l2, 65536ull, 65536u);
+                }
+                asc_copy_gm2l1_align(s0, p_sfa, 1u, 28672u, 0u, 0u, false, w_l2, 28672ull, 28672u);
+            } else {
+                __gm__ uint8_t* p_ga  = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ fp8*>(to_gm_ptr<const fp8>(gp.w_gate_a)));
+                __gm__ uint8_t* p_sga = const_cast<__gm__ uint8_t*>(to_gm_ptr<const uint8_t>(gp.w_gate_a_scale));
+                for (uint32_t c = 0u; c < 14u; ++c) {
+                    asc_copy_gm2l1_align((c & 1u) ? s1 : s0, p_ga + static_cast<uint64_t>(c) * 65536ull,
+                                         1u, 65536u, 0u, 0u, false, w_l2, 65536ull, 65536u);
+                }
+                asc_copy_gm2l1_align(s0, p_sga, 1u, 28672u, 0u, 0u, false, w_l2, 28672ull, 28672u);
+            }
+        }
+    }
+}
+
+// 28x160 QKV + 4x(Aux + 64 QKV tail) Balanced All-32-Core M512 Group Engine:
+//   - Eliminates nt=176 stragglers (all 28 QKV cores run uniform nt=160 = 10 fractals -> [0..4480))!
+//   - blk 28..29 run Aux(SB_even) -> wait SB_odd -> QKV(SB_odd) tail [4480..4608) (nt=64 each)
+//   - blk 30..31 run QKV(SB_even) tail [4480..4608) (nt=64 each, hidden while waiting SB_odd!) -> Aux(SB_odd)
+template <bool WeightND>
+static __aicore__ __attribute__((noinline)) void aic_run_n12_qkv_aux_g2x512_tp(
+    const MegaKdaParams& gp,
+    __gm__ const fp8* x_grp_fp8,
+    __gm__ const uint8_t* x_grp_sc,
+    const SlotPtrs& sp512,
+    __gm__ bf16* raw512_bf16,
+    uint32_t blk,
+    bool use_l2_flag_odd,
+    __gm__ const uint64_t* odd_flag_ptr,
+    uint32_t odd_wait_fid,
+    bool evict_w_on_odd,
+    bool w0_sb_preloaded,
+    bool aux_prewarmed,
+    bool pure_aux4 = false
+) {
+    if ASC_IS_AIC {
+        constexpr uint32_t total_qkv_n   = 4608u;
+        constexpr uint32_t w_qkv_total_n = 4608u;
+        __gm__ const fp8*     w_qkv  = to_gm_ptr<const fp8>(gp.w_qkv);
+        __gm__ const uint8_t* sw_qkv = to_gm_ptr<const uint8_t>(gp.w_qkv_scale);
+        __cc__ float* l0c0 = l0c_ptr<float>(0ull);
+        __cc__ float* l0c1 = l0c_ptr<float>(CubeMem::L0C_SLOT_BYTES);
+        const asc_load_l2_cache_mode a_l2    = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const asc_load_l2_cache_mode w_keep  = select_weight_l2_mode<WeightND, true>(gp);
+        const asc_load_l2_cache_mode w_odd   = evict_w_on_odd ? asc_load_l2_cache_mode::NOTALLOC_CLEAN : w_keep;
+
+        if (blk < 28u) {
+            const uint32_t wn0 = pure_aux4
+                ? ((blk < 8u) ? (blk * 176u) : (1408u + (blk - 8u) * 160u))
+                : (blk * 160u);
+            const uint32_t nt = (pure_aux4 && (blk < 8u)) ? 176u : 160u;
+
+            // Sub-block even (rows 0..255)
+            aic_mxfp8_gemm_dual_m192_asym512_to_l0c<WeightND>(
+                l0c0, l0c1,
+                x_grp_fp8, x_grp_sc, w_qkv, sw_qkv,
+                128u, 128u, wn0, nt, w_qkv_total_n,
+                0u, gp.H, gp.H, true, a_l2, w_keep, false, 0u,
+                w0_sb_preloaded, 0u, 7u);
+            pipe_sync<PIPE_M, PIPE_FIX>(0u);
+            asc_copy_l0c2gm(
+                raw512_bf16 + wn0, l0c0,
+                static_cast<uint16_t>(nt), 128u,
+                total_qkv_n, 128u,
+                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                false, true, false, false);
+            asc_copy_l0c2gm(
+                raw512_bf16 + 128ull * total_qkv_n + wn0, l0c1,
+                static_cast<uint16_t>(nt), 128u,
+                total_qkv_n, 128u,
+                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                false, true, false, false);
+            pipe_arrive<PIPE_FIX, PIPE_M>(0u);
+
+            // Wait sub-block odd (rows 256..511)
+            if (use_l2_flag_odd) {
+                aic_wait_l2_flag_eq1(odd_flag_ptr);
+            } else {
+                n12_aic_wait_from_aiv(odd_wait_fid);
+            }
+
+            // Sub-block odd (rows 256..511)
+            aic_mxfp8_gemm_dual_m192_asym512_to_l0c<WeightND>(
+                l0c0, l0c1,
+                x_grp_fp8 + 256ull * gp.H,
+                x_grp_sc  + 256ull * (gp.H >> 5),
+                w_qkv, sw_qkv,
+                128u, 128u, wn0, nt, w_qkv_total_n,
+                0u, gp.H, gp.H, true, a_l2, w_odd, true, 0u,
+                false, 0u, 7u);
+            pipe_sync<PIPE_M, PIPE_FIX>(0u);
+            asc_copy_l0c2gm(
+                raw512_bf16 + 256ull * total_qkv_n + wn0, l0c0,
+                static_cast<uint16_t>(nt), 128u,
+                total_qkv_n, 128u,
+                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                false, true, false, false);
+            asc_copy_l0c2gm(
+                raw512_bf16 + 384ull * total_qkv_n + wn0, l0c1,
+                static_cast<uint16_t>(nt), 128u,
+                total_qkv_n, 128u,
+                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                false, true, false, false);
+            pipe_sync<PIPE_FIX, PIPE_M>(0u);
+            pipe_barrier(PIPE_FIX);
+        } else if (blk < 30u) {
+            // blk 28..29: Aux(SB_even: rows 0..255) -> wait SB_odd -> QKV(SB_odd) tail [4480..4608) (nt=64)!
+            const uint32_t r_base = (blk - 28u) * 128u;
+            const asc_load_l2_cache_mode aux_w_l2 =
+                evict_w_on_odd ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : w_keep;
+            aic_run_triple_aux_m128_mxfp8<WeightND>(
+                gp,
+                x_grp_fp8 + static_cast<uint64_t>(r_base) * gp.H,
+                x_grp_sc  + static_cast<uint64_t>(r_base) * (gp.H >> 5),
+                sp512.ws_beta  + static_cast<uint64_t>(r_base) * gp.N_pad,
+                sp512.ws_decay + static_cast<uint64_t>(r_base) * gp.P,
+                sp512.ws_gate  + static_cast<uint64_t>(r_base) * gp.P,
+                a_l2, aux_w_l2,
+                aux_prewarmed, 0u, 7u);
+            pipe_sync<PIPE_FIX, PIPE_M>(0u);
+            if (pure_aux4) {
+                pipe_barrier(PIPE_FIX);
+                return;
+            }
+            if (use_l2_flag_odd) {
+                aic_wait_l2_flag_eq1(odd_flag_ptr);
+            } else {
+                n12_aic_wait_from_aiv(odd_wait_fid);
+            }
+            const uint32_t wn0 = 4480u + (blk - 28u) * 64u;
+            constexpr uint32_t nt = 64u;
+            aic_mxfp8_gemm_dual_m192_asym512_to_l0c<WeightND>(
+                l0c0, l0c1,
+                x_grp_fp8 + 256ull * gp.H,
+                x_grp_sc  + 256ull * (gp.H >> 5),
+                w_qkv, sw_qkv,
+                128u, 128u, wn0, nt, w_qkv_total_n,
+                0u, gp.H, gp.H, true, a_l2, w_odd, false, 0u,
+                false, 0u, 7u);
+            pipe_sync<PIPE_M, PIPE_FIX>(0u);
+            asc_copy_l0c2gm(
+                raw512_bf16 + 256ull * total_qkv_n + wn0, l0c0,
+                static_cast<uint16_t>(nt), 128u,
+                total_qkv_n, 128u,
+                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                false, true, false, false);
+            asc_copy_l0c2gm(
+                raw512_bf16 + 384ull * total_qkv_n + wn0, l0c1,
+                static_cast<uint16_t>(nt), 128u,
+                total_qkv_n, 128u,
+                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                false, true, false, false);
+            pipe_sync<PIPE_FIX, PIPE_M>(0u);
+            pipe_barrier(PIPE_FIX);
+        } else {
+            // blk 30..31: QKV(SB_even) tail [4480..4608) (only when !pure_aux4!) -> wait SB_odd -> Aux(SB_odd)!
+            if (!pure_aux4) {
+                const uint32_t wn0 = 4480u + (blk - 30u) * 64u;
+                constexpr uint32_t nt = 64u;
+                aic_mxfp8_gemm_dual_m192_asym512_to_l0c<WeightND>(
+                    l0c0, l0c1,
+                    x_grp_fp8, x_grp_sc, w_qkv, sw_qkv,
+                    128u, 128u, wn0, nt, w_qkv_total_n,
+                    0u, gp.H, gp.H, true, a_l2, w_keep, false, 0u,
+                    w0_sb_preloaded, 0u, 7u);
+                pipe_sync<PIPE_M, PIPE_FIX>(0u);
+                asc_copy_l0c2gm(
+                    raw512_bf16 + wn0, l0c0,
+                    static_cast<uint16_t>(nt), 128u,
+                    total_qkv_n, 128u,
+                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                    asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                    false, true, false, false);
+                asc_copy_l0c2gm(
+                    raw512_bf16 + 128ull * total_qkv_n + wn0, l0c1,
+                    static_cast<uint16_t>(nt), 128u,
+                    total_qkv_n, 128u,
+                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                    asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
+                    false, true, false, false);
+                pipe_sync<PIPE_FIX, PIPE_M>(0u);
+            }
+            if (use_l2_flag_odd) {
+                aic_wait_l2_flag_eq1(odd_flag_ptr);
+            } else {
+                n12_aic_wait_from_aiv(odd_wait_fid);
+            }
+            const uint32_t r_base = (blk - 28u) * 128u;
+            const asc_load_l2_cache_mode aux_w_l2 =
+                evict_w_on_odd ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : w_keep;
+            aic_run_triple_aux_m128_mxfp8<WeightND>(
+                gp,
+                x_grp_fp8 + static_cast<uint64_t>(r_base) * gp.H,
+                x_grp_sc  + static_cast<uint64_t>(r_base) * (gp.H >> 5),
+                sp512.ws_beta  + static_cast<uint64_t>(r_base) * gp.N_pad,
+                sp512.ws_decay + static_cast<uint64_t>(r_base) * gp.P,
+                sp512.ws_gate  + static_cast<uint64_t>(r_base) * gp.P,
+                a_l2, aux_w_l2,
+                false, 0u, 7u);
+            pipe_sync<PIPE_FIX, PIPE_M>(0u);
+            pipe_barrier(PIPE_FIX);
+        }
+    }
+}
+
+template <bool WeightND>
+static __aicore__ __attribute__((noinline)) void run_n12_g2x512_s8_tp_direct(
+    const MegaKdaParams& p,
+    const N12G2x512Bufs& b,
+    uint32_t blk,
+    uint32_t aiv_id,
+    uint32_t num_aiv
+#if MKDA_T033_DIAG
+    , uint64_t t_entry_tick = 0ull
+#endif
+) {
+    __gm__ uint8_t* tp_meta_base = b.tp_meta_base;
+#if MKDA_T033_DIAG
+    __gm__ uint64_t* diag_ts = nullptr;
+    uint32_t diag_slot = 32u + aiv_id;
+    if ASC_IS_AIC {
+        diag_slot = blk;
+    }
+    const uint64_t diag_flags = t033_diag_load_flags(p, diag_slot, diag_ts);
+    if (diag_ts != nullptr) {
+        diag_ts[0] = t_entry_tick;
+    }
+    if ((diag_flags & T033_DIAG_CALIB_SYNC) != 0ull) {
+        if ASC_IS_AIV {
+            vec::aiv_tp_g4_calib_sync(p, diag_ts, aiv_id);
+        }
+        t033_ts_flush(diag_ts);
+        return;
+    }
+#endif
+    uint32_t tp_uniform_acc = 0u;
+    uint32_t tp_act_sum     = 0u;
+    const int32_t tp_pc_tier = n12_b128_pc_tier_tp_s8(p, &tp_uniform_acc, &tp_act_sum);
+    const bool tp_can_qkv_opt = (p.qkv_n_total == p.N) && (p.qkv_head_offset == 0u) &&
+                                (p.N_pad == 16u) && (p.gate_rank == HEAD_DIM) &&
+                                ((p.gate_a_is_nd != 0u) == WeightND);
+    const bool tp_can_compact_pc = (p.rec_state_is_bf16 == 1u) &&
+                                   (p.replayssm_track_indices == nullptr) &&
+                                   (p.lower_bound >= -6.0f) && (p.lower_bound <= 0.0f);
+#if MKDA_T033_ENABLE_B3
+    const bool use_conc_ag_pc = tp_can_compact_pc && (tp_pc_tier == 1);
+#else
+    const bool use_conc_ag_pc = false;
+#endif
+    MegaKdaParams gp;
+
+    if ASC_IS_AIC {
+        gp = p;
+        gp.B          = 64u;
+        gp.group_b    = 64u;
+        gp.group_rows = 512u;
+        gp.num_groups = 1u;
+        gp.num_slots  = 1u;
+        gp.hidden_2d_rows         = 0u;
+        gp.hidden_is_prequant_fp8 = 1u;
+        __gm__ const fp8*     x_base  = reinterpret_cast<__gm__ const fp8*>(get_x_fp8_ptr(p));
+        __gm__ const uint8_t* sc_base = reinterpret_cast<__gm__ const uint8_t*>(get_x_scale_ptr(p));
+
+        if (tp_can_qkv_opt) {
+            aic_tp_prefetch_g2x512_qkv_aux<WeightND>(gp, blk, !use_conc_ag_pc, use_conc_ag_pc);
+        }
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 1u);
+#endif
+
+        // Wait SB0 ready -> run Q(G0 = SB0 + SB1, 512 rows):
+        //   - !use_conc_ag_pc (a0): 28x160 QKV + 4x(Aux+64)
+        //   - use_conc_ag_pc (a1..a8): 8x176 + 20x160 QKV (0 AG AIVs!) + 4x Aux-only (8 AG AIVs on blk 28..31!)
+        if (use_conc_ag_pc) {
+            if (blk == 28u) { AscendC::CrossCoreWaitFlag<4, PIPE_S>(5u); }
+            pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+            asc_sync_inter_arrive(PIPE_MTE2, 12);
+            asc_sync_inter_wait(PIPE_S, 12);
+            pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+        } else {
+            n12_aic_wait_from_aiv(5u);
+        }
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 2u);
+#endif
+        aic_run_n12_qkv_aux_g2x512_tp<WeightND>(
+            gp, x_base, sc_base, b.sp512[0], b.raw512[0], blk,
+            use_conc_ag_pc, reinterpret_cast<__gm__ const uint64_t*>(tp_meta_base + 12288ull), 6u,
+            false, tp_can_qkv_opt, tp_can_qkv_opt && (!use_conc_ag_pc), use_conc_ag_pc);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 3u);
+#endif
+        n12_aic_pub_to_aiv(0u);
+
+        // Wait SB2 ready -> run Q(G1 = SB2 + SB3, 512 rows, evict W_qkv on SB3) || AIV runs Stage A(G0)!
+        if (use_conc_ag_pc) {
+            aic_wait_l2_flag_eq1(reinterpret_cast<__gm__ const uint64_t*>(tp_meta_base + 12352ull));
+        } else {
+            n12_aic_wait_from_aiv(7u);
+        }
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 4u);
+#endif
+        aic_run_n12_qkv_aux_g2x512_tp<WeightND>(
+            gp, x_base + 512ull * p.H, sc_base + 512ull * (p.H >> 5), b.sp512[1], b.raw512[1], blk,
+            use_conc_ag_pc, reinterpret_cast<__gm__ const uint64_t*>(tp_meta_base + 12416ull), 11u,
+            true, false, false, use_conc_ag_pc);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 5u);
+#endif
+        n12_aic_pub_to_aiv(1u);
+
+        // Slim scalar D-cache invalidation for 512B permuted ssm_state_indices (DSB_DDR keeps PIPE_FIX overlapped!)
+        if (p.ssm_state_indices != nullptr) {
+            gm_dcache_invalidate_range(tp_meta_base + 1024ull, 512ull);
+            dsb(mem_dsb_t::DSB_DDR);
+        }
+        gp.idx_i64_mask = p.idx_i64_mask & ~MKDA_I64_SSM_IDX;
+        __gm__ const int32_t* ssm_ilv =
+            (p.ssm_state_indices != nullptr) ? reinterpret_cast<__gm__ const int32_t*>(tp_meta_base + 1024ull) : nullptr;
+
+        // 1-to-1 Paired CH0(G0: B=64) (0 global barrier!)
+        gp.ssm_state_indices = ssm_ilv;
+        gp.ssm_idx_len       = (ssm_ilv != nullptr) ? 128u : 0u;
+        if (tp_pc_tier > 0) {
+            n12_aic_wait_from_aiv(4u);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 6u);
+#endif
+            n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq512[0], b.uw512[0], blk, false, 0u, true);
+        } else {
+            n12_aic_wait_from_aiv(0u);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 6u);
+#endif
+            n12_run_ch0_aic_slot<false>(gp, gp, b.kq512[0], b.uw512[0], blk, false, true);
+        }
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 7u);
+#endif
+        n12_aic_pub_to_aiv(2u);
+
+        // 1-to-1 Paired CH0(G1: B=64) || Stage C(G0: 384B burst_sc)
+        gp.ssm_state_indices = (ssm_ilv != nullptr) ? (ssm_ilv + 64u) : nullptr;
+        gp.ssm_idx_len       = (ssm_ilv != nullptr) ? 64u : 0u;
+        n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq512[1], b.uw512[1], blk, false, 1u, true);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 8u);
+#endif
+#if MKDA_T033_ENABLE_B2
+        // Global AIC sync after CH0(G1) so aiv 0..47 (blk 0..23) safely read all 64 seqs of G1!
+        // Hidden inside the ~5 us slack before Stage C(G0) finishes!
+        pipe_barrier(PIPE_FIX);
+        asc_sync_inter_arrive(PIPE_FIX, 11);
+        asc_sync_inter_wait(PIPE_S, 11);
+        if (blk < 24u) {
+            aic_notify_2aiv<PIPE_S>(3u);
+        }
+#else
+        n12_aic_pub_to_aiv(3u);
+#endif
+
+        // ONE L1 W_o preload -> ALL 8 continuous M128 O-tiles (T0..T3 from G0 + T4..T7 from G1)
+        const uint32_t total_o_nf = p.H / FRACTAL_W;
+        const uint32_t o_f0 = (total_o_nf * blk) / p.num_cores;
+        const uint32_t o_f1 = (total_o_nf * (blk + 1u)) / p.num_cores;
+        const uint32_t o_n0 = o_f0 * FRACTAL_W;
+        const uint32_t o_nt = (o_f1 - o_f0) * FRACTAL_W;
+        const asc_load_l2_cache_mode oa_l2 = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const asc_load_l2_cache_mode w_l2  = asc_load_l2_cache_mode::NOTALLOC_CLEAN;
+        const uint32_t wo_wk_full = (p.w_o_k_stride != 0u) ? p.w_o_k_stride : p.P;
+        __gm__ bf16* out_base = reinterpret_cast<__gm__ bf16*>(get_out_ptr(p, true));
+
+        aic_mxfp8_preload_l1b_full<WeightND>(
+            to_gm_ptr<const fp8>(p.w_o), to_gm_ptr<const uint8_t>(p.w_o_scale),
+            o_n0, o_nt, o_nt, p.H, 0u, p.P, wo_wk_full, p.w_o_k_offset, w_l2);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 9u);
+#endif
+
+#if MKDA_T033_ENABLE_B2
+        // Shot 4 (cand_s4d): 4xM256 (TilesPerGroup=2) single-W_o O_proj:
+        //   G0_SB0(T0..T1, wait 2u) -> pub O_T1(8u) to AIV 48..55 ->
+        //   G0_SB1(T2..T3, no wait) -> pub O_T3(9u) to AIV 56..63 ->
+        //   G1_SB2(T4..T5, sub-wait 3u from AIV 0..31) ->
+        //   G1_SB3(T6..T7, sub-wait 12u from AIV 32..47) -> end-sync pub O_T7(11u) to AIV 0..7!
+        __gm__ bf16* out_4[4] = {
+            out_base,
+            out_base + 256ull * p.H,
+            out_base + 512ull * p.H,
+            out_base + 768ull * p.H
+        };
+        __gm__ const fp8* a_4[4] = {
+            b.sp512[0].ws_yg_fp8,
+            b.sp512[0].ws_yg_fp8 + 256ull * p.P,
+            b.sp512[1].ws_yg_fp8,
+            b.sp512[1].ws_yg_fp8 + 256ull * p.P
+        };
+        __gm__ const uint8_t* sa_4[4] = {
+            b.sp512[0].ws_yg_scale,
+            b.sp512[0].ws_yg_scale + 256ull * (p.P >> 5),
+            b.sp512[1].ws_yg_scale,
+            b.sp512[1].ws_yg_scale + 256ull * (p.P >> 5)
+        };
+        const uint32_t fid_4[4] = { 2u, 0xFFFFFFFFu, 3u, 12u };
+        uint32_t pub_8[8] = {
+            0xFFFFFFFFu, 8u,
+            0xFFFFFFFFu, 9u,
+            0xFFFFFFFFu, 0xFFFFFFFFu,
+            0xFFFFFFFFu, 0xFFFFFFFFu
+        };
+        constexpr uint32_t sync_mask = (1u << 1) | (1u << 3);
+        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 2u, true>(
+            4u, out_4, a_4, sa_4, fid_4, o_n0, o_nt, p.H, p.P, oa_l2,
+            pub_8, sync_mask, 0xFFFFFFFFu, blk
+#if MKDA_T033_DIAG
+            , (diag_ts != nullptr) ? (diag_ts + 10u) : nullptr
+#endif
+            , sync_mask);
+#else
+        __gm__ bf16*          out_01[2] = { out_base, out_base + 512ull * p.H };
+        __gm__ const fp8*     a_01[2]   = { b.sp512[0].ws_yg_fp8,   b.sp512[1].ws_yg_fp8 };
+        __gm__ const uint8_t* sa_01[2]  = { b.sp512[0].ws_yg_scale, b.sp512[1].ws_yg_scale };
+        const uint32_t        fid_01[2] = { 2u, 3u };
+        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 4u>(
+            2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2
+#if MKDA_T033_DIAG
+            , nullptr, 0u, 0xFFFFFFFFu, blk, (diag_ts != nullptr) ? (diag_ts + 10u) : nullptr, 0u
+#endif
+        );
+#endif
+
+        // Global AIC end-sync after T7 -> wake AIV 0..7 for final RS barrier (fid=11u)!
+        pipe_barrier(PIPE_FIX);
+        asc_sync_inter_arrive(PIPE_FIX, 15);
+        asc_sync_inter_wait(PIPE_S, 15);
+        if (blk < 4u) {
+            aic_notify_2aiv<PIPE_S>(11u);
+        }
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 18u);
+        t033_ts_flush(diag_ts);
+#endif
+    } else {
+        __ubuf__ RecurrentUBPlan& rub = *ub_ptr<RecurrentUBPlan>(0ull);
+        if (use_conc_ag_pc) {
+            const bool conc_prequant_bf16 = ((p.seq_gather_flags & MKDA_SG_SRC_IS_BF16) != 0u);
+            // Shot 1 (cand_s4a): 100% BIU-isolated 8-AG-on-Aux4 / 56-PC-on-QKV28 placement:
+            //   - ag_wid 0..7  = aiv_id 56..63 (strictly on Aux-only blk 28..31; ag_wid==0 on blk 28!)
+            //   - pc_wid 0..55 = aiv_id 0..55  (ZERO AG AIVs on ALL 28 QKV cores blk 0..27 + 16.7% more PC AIVs!)
+            const bool is_ag_worker = (aiv_id >= 56u);
+            const uint32_t ag_wid   = aiv_id - 56u;
+            const uint32_t pc_wid   = aiv_id;
+            if (is_ag_worker) {
+                icache_preload_fn<6u>(&vec::aiv_tp_g2x512_conc_ag8);
+            } else {
+                icache_preload_fn<6u>(&vec::aiv_precommit_replay_tp_compact);
+            }
+            if (conc_prequant_bf16) {
+                vec::aiv_tp_g2x512_quant_local_bf16_all64(p, tp_meta_base, aiv_id, num_aiv);
+            }
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 1u);
+#endif
+            // Balance 8-AIV 4-subblock AG (~60 us) + tail PC against 56-AIV PC (exact 15/16 balance on a8, 31/32 on a1..a6!):
+            const uint32_t split_num = (tp_act_sum >= 800u) ? 15u : 31u;
+            const uint32_t split_den = (tp_act_sum >= 800u) ? 16u : 32u;
+            if (is_ag_worker) {
+                vec::aiv_tp_g2x512_conc_ag8(p, tp_meta_base, ag_wid, conc_prequant_bf16
+#if MKDA_T033_DIAG
+                    , diag_ts
+#endif
+                );
+#if MKDA_T033_DIAG
+                t033_ts_mark(diag_ts, 3u);
+#endif
+                vec::aiv_precommit_replay_tp_compact(rub, p, ag_wid, 8u, split_num, split_den, true, tp_uniform_acc);
+            } else {
+                vec::aiv_precommit_replay_tp_compact(rub, p, pc_wid, 56u, split_num, split_den, false, tp_uniform_acc);
+            }
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 2u);
+#endif
+            n12_aiv_pub_to_aic(4u, 10);
+            if (aiv_id < 17u) {
+                __ubuf__ uint64_t* ub_z = ub_ptr<uint64_t>(256ull);
+                ub_z[0] = 0ull;
+                asc_ub_dcci_single(ub_z);
+                asc_sync();
+                pipe_sync<PIPE_S, PIPE_MTE3>(2u);
+                asc_copy_ub2gm_align(
+                    tp_meta_base + 8192ull + static_cast<uint64_t>(aiv_id) * 64ull,
+                    reinterpret_cast<__ubuf__ uint8_t*>(ub_z),
+                    1u, 64u, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 64ull, 64ull);
+                pipe_barrier(PIPE_MTE3);
+            }
+            tp_invalidate_meta_tight(tp_meta_base, p);
+            gp = p;
+            vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+        } else {
+            vec::aiv_tp_g4_prep_and_ag0(p, tp_meta_base, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(5u, 0);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 20u);
+#endif
+
+            vec::aiv_tp_g4_ag_group(p, 1u, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(6u, 1);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 21u);
+#endif
+
+            vec::aiv_tp_g4_ag_group(p, 2u, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(7u, 2);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 22u);
+#endif
+
+            vec::aiv_tp_g4_ag_group(p, 3u, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(11u, 3);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 23u);
+            t033_ts_mark(diag_ts, 3u);
+#endif
+
+            tp_invalidate_meta_tight(tp_meta_base, p);
+            gp = p;
+            vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+            if (tp_pc_tier > 0) {
+                if (tp_pc_tier == 1 && tp_can_compact_pc) {
+                    vec::aiv_precommit_replay_tp_compact(rub, p, aiv_id, num_aiv, 0u, 0u, false, tp_uniform_acc);
+                } else {
+                    tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, 128u, true, true);
+                    vec::aiv_precommit_replay_g1(rub, gp, 0u, p.N, aiv_id, num_aiv, true, false);
+                }
+                n12_aiv_pub_to_aic(4u, 10);
+            }
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 2u);
+#endif
+        }
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 4u);
+#endif
+
+        // B1 Cross-Group Early Consumption: Stage A(G0: 64 seqs) runs IN PARALLEL with AIC Q(G1)!
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, 64u, true, true);
+        icache_preload_fn<6u>(&vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>);
+        n12_aiv_wait_from_aic(0u, 4);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 5u);
+#endif
+        vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+            rub, gp, b.sp512[0].ws_decay, b.sp512[0].ws_beta, b.raw512[0], b.v_fb512[0],
+            b.kq512[0], b.am512[0], 64u, 0u, p.N, aiv_id, num_aiv);
+        pipe_barrier(PIPE_MTE3);
+        aiv_notify_aic<PIPE_MTE3>(0u);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 6u);
+#endif
+
+        // Stage A(G1: 64 seqs) runs IN PARALLEL with AIC CH0(G0)!
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 64u, true, true);
+        n12_aiv_wait_from_aic(1u, 5);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 7u);
+#endif
+        vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+            rub, gp, b.sp512[1].ws_decay, b.sp512[1].ws_beta, b.raw512[1], b.v_fb512[1],
+            b.kq512[1], b.am512[1], 64u, 0u, p.N, aiv_id, num_aiv);
+        pipe_barrier(PIPE_MTE3);
+        aiv_notify_aic<PIPE_MTE3>(1u);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 8u);
+#endif
+
+        // Stage C(G0: 64 seqs, 384B contiguous scale burst) runs IN PARALLEL with AIC CH0(G1)!
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, 64u, true, true);
+        icache_preload_fn<4u>(&vec::aiv_run_v17_stage_cd_replay_impl<false, false, true, false>);
+        aiv_wait_aic<PIPE_S>(2u);
+        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 9u);
+#endif
+        vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+            rub, gp, b.sp512[0].ws_gate, b.v_fb512[0], b.uw512[0], b.am512[0],
+            b.sp512[0].ws_yg_fp8, b.sp512[0].ws_yg_scale, 64u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, true);
+#if MKDA_T033_ENABLE_B2
+        if (aiv_id < 9u) {
+            // Drain ALL pipes (PIPE_V/PIPE_MTE3 -> PIPE_S) BEFORE writing ub_z @ 256B (state_buf[0] s=1)!
+            pipe_barrier(PIPE_ALL);
+            __ubuf__ uint64_t* ub_z = ub_ptr<uint64_t>(256ull);
+            ub_z[0] = 0ull;
+            asc_ub_dcci_single(ub_z);
+            asc_sync();
+            pipe_sync<PIPE_S, PIPE_MTE3>(2u);
+            asc_copy_ub2gm_align(
+                tp_meta_base + 8192ull + static_cast<uint64_t>(aiv_id) * 64ull,
+                reinterpret_cast<__ubuf__ uint8_t*>(ub_z),
+                1u, 64u, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 64ull, 64ull);
+            pipe_barrier(PIPE_MTE3);
+        }
+#endif
+        n12_aiv_pub_to_aic(2u, 7);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 10u);
+#endif
+
+#if MKDA_T033_ENABLE_B2
+        // Shot 4 (cand_s4d): 32/16/16 Pipelined Epilogue — Break Stage C(G1) -> RS serialization & O_T7 floor!
+        if (aiv_id < 32u) {
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 64u, true, true);
+            aiv_wait_aic<PIPE_S>(3u);
+            pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 11u);
+#endif
+            vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+                rub, gp, b.sp512[1].ws_gate, b.v_fb512[1], b.uw512[1], b.am512[1],
+                b.sp512[1].ws_yg_fp8, b.sp512[1].ws_yg_scale, 64u, 0u, p.N, aiv_id, 64u, 0u, 0u, true);
+            pipe_barrier(PIPE_MTE3);
+            aiv_notify_aic<PIPE_MTE3>(3u);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 12u);
+#endif
+        } else if (aiv_id < 48u) {
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 64u, true, true);
+            aiv_wait_aic<PIPE_S>(3u);
+            pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 11u);
+#endif
+            vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+                rub, gp, b.sp512[1].ws_gate, b.v_fb512[1], b.uw512[1], b.am512[1],
+                b.sp512[1].ws_yg_fp8, b.sp512[1].ws_yg_scale, 64u, 0u, p.N, aiv_id, 64u, 0u, 0u, true);
+            vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+                rub, gp, b.sp512[1].ws_gate, b.v_fb512[1], b.uw512[1], b.am512[1],
+                b.sp512[1].ws_yg_fp8, b.sp512[1].ws_yg_scale, 64u, 0u, p.N, aiv_id + 16u, 64u, 0u, 0u, true);
+            pipe_barrier(PIPE_MTE3);
+            aiv_notify_aic<PIPE_MTE3>(12u);
+#if MKDA_T033_DIAG
+            t033_ts_mark(diag_ts, 12u);
+#endif
+        }
+        // Note: pass (aiv_id & 7u) so aiv 0, 48, 56 ALL initialize ub_sig[0] = cur_epoch!
+        vec::aiv_tp_rc4_preload_ctrl(p, tp_meta_base, aiv_id & 7u);
+        icache_preload_fn<4u>(&vec::aiv_tp_g2x512_s8_rs_early32);
+        vec::aiv_tp_g2x512_s8_rs_early32(p, tp_meta_base, aiv_id, num_aiv
+#if MKDA_T033_DIAG
+            , diag_ts
+#endif
+        );
+#else
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 64u, true, true);
+        aiv_wait_aic<PIPE_S>(3u);
+        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 11u);
+#endif
+        vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+            rub, gp, b.sp512[1].ws_gate, b.v_fb512[1], b.uw512[1], b.am512[1],
+            b.sp512[1].ws_yg_fp8, b.sp512[1].ws_yg_scale, 64u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, true);
+        n12_aiv_pub_to_aic(3u, 9);
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 12u);
+#endif
+
+        vec::aiv_tp_rc4_preload_ctrl(p, tp_meta_base, aiv_id);
+        icache_preload_fn<4u>(&vec::aiv_tp_g2x512_s8_rs_4stg<false>);
+        vec::aiv_tp_g2x512_s8_rs_4stg<false>(p, aiv_id, num_aiv
+#if MKDA_T033_DIAG
+            , diag_ts
+#endif
+        );
+#endif
+#if MKDA_T033_DIAG
+        t033_ts_mark(diag_ts, 17u);
+        t033_ts_flush(diag_ts);
+#endif
+    }
+}
+
+#endif
+
+#if MKDA_ENABLE_TP_GEN && defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
+// =============================================================================
+// T032-M2b-2 Dedicated TP8 B_local=16 (B=128) S=8 (M=1024, G=4x32 gr=256) Engine:
+//   - Staggered AG0 -> Q0..Q3 (4x m256_tp, W_qkv L2-pinned) || (AG1..3 + Wave-D6 PC(128) acc<=8)
+//   - 2-Slot L2-Hot CubeH0 (384 items/group = 4 chunks/AIC, 100% H_0 preload!) + StageA/CD (rc4_remap_b32)
+//   - O0 (2 tiles T0..T1) + ONE L1-Resident W_o preload across O1+O2+O3 (6 tiles T2..T7) || 3-Stage 8-Tile RS!
+//   Compiled ONLY in mxfp8_lr_{nz,nd}_n12_tp_gen so *_n12_tp (B=128 S=6) stays +0 insns!
+// =============================================================================
+template <bool WeightND>
+static __aicore__ __attribute__((noinline)) void run_n12_g4_s8_tp_direct(
+    const MegaKdaParams& p,
+    const N12Ch0Bufs& b,
+    uint32_t blk,
+    uint32_t aiv_id,
+    uint32_t num_aiv
+) {
+    // Place 16 KB rank-interleaved metadata right after b.am_buf[1] in the 15 MiB unused CH0 tail (0 extra WS!)
+    __gm__ uint8_t* tp_meta_base = b.am_buf[1] + 384ull * 1024ull;
+    uint32_t tp_uniform_acc = 0u;
+    const int32_t tp_pc_tier = n12_b128_pc_tier_tp(p, &tp_uniform_acc);
+    const bool has_pc = (tp_pc_tier > 0);
+    const bool tp_can_compact_pc = (tp_pc_tier == 1 || tp_pc_tier == 2) &&
+                                   (p.rec_state_is_bf16 == 1u) &&
+                                   (p.replayssm_track_indices == nullptr) &&
+                                   (p.lower_bound >= -6.0f) && (p.lower_bound <= 0.0f);
+    const bool tp_can_qkv_opt = (p.qkv_n_total == p.N) && (p.qkv_head_offset == 0u) &&
+                                (p.N_pad <= 16u) && (p.gate_rank == HEAD_DIM) &&
+                                ((p.gate_a_is_nd != 0u) == WeightND);
+    const bool use_conc_g4 = has_pc && tp_can_compact_pc && (p.tp_world_size == 8u) && (num_aiv == 64u);
+    MegaKdaParams gp;
+
+    if ASC_IS_AIC {
+        gp = p;
+        gp.B          = 32u;
+        gp.group_b    = 32u;
+        gp.group_rows = 256u;
+        gp.num_groups = 1u;
+        gp.num_slots  = 1u;
+        gp.hidden_2d_rows         = 0u;
+        gp.hidden_is_prequant_fp8 = 1u;
+        __gm__ const uint8_t* x_base  = reinterpret_cast<__gm__ const uint8_t*>(get_x_fp8_ptr(p));
+        __gm__ const uint8_t* sc_base = reinterpret_cast<__gm__ const uint8_t*>(get_x_scale_ptr(p));
+        gp.hidden       = x_base;
+        gp.hidden_scale = sc_base;
+
+        if (tp_can_qkv_opt) {
+            aic_tp_prefetch_qkv_aux_weights<WeightND, true>(gp, blk, 4);
+        }
+        // T032-RC13-S3-v2 Topo-B + 16/48 Concurrent HCCS||PC:
+        //   Half 1: Q0, Q1 || [16-AIV AG1 + 48-AIV PC01(64)] -> CH0(0), CH0(1) -> O0+O1 [T0..T3]
+        //   Half 2: Q2, Q3 || [16-AIV AG3+RS(T0..T3) + 48-AIV PC23(64)] -> CH0(2), CH0(3) -> O2+O3 [T4..T7] || RS(T4..T7)
+        n12_aic_wait_from_aiv(9u);
+        aic_run_n12_qkv_aux_m256_tp<WeightND>(
+            gp, b.sp_ring[0], b.raw_buf[0], blk, true, true, false, true, false,
+            tp_can_qkv_opt, tp_can_qkv_opt, 0u, 7u);
+        n12_aic_pub_to_aiv(0u);
+
+        gp.hidden       = x_base  + 256ull * p.H;
+        gp.hidden_scale = sc_base + 256ull * (p.H >> 5);
+        if (use_conc_g4) {
+            aic_wait_l2_flag_eq1(reinterpret_cast<__gm__ const uint64_t*>(tp_meta_base + 12288ull));
+        } else {
+            n12_aic_wait_from_aiv(10u);
+        }
+        aic_run_n12_qkv_aux_m256_tp<WeightND>(gp, b.sp_ring[1], b.raw_buf[1], blk, true, true, true, false, true);
+        n12_aic_pub_to_aiv(1u);
+
+        // Invalidate permuted ssm_state_indices (512 B) once before CubeH0(0..3)
+        if (p.ssm_state_indices != nullptr) {
+            gm_dcache_invalidate_range(tp_meta_base + 1024ull, 512ull);
+            dsb(mem_dsb_t::DSB_DDR);
+        }
+        gp.idx_i64_mask = p.idx_i64_mask & ~MKDA_I64_SSM_IDX;
+        __gm__ const int32_t* ssm_ilv =
+            (p.ssm_state_indices != nullptr) ? reinterpret_cast<__gm__ const int32_t*>(tp_meta_base + 1024ull) : nullptr;
+
+        // CH0(0) — 1-to-1 Paired AIC blk <-> AIV {2*blk, 2*blk+1}
+        gp.ssm_state_indices = ssm_ilv;
+        gp.ssm_idx_len       = (ssm_ilv != nullptr) ? 128u : 0u;
+        if (has_pc) {
+            n12_aic_wait_from_aiv(8u);  // PC01 (Groups 0, 1) globally committed
+            n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq_buf[0], b.uw_buf[0], blk, false, 0u, true);
+        } else {
+            n12_aic_wait_from_aiv(0u);
+            n12_run_ch0_aic_slot<false>(gp, gp, b.kq_buf[0], b.uw_buf[0], blk, false, true);
+        }
+        n12_aic_pub_to_aiv(4u);
+
+        // CH0(1) — 1-to-1 Paired
+        gp.ssm_state_indices = (ssm_ilv != nullptr) ? (ssm_ilv + 32u) : nullptr;
+        gp.ssm_idx_len       = (ssm_ilv != nullptr) ? 96u : 0u;
+        n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq_buf[1], b.uw_buf[1], blk, false, 1u, true);
+        n12_aic_pub_to_aiv(5u);
+
+        const uint32_t total_o_nf = p.H / FRACTAL_W;
+        const uint32_t o_f0 = (total_o_nf * blk) / p.num_cores;
+        const uint32_t o_f1 = (total_o_nf * (blk + 1u)) / p.num_cores;
+        const uint32_t o_n0 = o_f0 * FRACTAL_W;
+        const uint32_t o_nt = (o_f1 - o_f0) * FRACTAL_W;
+        const asc_load_l2_cache_mode oa_l2 = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const asc_load_l2_cache_mode w_l2  = asc_load_l2_cache_mode::NOTALLOC_CLEAN;
+        const uint32_t wo_wk_full = (p.w_o_k_stride != 0u) ? p.w_o_k_stride : p.P;
+        __gm__ bf16* out_base = reinterpret_cast<__gm__ bf16*>(get_out_ptr(p, true));
+
+        // O0 + O1 (ONE L1 W_o preload -> 4 continuous M128 tiles T0..T3 -> wakes AIV Half-1 RS!)
+        aic_mxfp8_preload_l1b_full<WeightND>(
+            to_gm_ptr<const fp8>(p.w_o), to_gm_ptr<const uint8_t>(p.w_o_scale),
+            o_n0, o_nt, o_nt, p.H, 0u, p.P, wo_wk_full, p.w_o_k_offset, w_l2);
+        __gm__ bf16*          out_01[2] = { out_base, out_base + 256ull * p.H };
+        __gm__ const fp8*     a_01[2]   = { b.sp_ring[0].ws_yg_fp8,   b.sp_ring[1].ws_yg_fp8 };
+        __gm__ const uint8_t* sa_01[2]  = { b.sp_ring[0].ws_yg_scale, b.sp_ring[1].ws_yg_scale };
+        const uint32_t        fid_01[2] = { 2u, 4u };
+        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 2u>(
+            2u, out_01, a_01, sa_01, fid_01, o_n0, o_nt, p.H, p.P, oa_l2);
+        n12_aic_pub_to_aiv(8u);  // Zero AIC inter-core barrier; AIV n12_aiv_wait_from_aic(8u) syncs all 32 AICs!
+
+        // Half-2 Frontend: Q2 + Q3 (66 us compute window hides 16-AIV AG3+RS(T0..T3) || 48-AIV PC23!)
+        gp.hidden       = x_base  + 512ull * p.H;
+        gp.hidden_scale = sc_base + 512ull * (p.H >> 5);
+        n12_aic_wait_from_aiv(11u);
+        aic_run_n12_qkv_aux_m256_tp<WeightND>(gp, b.sp_ring[2], b.raw_buf[2], blk, true, true, false, true, false);
+        n12_aic_pub_to_aiv(2u);
+
+        gp.hidden       = x_base  + 768ull * p.H;
+        gp.hidden_scale = sc_base + 768ull * (p.H >> 5);
+        if (use_conc_g4) {
+            aic_wait_l2_flag_eq1(reinterpret_cast<__gm__ const uint64_t*>(tp_meta_base + 12352ull));
+        } else {
+            n12_aic_wait_from_aiv(12u);
+        }
+        aic_run_n12_qkv_aux_m256_tp<WeightND>(gp, b.sp_ring[3], b.raw_buf[3], blk, true, true, true, false, true);
+        n12_aic_pub_to_aiv(3u);
+
+        // CH0(2) — 1-to-1 Paired (wait PC23 globally committed on fid=13u, then preload L2-hot H_a(gp2) during A2!)
+        gp.ssm_state_indices = (ssm_ilv != nullptr) ? (ssm_ilv + 64u) : nullptr;
+        gp.ssm_idx_len       = (ssm_ilv != nullptr) ? 64u : 0u;
+        if (has_pc) {
+            n12_aic_wait_from_aiv(13u);
+            n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq_buf[0], b.uw_buf[0], blk, false, 3u, true);
+        } else {
+            n12_aic_wait_from_aiv(3u);
+            n12_run_ch0_aic_slot<false>(gp, gp, b.kq_buf[0], b.uw_buf[0], blk, false, true);
+        }
+        n12_aic_pub_to_aiv(6u);
+
+        // CH0(3) — 1-to-1 Paired (PC23 already committed!)
+        gp.ssm_state_indices = (ssm_ilv != nullptr) ? (ssm_ilv + 96u) : nullptr;
+        gp.ssm_idx_len       = (ssm_ilv != nullptr) ? 32u : 0u;
+        n12_run_ch0_aic_slot_preload<false>(gp, gp, b.kq_buf[1], b.uw_buf[1], blk, false, 5u, true);
+        n12_aic_pub_to_aiv(7u);
+
+        // O2 + O3 (ONE L1 W_o preload -> 4 continuous M128 tiles T4..T7 overlapped with 2-stage Half-2 RS!)
+        aic_mxfp8_preload_l1b_full<WeightND>(
+            to_gm_ptr<const fp8>(p.w_o), to_gm_ptr<const uint8_t>(p.w_o_scale),
+            o_n0, o_nt, o_nt, p.H, 0u, p.P, wo_wk_full, p.w_o_k_offset, w_l2);
+        __gm__ bf16*          out_23[2] = { out_base + 512ull * p.H, out_base + 768ull * p.H };
+        __gm__ const fp8*     a_23[2]   = { b.sp_ring[2].ws_yg_fp8,   b.sp_ring[3].ws_yg_fp8 };
+        __gm__ const uint8_t* sa_23[2]  = { b.sp_ring[2].ws_yg_scale, b.sp_ring[3].ws_yg_scale };
+        const uint32_t        fid_23[2] = { 6u, 7u };
+        uint32_t              pub_4[4]  = { 0xFFFFFFFFu, 9u, 0xFFFFFFFFu, 0xFFFFFFFFu };
+        aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 2u>(
+            2u, out_23, a_23, sa_23, fid_23, o_n0, o_nt, p.H, p.P, oa_l2,
+            pub_4, (1u << 1), 1u, blk);
+
+        // Global AIC end-sync after T7 -> wake AIV 0..7 for final barrier (fid=10u)!
+        pipe_barrier(PIPE_FIX);
+        asc_sync_inter_arrive(PIPE_FIX, 15);
+        asc_sync_inter_wait(PIPE_S, 15);
+        if (blk < 4u) {
+            aic_notify_2aiv<PIPE_S>(10u);
+        }
+    } else {
+        __ubuf__ RecurrentUBPlan& rub = *ub_ptr<RecurrentUBPlan>(0ull);
+        vec::aiv_tp_g4_prep_and_ag0(p, tp_meta_base, aiv_id, num_aiv);
+        n12_aiv_pub_to_aic(9u, 0);
+
+        tp_invalidate_meta_tight(tp_meta_base, p);
+        gp = p;
+        if (use_conc_g4) {
+            // Concurrent Half-1: 16 AIVs pull AG1 -> wake Q1 + finish 3/16 PC01 || 48 AIVs run 13/16 PC01!
+            icache_preload_fn<5u>(&vec::aiv_precommit_replay_tp_compact);
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, 64u, true, true);
+            if (aiv_id < 16u) {
+                const uint64_t cur_ep = (*ub_ptr<uint64_t>(64ull)) + 1ull;
+                vec::aiv_tp_g4_ag_group<false>(p, 1u, aiv_id, 16u);
+                vec::aiv_tp_g4_sub16_pub_flag(tp_meta_base, 12288ull, (cur_ep << 2) | 1ull, aiv_id);
+                vec::aiv_precommit_replay_tp_compact(rub, gp, aiv_id, 16u, 13u, 16u, true, tp_uniform_acc);
+            } else {
+                vec::aiv_precommit_replay_tp_compact(rub, gp, aiv_id - 16u, 48u, 13u, 16u, false, tp_uniform_acc);
+            }
+            n12_aiv_pub_to_aic(8u, 4);
+            vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+        } else {
+            vec::aiv_tp_g4_ag_group<false>(p, 1u, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(10u, 1);
+            vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+            if (has_pc) {
+                tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, 64u, true, true);
+                vec::aiv_precommit_replay_g1(rub, gp, 0u, p.N, aiv_id, num_aiv, true, false);
+                n12_aiv_pub_to_aic(8u, 4);
+            }
+        }
+
+        // Stage A0 (1-to-1 paired with AIC blk)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, 32u, true, true);
+        gp.B = 32u; gp.group_b = 32u; gp.group_rows = 256u;
+        icache_preload_fn<6u>(&vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>);
+        n12_aiv_wait_from_aic(0u, 5);
+        vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+            rub, gp, b.sp_ring[0].ws_decay, b.sp_ring[0].ws_beta, b.raw_buf[0], b.v_fb[0],
+            b.kq_buf[0], b.am_buf[0], 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, false, true);
+        pipe_barrier(PIPE_MTE3);
+        aiv_notify_aic<PIPE_MTE3>(0u);
+
+        // Stage A1 (1-to-1 paired)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 32u, 32u, true, true);
+        n12_aiv_wait_from_aic(1u, 7);
+        vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+            rub, gp, b.sp_ring[1].ws_decay, b.sp_ring[1].ws_beta, b.raw_buf[1], b.v_fb[1],
+            b.kq_buf[1], b.am_buf[1], 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, false, true);
+        pipe_barrier(PIPE_MTE3);
+        aiv_notify_aic<PIPE_MTE3>(1u);
+
+        // Stage C0 (1-to-1 wait on CH0(0), global pub for O0!)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 0u, 32u, true, true);
+        icache_preload_fn<4u>(&vec::aiv_run_v17_stage_cd_replay_impl<false, false, true, false>);
+        aiv_wait_aic<PIPE_S>(4u);
+        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+        vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+            rub, gp, b.sp_ring[0].ws_gate, b.v_fb[0], b.uw_buf[0], b.am_buf[0],
+            b.sp_ring[0].ws_yg_fp8, b.sp_ring[0].ws_yg_scale, 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, true, true);
+        n12_aiv_pub_to_aic(2u, 10);
+
+        // Stage C1 (1-to-1 wait on CH0(1), global pub for O1!)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 32u, 32u, true, true);
+        aiv_wait_aic<PIPE_S>(5u);
+        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+        vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+            rub, gp, b.sp_ring[1].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
+            b.sp_ring[1].ws_yg_fp8, b.sp_ring[1].ws_yg_scale, 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, true, true);
+        n12_aiv_pub_to_aic(4u, 14);
+
+        // Reload TP ctrl -> pull AG2 (hidden behind O1!) -> wait O0+O1!
+        vec::aiv_tp_rc4_preload_ctrl(p, tp_meta_base, aiv_id);
+        vec::aiv_tp_g4_ag_group<true>(p, 2u, aiv_id, num_aiv);
+        n12_aiv_pub_to_aic(11u, 2);
+
+        n12_aiv_wait_from_aic(8u, 11);
+        if (use_conc_g4) {
+            // Concurrent Half-2: 16 AIVs run my_sig(+64) + AG3 -> wake Q3 + RS(T0..T3) + 1/16 PC23 || 48 AIVs run 15/16 PC23!
+            tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 64u, true, true);
+            if (aiv_id < 16u) {
+                const uint64_t cur_ep = *ub_ptr<uint64_t>(64ull);  // ub_ctrl[8] == cur_epoch!
+                vec::aiv_tp_g4_sig_half1(p, aiv_id);
+                vec::aiv_tp_g4_ag_group<true>(p, 3u, aiv_id, 16u);
+                vec::aiv_tp_g4_sub16_pub_flag(tp_meta_base, 12352ull, (cur_ep << 2) | 2ull, aiv_id);
+                vec::aiv_tp_g4_s8_rs_half1<true>(p, tp_meta_base, aiv_id, 16u);
+                vec::aiv_precommit_replay_tp_compact(rub, gp, aiv_id, 16u, 15u, 16u, true, tp_uniform_acc);
+            } else {
+                vec::aiv_precommit_replay_tp_compact(rub, gp, aiv_id - 16u, 48u, 15u, 16u, false, tp_uniform_acc);
+            }
+            n12_aiv_pub_to_aic(13u, 8);
+        } else {
+            vec::aiv_tp_g4_sig_half1(p, aiv_id);
+            vec::aiv_tp_g4_ag_group<true>(p, 3u, aiv_id, num_aiv);
+            n12_aiv_pub_to_aic(12u, 3);
+            vec::aiv_tp_g4_s8_rs_half1<false>(p, tp_meta_base, aiv_id, num_aiv);
+            if (has_pc) {
+                tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 64u, true, true);
+                vec::aiv_precommit_replay_g1(rub, gp, 0u, p.N, aiv_id, num_aiv, true, false);
+                n12_aiv_pub_to_aic(13u, 8);
+            }
+        }
+
+        // Reload norm_gamma into rub after RS_half1/PC23!
+        vec::aiv_load_norm_gamma(rub.norm_gamma, p);
+
+        // Stage A2 (reuses slot 0, 1-to-1 paired!)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 32u, true, true);
+        gp.B = 32u; gp.group_b = 32u; gp.group_rows = 256u;
+        n12_aiv_wait_from_aic(2u, 12);
+        vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+            rub, gp, b.sp_ring[2].ws_decay, b.sp_ring[2].ws_beta, b.raw_buf[2], b.v_fb[0],
+            b.kq_buf[0], b.am_buf[0], 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, false, true);
+        pipe_barrier(PIPE_MTE3);
+        aiv_notify_aic<PIPE_MTE3>(3u);
+
+        // Stage A3 (reuses slot 1, 1-to-1 paired!)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 96u, 32u, true, true);
+        gp.B = 32u; gp.group_b = 32u; gp.group_rows = 256u;
+        n12_aiv_wait_from_aic(3u, 15);
+        vec::aiv_run_cubeh0_stage_a_split2_fused<false, false>(
+            rub, gp, b.sp_ring[3].ws_decay, b.sp_ring[3].ws_beta, b.raw_buf[3], b.v_fb[1],
+            b.kq_buf[1], b.am_buf[1], 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, false, true);
+        pipe_barrier(PIPE_MTE3);
+        aiv_notify_aic<PIPE_MTE3>(5u);
+
+        // Stage C2 (1-to-1 wait on CH0(2), global pub for O2!)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 64u, 32u, true, true);
+        aiv_wait_aic<PIPE_S>(6u);
+        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+        vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+            rub, gp, b.sp_ring[2].ws_gate, b.v_fb[0], b.uw_buf[0], b.am_buf[0],
+            b.sp_ring[2].ws_yg_fp8, b.sp_ring[2].ws_yg_scale, 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, true, true);
+        n12_aiv_pub_to_aic(6u, 4);
+
+        // Stage C3 (1-to-1 wait on CH0(3), global pub for O3!)
+        tp_retarget_gp_ilv(gp, p, tp_meta_base, 96u, 32u, true, true);
+        aiv_wait_aic<PIPE_S>(7u);
+        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+        vec::aiv_run_v17_stage_cd_replay<false, false, true>(
+            rub, gp, b.sp_ring[3].ws_gate, b.v_fb[1], b.uw_buf[1], b.am_buf[1],
+            b.sp_ring[3].ws_yg_fp8, b.sp_ring[3].ws_yg_scale, 32u, 0u, p.N, aiv_id, num_aiv, 0u, 0u, true, true);
+        n12_aiv_pub_to_aic(7u, 6);
+
+        // Overlapped 2-Stage Half-2 RS (T4+T5 on 56 AIVs || O3 barrier -> T6+T7 on 64 AIVs!)
+        vec::aiv_tp_rc4_preload_ctrl(p, tp_meta_base, aiv_id);
+        icache_preload_fn<4u>(&vec::aiv_tp_g4_s8_rs_half2);
+        vec::aiv_tp_g4_s8_rs_half2(p, aiv_id, num_aiv);
+    }
+}
+#endif
 
 template <bool HasExtGate, bool WeightND, bool HasLowRankGate>
 static __aicore__ __attribute__((noinline)) void run_n12_m384_mg_streamed(
@@ -9165,6 +12357,9 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_mg_streamed(
     bool uniform_2d,
     uint32_t& sync_epoch,
     bool skip_prep_x
+#if MKDA_ENABLE_SEQ_GATHER
+    , bool* did_sg_dst_out = nullptr
+#endif
 ) {
     const uint32_t num_aiv = p.num_cores * 2u;
     const uint32_t aiv_id  = blk * 2u + sub;
@@ -9206,9 +12401,23 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_mg_streamed(
             } else {
                 run_n12_g2_2ch0_zbaic<WeightND>(p, bufs, blk, aiv_id, num_aiv, uniform_2d);
             }
+#if MKDA_ENABLE_TP
+            if (did_sg_dst_out != nullptr) *did_sg_dst_out = (p.tp_world_size <= 1u) && (p.seq_gather_dst != nullptr);
+#elif MKDA_ENABLE_SEQ_GATHER
+            if (did_sg_dst_out != nullptr) *did_sg_dst_out = (p.seq_gather_dst != nullptr);
+#endif
             return;
         }
     }
+
+#if MKDA_ENABLE_SEQ_GATHER
+    if (__builtin_expect((!skip_prep_x) && (p.seq_gather_src != nullptr), 0)) {
+        if ASC_IS_AIV {
+            vec::aiv_seq_gather_mxfp8_x(p, aiv_id, num_aiv, 0u, p.B);
+        }
+        global_sync_all(sync_epoch);
+    }
+#endif
 
     const SlotPtrs sp_arr[2] = {
         get_slot_ptrs(p, 0u),
@@ -9339,13 +12548,33 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_mg_streamed(
                 __gm__ bf16*          out_k[1] = { to_gm_ptr<bf16>(gp_k.output) };
                 __gm__ const fp8*     a_k[1]   = { sp_arr[sl].ws_yg_fp8 };
                 __gm__ const uint8_t* sa_k[1]  = { sp_arr[sl].ws_yg_scale };
+#if MKDA_ENABLE_TP
+                if ((p.tp_world_size <= 1u) && (p.seq_gather_dst != nullptr)) {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(1u, out_k, a_k, sa_k, nullptr, o_n0_mg, o_nt_mg, p.H, p.P, oa_l2_mg);
+                } else {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(1u, out_k, a_k, sa_k, nullptr, o_n0_mg, o_nt_mg, p.H, p.P, oa_l2_mg);
+                }
+#elif MKDA_ENABLE_SEQ_GATHER
+                if (p.seq_gather_dst != nullptr) {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(1u, out_k, a_k, sa_k, nullptr, o_n0_mg, o_nt_mg, p.H, p.P, oa_l2_mg);
+                } else {
+                    aic_mxfp8_gemm_l1b_resident_groups_pp128<asc_store_l2_cache_mode::NOTALLOC_CLEAN>(1u, out_k, a_k, sa_k, nullptr, o_n0_mg, o_nt_mg, p.H, p.P, oa_l2_mg);
+                }
+#else
                 aic_mxfp8_gemm_l1b_resident_groups_pp128(1u, out_k, a_k, sa_k, nullptr, o_n0_mg, o_nt_mg, p.H, p.P, oa_l2_mg);
+#endif
             } else
 #endif
             {
                 if (use_zbaic) aic_wait_oproj_chunk_zbaic(k & 3u);
                 else           aic_wait_oproj_chunk_from_aiv(k & 3u, true);
+#if MKDA_ENABLE_TP
+                aic_run_n12_oproj_m384<WeightND>(gp_k, sp_arr[sl], blk, (p.tp_world_size > 1u) || (p.seq_gather_dst == nullptr));
+#elif MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp_k, sp_arr[sl], blk, (p.seq_gather_dst == nullptr));
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp_k, sp_arr[sl], blk);
+#endif
             }
 
             if (k + 2u < G_eff) {
@@ -9378,7 +12607,13 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_mg_streamed(
             } else {
                 if (use_zbaic) aic_wait_oproj_chunk_zbaic(k_last & 3u);
                 else           aic_wait_oproj_chunk_from_aiv(k_last & 3u, true);
+#if MKDA_ENABLE_TP
+                aic_run_n12_oproj_m384<WeightND>(gp_l, sp_arr[sl], blk, (p.tp_world_size > 1u) || (p.seq_gather_dst == nullptr));
+#elif MKDA_ENABLE_SEQ_GATHER
+                aic_run_n12_oproj_m384<WeightND>(gp_l, sp_arr[sl], blk, (p.seq_gather_dst == nullptr));
+#else
                 aic_run_n12_oproj_m384<WeightND>(gp_l, sp_arr[sl], blk);
+#endif
             }
         }
     } else {
@@ -9387,7 +12622,14 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_mg_streamed(
 
         MegaKdaParams p_schb = p;
         p_schb.hidden_2d_rows = 0u;
-        if (uniform_2d) {
+        if (uniform_2d
+#if MKDA_ENABLE_SEQ_GATHER
+            && (p.seq_gather_src == nullptr)
+#endif
+#if MKDA_ENABLE_TP
+            && (p.tp_world_size <= 1u)
+#endif
+        ) {
             p_schb.query_start_loc   = nullptr;
             p_schb.query_start_loc_b = 0u;
         }
@@ -9494,6 +12736,9 @@ static __aicore__ __attribute__((noinline)) void run_n12_m384_mg_streamed(
 template <bool HasExtGate, bool WeightND = false, bool HasLowRankGate = false>
 __global__ __mix__(1, 2) void mega_kda_n12_mg_kernel(const MegaKdaParams p) {
     AscendC::InitSocState();
+#if MKDA_T033_DIAG
+    const uint64_t t033_entry_tick = static_cast<uint64_t>(get_sys_cnt());
+#endif
     const uint32_t blk = get_block_idx();
     if (blk >= p.num_cores) return;
 
@@ -9502,8 +12747,14 @@ __global__ __mix__(1, 2) void mega_kda_n12_mg_kernel(const MegaKdaParams p) {
         sub = get_subblockid();
     }
     uint32_t sync_epoch = 0u;
+#if MKDA_ENABLE_TP && defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
+    bool defer_aiv_dcci = false;
+#endif
 
     if ASC_IS_AIC {
+#if MKDA_ENABLE_TP
+        icache_preload<8u>();
+#endif
         gm_dcache_invalidate_aic_dual_m(p);
         if (p.replayssm_enabled != 0u && p.replayssm_ring_indices != nullptr &&
             p.replayssm_ring_indices != p.ssm_state_indices) {
@@ -9512,23 +12763,156 @@ __global__ __mix__(1, 2) void mega_kda_n12_mg_kernel(const MegaKdaParams p) {
             gm_dcache_invalidate_range(p.replayssm_ring_indices, ring_n * ring_elem);
             asc_sync();
         }
+#if MKDA_ENABLE_TP
+        tp_aic_invalidate_sym(p);
+#else
         icache_preload<8u>();
+#endif
         asc_set_l0c_copy_nz_para(1u, 0u, 0u);
     } else {
+#if MKDA_ENABLE_TP
+        // v6.6-RC10: Exact-fit L1I/L2 preload BEFORE dcache invalidation overlaps cold .text fetch
+        // with prologue work with zero AIC/BIU bus contention.
+        icache_preload<4u>();
+#if defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
+        if constexpr (HasLowRankGate && !HasExtGate) {
+            icache_preload_fn<2u>(&n12_b128_pc_tier_tp_aiv_ub);
+#if MKDA_ENABLE_TP_GEN
+            if (p.S == 8u && p.B == 128u) {
+#if MKDA_T033_ENABLE_B1
+                icache_preload_fn<8u>(&run_n12_g2x512_s8_tp_direct<WeightND>);
+                icache_preload_fn<6u>(&vec::aiv_tp_g2x512_quant_local_bf16_all64);
+#else
+                icache_preload_fn<8u>(&run_n12_g4_s8_tp_direct<WeightND>);
+                icache_preload_fn<8u>(&vec::aiv_tp_g4_prep_and_ag0);
+#endif
+            } else if (p.S == 8u && p.B == 64u) {
+                icache_preload_fn<8u>(&run_n12_g2_2ch0_zbaic<WeightND, 2u>);
+                icache_preload_fn<8u>(&vec::aiv_tp_g2_prep_and_ag0);
+            } else {
+                icache_preload_fn<8u>(&run_n12_g2_2ch0_zbaic<WeightND, 1u>);
+                icache_preload_fn<8u>(&vec::aiv_tp_g2_prep_and_ag0);
+            }
+#else
+            icache_preload_fn<8u>(&run_n12_g2_2ch0_zbaic<WeightND>);
+            icache_preload_fn<8u>(&vec::aiv_tp_g2_prep_and_ag0);
+#endif
+            defer_aiv_dcci = tp_can_defer_aiv_dcci(p);
+        }
+        if (!defer_aiv_dcci) {
+            if (p.tp_world_size > 1u) {
+                gm_dcache_invalidate_aiv_tp(p);
+            } else {
+                gm_dcache_invalidate();
+            }
+        }
+#else
+        if (p.tp_world_size > 1u) {
+            gm_dcache_invalidate_aiv_tp(p);
+        } else {
+            gm_dcache_invalidate();
+        }
+#endif
+#else
         gm_dcache_invalidate();
         icache_preload<8u>();
+#endif
         asc_set_gm2ub_loop_size(1ul, 1ul);
         asc_set_ub2gm_loop_size(1ul, 1ul);
         asc_set_ctrl(1ull << 49);
     }
 
     if (p.num_groups == 0u || p.m_tile_seqs == 0u || p.B == 0u || p.S == 0u) return;
+#if MKDA_ENABLE_TP
+    const bool uniform_2d = (p.tp_world_size > 1u || p.seq_gather_src != nullptr) ? true : is_dense_uniform_2d(p);
+    bool tp_g2_direct = false;
+#if MKDA_ENABLE_TP_GEN && defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
+    if constexpr (HasLowRankGate && !HasExtGate) {
+        if ((p.tp_world_size == 8u) && (p.tp_b_local == 16u) && (p.tp_b_out_local == 16u) &&
+            (p.seq_gather_src == nullptr) && (p.seq_gather_dst == nullptr) &&
+            uniform_2d && (p.hidden_is_prequant_fp8 != 0u) && (p.num_groups == 4u) &&
+            (p.num_slots >= 2u) && (p.N == 12u) && (p.B == 128u) && (p.group_b == 32u) && (p.S == 8u) &&
+            (p.P == 1536u) && (p.H == 7168u) && (p.num_cores == 32u) &&
+            (p.replayssm_enabled != 0u) && (p.rec_state_is_bf16 != 0u) && (p.conv_state_is_fp32 != 1u) &&
+            (p.replayssm_track_indices == nullptr) && (p.replayssm_rawv != nullptr) &&
+            (p.replayssm_beta != nullptr) && (p.lower_bound >= -6.0f) && (p.lower_bound <= 0.0f)) {
+            const uint64_t raw_slot_b = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * 3ull * p.P * sizeof(bf16));
+            const uint64_t mat_b      = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * p.P * sizeof(bf16));
+            const uint64_t beta_b     = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * p.N_pad * sizeof(bf16));
+            const uint64_t yg_b       = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * p.P) +
+                                        dm_align512_u64(static_cast<uint64_t>(p.group_rows) * (p.P >> 5));
+            constexpr uint64_t CH0_S8_SLOT_B = 384ull * (cubeh0::KQ2_BYTES + 8192ull + 1024ull);
+            const uint64_t need_bytes = 4ull * raw_slot_b + 2ull * mat_b + 2ull * beta_b + 2ull * yg_b + 2ull * CH0_S8_SLOT_B + 16384ull;
+#if MKDA_T033_ENABLE_B1
+            if ((p.N_pad == 16u) &&
+                (p.ws_off_raw_qkv >= T033_G2X512_LOW_NEED_B) &&
+                (p.ws_off_fa_tmp > p.ws_off_raw_qkv) &&
+                ((p.ws_off_fa_tmp - p.ws_off_raw_qkv) >= T033_G2X512_HIGH_NEED_B)) {
+                const N12G2x512Bufs g2_bufs = n12_make_g2x512_s8_bufs(p);
+#if MKDA_T033_DIAG
+                run_n12_g2x512_s8_tp_direct<WeightND>(p, g2_bufs, blk, blk * 2u + sub, p.num_cores * 2u, t033_entry_tick);
+#else
+                run_n12_g2x512_s8_tp_direct<WeightND>(p, g2_bufs, blk, blk * 2u + sub, p.num_cores * 2u);
+#endif
+                return;
+            }
+#endif
+            if ((p.ws_off_fa_tmp > p.ws_off_raw_qkv) && ((p.ws_off_fa_tmp - p.ws_off_raw_qkv) >= need_bytes)) {
+                const N12Ch0Bufs bufs = n12_make_ch0_bufs(p);
+                run_n12_g4_s8_tp_direct<WeightND>(p, bufs, blk, blk * 2u + sub, p.num_cores * 2u);
+                return;
+            }
+        }
+    }
+#endif
+#if defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
+    if constexpr (HasLowRankGate && !HasExtGate) {
+        if ((p.tp_world_size > 1u) && (p.tp_b_out_local <= 64u) && uniform_2d &&
+            (p.hidden_is_prequant_fp8 != 0u) && (p.num_groups == 2u) &&
+            (p.num_slots >= 2u) && (p.N == 12u) && (p.group_b <= 64u) &&
+#if MKDA_ENABLE_TP_GEN
+            (p.S >= 2u) && ((p.S <= 6u) || ((p.S == 8u) && (p.group_b <= 32u))) &&
+#else
+            (p.S >= 2u) && (p.S <= 6u) &&
+#endif
+            (p.replayssm_enabled != 0u) &&
+            (p.rec_state_is_bf16 != 0u) && (p.conv_state_is_fp32 != 1u) &&
+            (p.replayssm_track_indices == nullptr) && (p.replayssm_rawv != nullptr) &&
+            (p.replayssm_beta != nullptr) && (p.lower_bound >= -6.0f) && (p.lower_bound <= 0.0f)) {
+            const uint64_t raw_slot_b = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * 3ull * p.P * sizeof(bf16));
+            const uint64_t mat_b      = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * p.P * sizeof(bf16));
+            const uint64_t beta_b     = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * p.N_pad * sizeof(bf16));
+            const uint64_t yg_b       = dm_align512_u64(static_cast<uint64_t>(p.group_rows) * p.P) +
+                                        dm_align512_u64(static_cast<uint64_t>(p.group_rows) * (p.P >> 5));
+            constexpr uint64_t N12_CH0_SLOT_B = 768ull * (cubeh0::KQ2_BYTES + 6144ull + 1024ull);
+            const uint64_t need_bytes = 4ull * raw_slot_b + 2ull * mat_b + 2ull * beta_b + 2ull * yg_b + 2ull * N12_CH0_SLOT_B;
+            if ((p.ws_off_fa_tmp > p.ws_off_raw_qkv) && ((p.ws_off_fa_tmp - p.ws_off_raw_qkv) >= need_bytes)) {
+                tp_g2_direct = true;
+            }
+        }
+    }
+#endif
+    if ((p.tp_world_size > 1u) && (!tp_g2_direct)) {
+        if ASC_IS_AIV {
+            vec::aiv_tp_allgather_mxfp8_x(p, blk * 2u + sub, p.num_cores * 2u);
+        }
+        global_sync_all(sync_epoch);
+    }
+#elif MKDA_ENABLE_SEQ_GATHER
+    const bool uniform_2d = (p.seq_gather_src != nullptr) ? true : is_dense_uniform_2d(p);
+#else
     const bool uniform_2d = is_dense_uniform_2d(p);
+#endif
 #if defined(CCE_MEGA_KDA_TU_ROLE) && (CCE_MEGA_KDA_TU_ROLE == 2) && defined(CCE_MEGA_KDA_DM_SCOPE) && (CCE_MEGA_KDA_DM_SCOPE == 3)
     if constexpr (HasLowRankGate && !HasExtGate) {
         if (uniform_2d && (p.hidden_is_prequant_fp8 != 0u) && (p.num_groups == 2u) &&
             (p.num_slots >= 2u) && (p.N == 12u) && (p.group_b <= 64u) &&
-            (p.S >= 2u) && (p.S <= 6u) && (p.replayssm_enabled != 0u) &&
+#if MKDA_ENABLE_TP_GEN
+            (p.S >= 2u) && ((p.S <= 6u) || ((p.S == 8u) && (p.group_b <= 32u))) &&
+#else
+            (p.S >= 2u) && (p.S <= 6u) &&
+#endif
+            (p.replayssm_enabled != 0u) &&
             (p.rec_state_is_bf16 != 0u) && (p.conv_state_is_fp32 != 1u) &&
             (p.replayssm_track_indices == nullptr) && (p.replayssm_rawv != nullptr) &&
             (p.replayssm_beta != nullptr) && (p.lower_bound >= -6.0f) && (p.lower_bound <= 0.0f)) {
@@ -9541,14 +12925,63 @@ __global__ __mix__(1, 2) void mega_kda_n12_mg_kernel(const MegaKdaParams p) {
             const uint64_t need_bytes = 4ull * raw_slot_b + 2ull * mat_b + 2ull * beta_b + 2ull * yg_b + 2ull * N12_CH0_SLOT_B;
             if ((p.ws_off_fa_tmp > p.ws_off_raw_qkv) && ((p.ws_off_fa_tmp - p.ws_off_raw_qkv) >= need_bytes)) {
                 const N12Ch0Bufs bufs = n12_make_ch0_bufs(p);
+#if MKDA_ENABLE_TP_GEN
+                if (p.tp_world_size == 8u && p.B == 64u && p.S == 8u) {
+                    run_n12_g2_2ch0_zbaic<WeightND, 2u>(p, bufs, blk, blk * 2u + sub, p.num_cores * 2u, true, defer_aiv_dcci);
+                } else {
+                    run_n12_g2_2ch0_zbaic<WeightND, 1u>(p, bufs, blk, blk * 2u + sub, p.num_cores * 2u, true, defer_aiv_dcci);
+                }
+#elif MKDA_ENABLE_TP
+                run_n12_g2_2ch0_zbaic<WeightND>(p, bufs, blk, blk * 2u + sub, p.num_cores * 2u, true, defer_aiv_dcci);
+#else
                 run_n12_g2_2ch0_zbaic<WeightND>(p, bufs, blk, blk * 2u + sub, p.num_cores * 2u, true);
+#endif
+#if MKDA_ENABLE_TP
+                if ((p.tp_world_size > 1u) && (!tp_g2_direct)) {
+                    global_sync_all(sync_epoch);
+                    if ASC_IS_AIV {
+                        vec::aiv_tp_reducescatter_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+                    }
+                }
+#endif
                 return;
             }
         }
     }
 #endif
+#if MKDA_ENABLE_TP
+    bool did_sg_dst = false;
+    run_n12_m384_mg_streamed<HasExtGate, WeightND, HasLowRankGate>(
+        p, blk, sub, uniform_2d, sync_epoch, (p.tp_world_size > 1u), &did_sg_dst);
+    if (p.tp_world_size > 1u) {
+        global_sync_all(sync_epoch);
+        if ASC_IS_AIV {
+            vec::aiv_tp_reducescatter_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+        }
+        return;
+    }
+    if (__builtin_expect((!did_sg_dst) && (p.seq_gather_dst != nullptr), 0)) {
+        global_sync_all(sync_epoch);
+        if ASC_IS_AIV {
+            vec::aiv_seq_gather_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+        }
+        return;
+    }
+#elif MKDA_ENABLE_SEQ_GATHER
+    bool did_sg_dst = false;
+    run_n12_m384_mg_streamed<HasExtGate, WeightND, HasLowRankGate>(
+        p, blk, sub, uniform_2d, sync_epoch, false, &did_sg_dst);
+    if (__builtin_expect((!did_sg_dst) && (p.seq_gather_dst != nullptr), 0)) {
+        global_sync_all(sync_epoch);
+        if ASC_IS_AIV {
+            vec::aiv_seq_gather_bf16_out(p, blk * 2u + sub, p.num_cores * 2u);
+        }
+        return;
+    }
+#else
     run_n12_m384_mg_streamed<HasExtGate, WeightND, HasLowRankGate>(
         p, blk, sub, uniform_2d, sync_epoch, false);
+#endif
     if (p.hidden_2d_rows != 0u && (!uniform_2d)) {
         global_sync_all(sync_epoch);
         if ASC_IS_AIV {

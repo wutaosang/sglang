@@ -196,4 +196,50 @@ SGLANG_HOST_IP=127.0.0.1 python -m pytest -q "$u/disaggregation" "$u/spec/test_n
 - [ ] 单机先运行 `torchrun --standalone --nproc-per-node=8 test/manual/test_glm_kda_collectives.py --device npu`。检查 HCCL 集合通信与图回放在有请求、全空、重新有请求之间切换，确认所有 rank 退役并复用槽位。
 - [ ] 用相同权重和固定输入，比较原 DP64、TP8 eager 与 TP8 Graph 的逐层输出、接受长度、最终 token 和分片拼接后的状态。覆盖 T=2、3、4、6、8、9、17，P=255、256、257，短接受、全接受和同桶换行。验证单链 Triton、NPU 验证、SFA 与 CCE 算子的实际宽度范围。
 - [ ] 两套 64 卡实例做真实 Mooncake 直写。逐层比对 8 个目的槽、主草稿 CSA 页和环，检查没有 D 端整头暂存。注入单路延迟、失败、取消、进程重启和 room 复用，核对端到端可见性和失败隔离。
-- [ ] 关闭假路由，测均匀和偏斜流量的 TTFT、TPOT、P99、吞吐、峰值 HBM、图命中率、AG/RS 和传输耗时。分别记录原路径、CCE 快路径和通用递推，评估全局补齐、退役栅栏及宽 T 的成本。
+- [ ] 关闭假路由，测均匀和偏斜流量的 TTFT、TPOT、P99、吞吐、峰值 HBM、图命中率、AG/RS 和传输耗时。分别记录原路径、CCE 快路径和通用递推，评估全局补齐、退役栅栏及宽 T 的成本。## 2026-12-21 MegaKDA-CCE v6.6-RC13-S4D 落树与 Mode B 对接（分支 `feat/glm5x-finally-kda-tp-fusion` → `glm5.x-finally`）
+
+基线 `glm5.x-finally@4ecadc3591`。树内 vendor 的 MegaKDA 算子（`ops/mega-kda/`，#30 引入）停在 **v6.5-RC4**：没有 `seq_gather_*` / `tp_*` 尾部，也没有 `kda_tp_*` op；而 #36 的 Mode B（`megakda_tp.py`）已经直接通过 `torch.ops.cce.kda_tp_*` / `mega_recurrent_kda(tp_*)` 驱动 v6.6 算子。本 MR（单提交）把 vendor 源更新到 **v6.6-RC13-S4D**（`d8a736e9`，integration candidate，`libmega_kda_cce.so` SHA256 `47d6dd3b…a35a4`），并补齐 RC11 起要求、RC13-S4D 沿用的 SGLang 侧跨 rank 守卫。两部分：
+
+### 1. `ops/mega-kda`：vendor 树 v6.5-RC4 → v6.6-RC13-S4D
+
+沿用 #30 的取舍（不含预编译 `.so`、dashboard、根目录 `tests/`/`examples` 副本、benchmark 数据文件；只收 `.py`）。53 个文件全部与发布包逐字节一致。
+
+| 区域 | v6.5-RC4 → v6.6-RC13-S4D 的内容 |
+| --- | --- |
+| `torch_adapter.cpp` | `mx_quant_scale_alg` 之后新增可选尾部：`seq_gather_src/dst`、`seq_pad_mask`、`seq_out_zero_mask`、`out`（RC5）；`tp_peer_sym_ptrs`、`tp_rank`、`tp_world_size`、`tp_epoch`（v6.6 RC2）供单核 KDA-TP。新 op：`kda_tp_{alloc_sym,write_sym_header,free_sym,enable_peer_access,can_access_peer,ipc_export_key,ipc_set_import_pids,ipc_import_key,ipc_close}`，RC11 起再加 `kda_tp_get_effective_cores` / `kda_tp_query_dispatch_signature`；RC13-S4D 在 dispatch 里接入 `n12_tp_gen` 专用 TU（`S=4@B128`、`S=8@B64/B128` TP 快路径） |
+| 内核头 | `mega_kda_kernel.h`、`mega_kda_vec.h`、`cubeh0/cube/sync/hw_guards/params`：RC5–RC11（KDA-TP、ReplaySSM、RC9 BF16 输入核内局部 MXFP8 量化 `tp_g2_quant_bf16_local_pp`、RC11 Tier-1 栈）+ RC12/RC13-S4D "KDA-TP 5×3 泛化"（`CCE_MEGA_KDA_TP_GEN` 独立 32-TU 布局、M1 B128-S4 `tp_g2_direct`、M2a 内联 BF16 Replay `acc<=8`、M2b B64/B128-S8 CubeH0）；`MAX_S` 保持 16 |
+| Python | `mega_kda_cce.py` 新增 `KdaTpCommContext` / `create_kda_tp_comm` / `mega_kda_tp`、8 rank `effective_cores` 同构校验、`check_dispatch_consensus`（RC11 → RC13-S4D 无变化）；`mega_recurrent_kda.py` 跟随 schema |
+| 测试 / 示例 / 文档 | 新增 `verify_kda_tp_fusion.py`、`verify_v66_rc2_8card.py`、`fast7.py`、`golden_t013.py`、`example_kda_tp_v66_rc13_s4d.py`；RC5–RC13-S4D release notes、`SGLANG_REPLAYSSM_INTEGRATION.md`（与 RC11 相同）、接口 spec；包已不再携带 `bench_standard.py` 与 `V62_HARDWARE_BUGS_AND_LESSONS.md`，随之删除 |
+
+RC11 → RC13-S4D 的增量：schema / op 集合 / 两个 Python wrapper / `SGLANG_REPLAYSSM_INTEGRATION.md` **完全相同**；变化在内核头（`kernel.h` 1678 行、`vec.h` 3872 行、`cube.h`/`hw_guards.h` 等）、`torch_adapter.cpp` 29 行（dispatch 快路径判定）、示例改名为 `rc13_s4d`、README/RELEASE_NOTES/MANIFEST。二进制仍从发布 drop 安装（`install_into_sglang.sh` / `SGL_MEGA_KDA_CCE_SO`），不入库；RC13-S4D 预编译包目标 **CANN 9.3.0-beta.1 + torch/torch_npu 2.13**。
+
+### 2. SGLang 侧：Mode B 对 RC13-S4D（叠在 #36 之上）
+
+canonical 调用面与 #36 一致：Rank 序 `slots / history / pending`（空洞 `-1`、`pad_slot_id=-1`）、`query_start_loc=None`、`seq_len=T`、`comm=`；RC9 起 kernel 在 AllGather 之前用全部 64 AIV 把本卡 BF16 就地量化成 MXFP8，RC11+ 把"BF16 进核、`hidden_states_scale=None`"定为 SGLang 生产主路径，因此 #36 的 BF16 输入无需改动，也不做主机侧 pre-quant。补的是：
+
+- `_KdaTpComm` 在 arena 分配阶段读取本卡 `kda_tp_get_effective_cores`，随 `(device, pid)` 聚合，各 rank 有效 AI Core 配额不一致时在导出任何 IPC key 之前抛错（镜像 RC11+ `KdaTpCommContext.__init__`）。
+- 新增 `_KdaTpComm.check_dispatch_consensus(b_local, seq_len, num_heads, weight_nd, has_replayssm, rec_state_is_bf16)`：调 `kda_tp_query_dispatch_signature`（Mode B 标志：`has_seq_gather=False, is_mxfp8=True, gate_rank=128`），在 KDA CPU group 上比对 10 元 dispatch 签名，分歧直接抛错并打印各 rank 字段，替代设备侧 HCCS 信号死等。
+- `AscendKDAAttnBackend.check_kda_tp_dispatch(bucket)` 用首个 KDA 层真实权重格式（ND/NZ）与真实状态池 dtype 填标志；`DecodeCudaGraphRunner._capture_one_stream` 捕获每个 bucket 前调用一次——捕获循环各 rank 顺序相同，集合安全；非 fused bucket、draft worker、路径关闭时为空操作。RC13-S4D 新增的 `S=4/S=8` dispatch 快路径自动落在这一检查里。
+- `run_megakda_tp` 改为 canonical 的 `out=`：`KdaTPBatch.out_local` 为 bucket 私有 buffer，首次启动分配后所有层、所有回放复用，并校验 `Tensor(g!)` 返回同一性。
+- `_preflight` 要求 RC11 起的两个 op 存在（更早的 `.so` 在任何 rank 分配 IPC 内存前被拒绝），打印加载的 `.so` 路径与 SHA256（匹配 RC13-S4D 时标注）；并按 MANIFEST 的 `s8_calling_contract` 增加 **T=8 时 ReplaySSM ring 长度必须为 8 或 16** 的检查（默认 `--linear-replayssm-cache-len 16` 满足；`conv_state.size(1) == T+2` 已由 `prepare_kda_tp_modules` 保证）。
+
+### 验证
+
+**算子设备侧**。RC13-S4D 是 integration candidate（`status: integration_candidate_full_regression_pending`），包内给出的数据：
+
+| 项 | 结果 |
+| --- | --- |
+| S=8 TP8 专用路径独立 FP32 参考 | **144/144** |
+| DET-20x 确定性 | **2/2** |
+| 冷缓存 ABBA vs S4B | **20/20 全胜** |
+| 完整 release 回归 | 包内标注 pending |
+
+RC13-S4D 声明继承 RC5–RC11 Pure Tier-1 栈与修复、对 RC2–RC11 **0 ABI 破坏**；所继承的 RC11 基线在包内有完整 Gate 数据（Gate-1 30/30 TU 0 spill；Gate-2A 160/160 + 96/96 bit-exact；Gate-2B `verify_tp8_fp32.py` 36/36，`holes=0.0`、`det=0.0e+00`；Gate-2C 12/12 `0.0e+00`；Gate-3 10/10 ABBA），覆盖的正是这条调用面（Rank 序 `-1` 空洞、`pad_slot_id=-1`、`query_start_loc=None`、`seq_len=T`、`out=`、`comm=`、BF16 输入）。
+
+**SGLang 侧接线**（桩 torch）：配额不一致时在导出 key 前中止并释放 arena、同构时记录 `effective_cores`；dispatch 签名一致通过、某 rank 分歧时抛错并带字段；`run_megakda_tp` 传 `out=`、跨层复用同一 buffer、算子不返回该 buffer 时拒绝；`_preflight` 对缺 op 的库报错。vendor 树 27 个 Python 文件语法解析通过，53 个文件与包逐字节一致。
+
+### 部署确认
+
+- [ ] 日志出现 `MegaKDA Mode B library … sha256=47d6dd3b… (matches v6.6-RC13-S4D)` 与 `MegaKDA Mode B ranks=… T=… effective_cores=N`。
+- [ ] 捕获阶段无 `dispatch signature mismatch`（各 rank 流核数 / `MEGAKDA_*` 已对齐时不会触发）。
+- [ ] T=8（MTP7）时 `--linear-replayssm-cache-len` 为 8 或 16。

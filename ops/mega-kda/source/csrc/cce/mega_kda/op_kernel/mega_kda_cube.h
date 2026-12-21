@@ -3772,6 +3772,11 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_to_
 //   - Double-buffers SA[2] (12 KB) + A[2] (128 KB) alongside full L1-resident W_o (346.5 KB) = 486.5 KB <= 512 KB!
 //   - Zero PIPE_MTE2/MTE1/M drain between M=128 tiles AND across consecutive groups (O0->O1 on B=128, O1->O2->O3 on B=256)!
 //   - Issues group-boundary wait_fids[nxt_g] AFTER launching ki=2 MMAD+FixPipe so O_{g-1} compute is NEVER stalled!
+#if MKDA_ENABLE_TP_GEN
+template <asc_store_l2_cache_mode OutL2 = asc_store_l2_cache_mode::NOTALLOC_CLEAN, uint32_t TilesPerGroup = 3u, bool SubGrpO8 = false>
+#elif MKDA_ENABLE_SEQ_GATHER
+template <asc_store_l2_cache_mode OutL2 = asc_store_l2_cache_mode::NOTALLOC_CLEAN>
+#endif
 static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_groups_pp128(
     uint32_t num_groups,
     __gm__ bf16* const* out_g,
@@ -3783,6 +3788,18 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_gro
     uint32_t H_out,
     uint32_t k_len,
     asc_load_l2_cache_mode a_l2_mode
+#if MKDA_ENABLE_TP
+    , const uint32_t* pub_fids = nullptr
+    , uint32_t tile_pub_mask = 0u
+    , uint32_t mid_sync_tile = 0xFFFFFFFFu
+    , uint32_t aic_blk = 0u
+#if MKDA_T033_DIAG
+    , __gm__ uint64_t* diag_tile_ts = nullptr
+#endif
+#if MKDA_ENABLE_TP_GEN
+    , uint32_t global_sync_mask = 0u
+#endif
+#endif
 ) {
     if ASC_IS_AIC {
     if (num_groups == 0u) return;
@@ -3790,7 +3807,11 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_gro
     constexpr uint32_t KC     = 512u;
     MKDA_ASSERT_VALID_ND_KC(KC);
     const uint32_t k_iters    = k_len >> 9;   // 3 for P=1536
+#if MKDA_ENABLE_TP_GEN
+    const uint32_t num_tiles  = num_groups * TilesPerGroup;
+#else
     const uint32_t num_tiles  = num_groups * 3u;
+#endif
     const uint32_t total_gi   = num_tiles * k_iters;
     const uint64_t b_bytes    = ((static_cast<uint64_t>(k_len) * static_cast<uint64_t>(o_nt) + 511ull) & ~511ull);
     const uint64_t sb_bytes   = ((static_cast<uint64_t>(o_nt) * static_cast<uint64_t>(k_len >> 5) + 511ull) & ~511ull);
@@ -3827,6 +3848,9 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_gro
     uint32_t lt = 0u;
     uint32_t ti = 0u;
     uint32_t ki = 0u;
+#if MKDA_ENABLE_TP_GEN
+    int64_t mid_inter_id = 14;
+#endif
 
     for (uint32_t gi = 0u; gi < total_gi; ++gi) {
         const uint32_t cur_a  = gi & 1u;
@@ -3834,7 +3858,11 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_gro
         const uint32_t cur_sa = ti & 1u;
         const bool has_next   = (gi + 1u < total_gi);
         const bool tile_end   = (ki + 1u == k_iters);
+#if MKDA_ENABLE_TP_GEN
+        const bool grp_cross  = has_next && tile_end && (lt == (TilesPerGroup - 1u));
+#else
         const bool grp_cross  = has_next && tile_end && (lt == 2u);
+#endif
 
         if (has_next && !grp_cross) {
             const uint32_t nxt_ki = tile_end ? 0u : (ki + 1u);
@@ -3914,20 +3942,104 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_gro
                 out_g[g_idx] + static_cast<uint64_t>(lt) * static_cast<uint64_t>(M_TILE) * static_cast<uint64_t>(H_out) + o_n0,
                 l0c_dst, static_cast<uint16_t>(o_nt), M_TILE,
                 H_out, M_TILE,
+#if MKDA_ENABLE_SEQ_GATHER
+                OutL2,
+#else
                 asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+#endif
                 asc_unit_flag_mode::DISABLE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE,
                 false, true, false, false);
             pipe_arrive<PIPE_FIX, PIPE_M>(l0c_slot);
             if (l0c_slot == 0u) l0c_busy0 = true; else l0c_busy1 = true;
 
+#if MKDA_ENABLE_TP
+            if (tile_pub_mask != 0u) {
+                if (((tile_pub_mask >> ti) & 1u) != 0u && pub_fids != nullptr && pub_fids[ti] != 0xFFFFFFFFu) {
+#if MKDA_ENABLE_TP_GEN
+                    if (ti == mid_sync_tile || ((global_sync_mask >> ti) & 1u) != 0u) {
+                        const int64_t use_inter = (global_sync_mask != 0u) ? mid_inter_id : 14;
+                        if (global_sync_mask != 0u) {
+                            mid_inter_id = (mid_inter_id == 14) ? 13 : 14;
+                        }
+                        pipe_barrier(PIPE_FIX);
+                        asc_sync_inter_arrive(PIPE_FIX, use_inter);
+                        asc_sync_inter_wait(PIPE_S, use_inter);
+                        if constexpr (SubGrpO8) {
+                            if (ti == 1u) {
+                                if (aic_blk >= 24u && aic_blk < 28u) {
+                                    aic_notify_2aiv<PIPE_S>(pub_fids[ti]);
+                                }
+                            } else if (ti == 3u) {
+                                if (aic_blk >= 28u) {
+                                    aic_notify_2aiv<PIPE_S>(pub_fids[ti]);
+                                }
+                            } else if (aic_blk < 4u) {
+                                aic_notify_2aiv<PIPE_S>(pub_fids[ti]);
+                            }
+                        } else if (aic_blk < 4u) {
+                            aic_notify_2aiv<PIPE_S>(pub_fids[ti]);
+                        }
+                    } else
+#else
+                    if (ti == mid_sync_tile) {
+                        pipe_barrier(PIPE_FIX);
+                        asc_sync_inter_arrive(PIPE_FIX, 14);
+                        asc_sync_inter_wait(PIPE_S, 14);
+                        if (aic_blk < 4u) {
+                            aic_notify_2aiv<PIPE_S>(pub_fids[ti]);
+                        }
+                    } else
+#endif
+                    {
+                        aic_notify_2aiv<PIPE_FIX>(pub_fids[ti]);
+                    }
+                }
+            } else if (grp_cross && pub_fids != nullptr && pub_fids[g_idx] != 0xFFFFFFFFu) {
+                // Signal AIV that group g_idx's 3 FIXPIPE stores are complete (ordered on PIPE_FIX, 0 AIC stall!)
+                // Issued BEFORE waiting on wait_fids[nxt_g] to guarantee zero circular dependency with AIV!
+                aic_notify_2aiv<PIPE_FIX>(pub_fids[g_idx]);
+            }
+#if MKDA_T033_DIAG
+            if (diag_tile_ts != nullptr) {
+                diag_tile_ts[ti] = static_cast<uint64_t>(get_sys_cnt());
+            }
+#endif
+#endif
             if (grp_cross) {
                 const uint32_t nxt_g  = g_idx + 1u;
                 const uint32_t nxt_ti = ti + 1u;
                 const uint32_t nxt_sa = nxt_ti & 1u;
                 pipe_wait<PIPE_MTE1, PIPE_MTE2>(nxt_a);
                 pipe_wait<PIPE_MTE1, PIPE_MTE2>(2u + nxt_sa);
-                aic_wait_2aiv<PIPE_S>(wait_fids[nxt_g]);
-                pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+#if MKDA_ENABLE_TP_GEN
+                if constexpr (SubGrpO8) {
+                    const uint32_t wf = wait_fids[nxt_g];
+                    if (wf == 3u) {
+                        if (aic_blk < 16u) {
+                            aic_wait_2aiv<PIPE_S>(3u);
+                        }
+                        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                        asc_sync_inter_arrive(PIPE_MTE2, 12);
+                        asc_sync_inter_wait(PIPE_S, 12);
+                        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                    } else if (wf == 12u) {
+                        if (aic_blk >= 16u && aic_blk < 24u) {
+                            aic_wait_2aiv<PIPE_S>(12u);
+                        }
+                        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                        asc_sync_inter_arrive(PIPE_MTE2, 10);
+                        asc_sync_inter_wait(PIPE_S, 10);
+                        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                    } else if (wf != 0xFFFFFFFFu) {
+                        aic_wait_2aiv<PIPE_S>(wf);
+                        pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                    }
+                } else
+#endif
+                {
+                    aic_wait_2aiv<PIPE_S>(wait_fids[nxt_g]);
+                    pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                }
                 __cbuf__ e8m0* sa_nxt = (nxt_sa == 0u) ? sa0 : sa1;
                 __cbuf__ fp8*  a_nxt  = (nxt_a == 0u)  ? a0  : a1;
                 aic_mxfp8_load_scale_dn2nz(sa_nxt, sa_g[nxt_g], 0u, M_TILE, 0u, k_len, k_len, a_l2_mode);
@@ -3951,6 +4063,11 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_l1b_resident_gro
     if (l0c_busy0) pipe_wait<PIPE_FIX, PIPE_M>(0u);
     if (l0c_busy1) pipe_wait<PIPE_FIX, PIPE_M>(1u);
     pipe_barrier(PIPE_FIX);
+#if MKDA_ENABLE_TP
+    if (tile_pub_mask == 0u && pub_fids != nullptr && pub_fids[num_groups - 1u] != 0xFFFFFFFFu) {
+        aic_notify_2aiv<PIPE_FIX>(pub_fids[num_groups - 1u]);
+    }
+#endif
     }
 }
 #endif  // CCE_MEGA_KDA_TU_ROLE == 2
@@ -4559,6 +4676,11 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_dual_m192_asym51
     asc_load_l2_cache_mode w_l2_mode,
     bool wait_l0c_free = false,
     uint32_t l0c_ev = 0u
+#if MKDA_ENABLE_TP
+    , bool w0_sb_preloaded = false
+    , uint32_t k_wait_iter = 0u
+    , uint32_t k_wait_fid = 7u
+#endif
 ) {
     if ASC_IS_AIC {
     MKDA_ASSERT_VALID_ND_KC(512u);
@@ -4580,10 +4702,21 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_dual_m192_asym51
     __cbuf__ e8m0* sb_l1 = l1_ptr<e8m0>(2ull * b512 + 2ull * a256);
     __cbuf__ e8m0* sa_l1 = l1_ptr<e8m0>(2ull * b512 + 2ull * a256 + sb_bytes);
 
+#if MKDA_ENABLE_TP
+    if (w0_sb_preloaded) {
+        pipe_barrier(PIPE_MTE2);
+    } else {
+        aic_mxfp8_load_w_data_only<WeightND, true>(
+            b0_l1, w_gm, n0, n_tile, n_tile, n_pad_total, k_start, 512u, k_full, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz(
+            sb_l1, sw_gm, n0, n_tile, k_start, k_len, k_full, w_l2_mode);
+    }
+#else
     aic_mxfp8_load_w_data_only<WeightND, true>(
         b0_l1, w_gm, n0, n_tile, n_tile, n_pad_total, k_start, 512u, k_full, w_l2_mode);
     aic_mxfp8_load_scale_dn2nz(
         sb_l1, sw_gm, n0, n_tile, k_start, k_len, k_full, w_l2_mode);
+#endif
     aic_mxfp8_load_scale_dn2nz(
         sa_l1, sa_gm_row_base, 0u, m_tot, k_start, k_len, k_full, a_l2_mode);
     pipe_arrive<PIPE_MTE2, PIPE_MTE1>(0u);
@@ -4642,6 +4775,12 @@ static __aicore__ __attribute__((noinline)) void aic_mxfp8_gemm_dual_m192_asym51
                 4u, 4u, static_cast<uint16_t>(p0_base + 2u), full_k_pairs);
         }
         if (ki + 1u < k_iters) {
+#if MKDA_ENABLE_TP
+            if (k_wait_iter != 0u && (ki + 1u == k_wait_iter)) {
+                aic_wait_2aiv<PIPE_S>(k_wait_fid);
+                pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+            }
+#endif
             pipe_sync<PIPE_MTE1, PIPE_MTE2>(2u);
             aic_mxfp8_load_a_data_only<WeightND, false>(
                 a0_l1, a_gm_row_base, m_tot, m_tot, k_off + 512u, 256u, k_full, a_l2_mode);
@@ -5994,6 +6133,30 @@ __aicore__ inline void aic_run_fused_aux_tile_mxfp8(
 //   - L0C: Fa [0..64K) + Ga [64K..128K) + Beta [128K..136K) = 136 KB <= 256 KB!
 //   - L1-resident Fa [352..384K) & Ga [384..416K) feed Fb & Gb directly via 6-slot unit_flag ring (0 GM roundtrip!)
 // =============================================================================
+static __aicore__ inline void aic_mxfp8_load_scale_dn2nz_nopara(
+    __cbuf__ e8m0* s_dst,
+    __gm__ const uint8_t* s_gm,
+    uint32_t row0,
+    uint32_t row_valid,
+    uint32_t k_off,
+    uint32_t kc,
+    uint32_t k_full,
+    asc_load_l2_cache_mode l2_mode
+) {
+    const uint32_t k_scale_full = k_full >> 5;
+    const uint16_t k_pairs = static_cast<uint16_t>(kc >> 6);
+    asc_copy_gm2l1_dn2nz(
+        reinterpret_cast<__cbuf__ uint16_t*>(s_dst),
+        reinterpret_cast<__gm__ uint16_t*>(const_cast<__gm__ uint8_t*>(
+            s_gm + static_cast<uint64_t>(row0) * k_scale_full + (k_off >> 5))),
+        static_cast<uint64_t>(k_scale_full),
+        l2_mode,
+        k_pairs,
+        row_valid,
+        0ull,
+        false);
+}
+
 template <bool WeightND>
 static __aicore__ __attribute__((noinline)) void aic_run_triple_aux_m128_mxfp8(
     const MegaKdaParams& p,
@@ -6004,8 +6167,18 @@ static __aicore__ __attribute__((noinline)) void aic_run_triple_aux_m128_mxfp8(
     __gm__ bf16* ws_gate_row_base,
     asc_load_l2_cache_mode a_l2_mode,
     asc_load_l2_cache_mode w_l2_mode
+#if MKDA_ENABLE_TP
+    , bool aux_prewarmed = false
+    , uint32_t k_wait_iter = 0u
+    , uint32_t k_wait_fid = 7u
+#endif
 ) {
     if ASC_IS_AIC {
+#if MKDA_ENABLE_TP
+    if (aux_prewarmed) {
+        pipe_barrier(PIPE_MTE2);
+    }
+#endif
     constexpr uint32_t M_TILE = 128u;
     constexpr uint32_t KC     = 512u;
     MKDA_ASSERT_VALID_ND_KC(KC);
@@ -6049,14 +6222,29 @@ static __aicore__ __attribute__((noinline)) void aic_run_triple_aux_m128_mxfp8(
     __cbuf__ e8m0* swb  = l1_ptr<e8m0>(sc_base + sa_bytes + 2ull * sw128_bytes);
 
     // Prologue: full-K scales + ki=0 (W_fa, W_ga, W_beta, A)
-    aic_mxfp8_load_w_data_only<WeightND, true>(wfa0, w_fa_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, 0u, KC, p.H, w_l2_mode);
-    aic_mxfp8_load_w_data_only<WeightND, true>(wga0, w_ga_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, 0u, KC, p.H, w_l2_mode);
-    aic_mxfp8_load_w_data_only<WeightND, true>(wb0,  w_beta_gm, p.w_beta_head_offset, p.N, p.N_pad, p.w_beta_n_pad_total, 0u, KC, p.H, w_l2_mode);
-    aic_mxfp8_load_scale_dn2nz(swfa, sw_fa_gm, 0u, HEAD_DIM, 0u, p.H, p.H, w_l2_mode);
-    aic_mxfp8_load_scale_dn2nz(swga, sw_ga_gm, 0u, HEAD_DIM, 0u, p.H, p.H, w_l2_mode);
-    aic_mxfp8_load_scale_dn2nz(swb,  sw_b_gm,  p.w_beta_head_offset, p.N, 0u, p.H, p.H, w_l2_mode);
-    aic_mxfp8_load_scale_dn2nz(sa0,  x_sc_row_base, 0u, M_TILE, 0u, p.H, p.H, a_l2_mode);
-    aic_mxfp8_load_a_data_only<true, false>(a0, x_fp8_row_base, M_TILE, M_TILE, 0u, KC, p.H, a_l2_mode);
+    if constexpr (WeightND) {
+        static_assert(M_TILE == HEAD_DIM, "ND Aux SPR coalescing assumes M_TILE == HEAD_DIM");
+        // Group all 4 full-K scale DN2NZ loads (shared full_k_pairs -> 1 MOV_SPR_XN instead of 4),
+        // then all 3 x 128-row ND2NZ loads (wfa0, wga0, a0 -> 1 MOV_SPR_XN instead of 3),
+        // and finish on wb0 (p.N_pad -> 1 MOV_SPR_XN) so even ki=0 starts with MTE2_NZ_PARA == p.N_pad.
+        aic_mxfp8_load_scale_dn2nz(swfa, sw_fa_gm, 0u, HEAD_DIM, 0u, p.H, p.H, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz_nopara(swga, sw_ga_gm, 0u, HEAD_DIM, 0u, p.H, p.H, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz_nopara(swb,  sw_b_gm,  p.w_beta_head_offset, p.N, 0u, p.H, p.H, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz_nopara(sa0,  x_sc_row_base, 0u, M_TILE, 0u, p.H, p.H, a_l2_mode);
+        aic_mxfp8_load_w_data_only<true, true>(wfa0, w_fa_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, 0u, KC, p.H, w_l2_mode);
+        aic_mxfp8_load_w_data_only<true, false>(wga0, w_ga_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, 0u, KC, p.H, w_l2_mode);
+        aic_mxfp8_load_a_data_only<false, false>(a0, x_fp8_row_base, M_TILE, M_TILE, 0u, KC, p.H, a_l2_mode);
+        aic_mxfp8_load_w_data_only<true, true>(wb0,  w_beta_gm, p.w_beta_head_offset, p.N, p.N_pad, p.w_beta_n_pad_total, 0u, KC, p.H, w_l2_mode);
+    } else {
+        aic_mxfp8_load_w_data_only<WeightND, true>(wfa0, w_fa_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, 0u, KC, p.H, w_l2_mode);
+        aic_mxfp8_load_w_data_only<WeightND, true>(wga0, w_ga_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, 0u, KC, p.H, w_l2_mode);
+        aic_mxfp8_load_w_data_only<WeightND, true>(wb0,  w_beta_gm, p.w_beta_head_offset, p.N, p.N_pad, p.w_beta_n_pad_total, 0u, KC, p.H, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz(swfa, sw_fa_gm, 0u, HEAD_DIM, 0u, p.H, p.H, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz(swga, sw_ga_gm, 0u, HEAD_DIM, 0u, p.H, p.H, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz(swb,  sw_b_gm,  p.w_beta_head_offset, p.N, 0u, p.H, p.H, w_l2_mode);
+        aic_mxfp8_load_scale_dn2nz(sa0,  x_sc_row_base, 0u, M_TILE, 0u, p.H, p.H, a_l2_mode);
+        aic_mxfp8_load_a_data_only<true, false>(a0, x_fp8_row_base, M_TILE, M_TILE, 0u, KC, p.H, a_l2_mode);
+    }
     pipe_arrive<PIPE_MTE2, PIPE_MTE1>(0u);
 
     constexpr uint64_t L0B_FA_OFF = 0ull;
@@ -6074,15 +6262,39 @@ static __aicore__ __attribute__((noinline)) void aic_run_triple_aux_m128_mxfp8(
 
         if (ki + 1u < k_iters) {
             if (ki >= 1u) pipe_wait<PIPE_MTE1, PIPE_MTE2>(nxt_l1);
+#if MKDA_ENABLE_TP
+            if (k_wait_iter != 0u && (ki + 1u == k_wait_iter)) {
+                aic_wait_2aiv<PIPE_S>(k_wait_fid);
+                pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+            }
+#endif
             const uint32_t k_nxt = k_off + KC;
-            __cbuf__ fp8* a_nxt   = (nxt_l1 == 0u) ? a0   : a1;
-            __cbuf__ fp8* wfa_nxt = (nxt_l1 == 0u) ? wfa0 : wfa1;
-            __cbuf__ fp8* wga_nxt = (nxt_l1 == 0u) ? wga0 : wga1;
-            __cbuf__ fp8* wb_nxt  = (nxt_l1 == 0u) ? wb0  : wb1;
-            aic_mxfp8_load_w_data_only<WeightND, true>(wfa_nxt, w_fa_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
-            aic_mxfp8_load_w_data_only<WeightND, true>(wga_nxt, w_ga_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
-            aic_mxfp8_load_w_data_only<WeightND, true>(wb_nxt,  w_beta_gm, p.w_beta_head_offset, p.N, p.N_pad, p.w_beta_n_pad_total, k_nxt, KC, p.H, w_l2_mode);
-            aic_mxfp8_load_a_data_only<WeightND, false>(a_nxt, x_fp8_row_base, M_TILE, M_TILE, k_nxt, KC, p.H, a_l2_mode);
+            if constexpr (WeightND) {
+                // Alternate wb <-> {wfa, wga, a} by iteration parity so each K-step emits
+                // only 1 MOV_SPR_XN (MTE2_NZ_PARA) instead of 4, letting all 3 x 64 KB DMAs overlap!
+                if (cur_l1 == 0u) {
+                    // Even ki (nxt_l1 == 1): MTE2_NZ_PARA is already p.N_pad from Prologue / prev odd ki
+                    aic_mxfp8_load_w_data_only<true, false>(wb1,  w_beta_gm, p.w_beta_head_offset, p.N, p.N_pad, p.w_beta_n_pad_total, k_nxt, KC, p.H, w_l2_mode);
+                    aic_mxfp8_load_w_data_only<true, true>(wfa1, w_fa_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
+                    aic_mxfp8_load_w_data_only<true, false>(wga1, w_ga_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
+                    aic_mxfp8_load_a_data_only<false, false>(a1, x_fp8_row_base, M_TILE, M_TILE, k_nxt, KC, p.H, a_l2_mode);
+                } else {
+                    // Odd ki (nxt_l1 == 0): MTE2_NZ_PARA is already HEAD_DIM (128) from prev even ki
+                    aic_mxfp8_load_w_data_only<true, false>(wfa0, w_fa_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
+                    aic_mxfp8_load_w_data_only<true, false>(wga0, w_ga_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
+                    aic_mxfp8_load_a_data_only<false, false>(a0, x_fp8_row_base, M_TILE, M_TILE, k_nxt, KC, p.H, a_l2_mode);
+                    aic_mxfp8_load_w_data_only<true, true>(wb0,  w_beta_gm, p.w_beta_head_offset, p.N, p.N_pad, p.w_beta_n_pad_total, k_nxt, KC, p.H, w_l2_mode);
+                }
+            } else {
+                __cbuf__ fp8* a_nxt   = (nxt_l1 == 0u) ? a0   : a1;
+                __cbuf__ fp8* wfa_nxt = (nxt_l1 == 0u) ? wfa0 : wfa1;
+                __cbuf__ fp8* wga_nxt = (nxt_l1 == 0u) ? wga0 : wga1;
+                __cbuf__ fp8* wb_nxt  = (nxt_l1 == 0u) ? wb0  : wb1;
+                aic_mxfp8_load_w_data_only<WeightND, true>(wfa_nxt, w_fa_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
+                aic_mxfp8_load_w_data_only<WeightND, true>(wga_nxt, w_ga_gm, 0u, HEAD_DIM, HEAD_DIM, HEAD_DIM, k_nxt, KC, p.H, w_l2_mode);
+                aic_mxfp8_load_w_data_only<WeightND, true>(wb_nxt,  w_beta_gm, p.w_beta_head_offset, p.N, p.N_pad, p.w_beta_n_pad_total, k_nxt, KC, p.H, w_l2_mode);
+                aic_mxfp8_load_a_data_only<WeightND, false>(a_nxt, x_fp8_row_base, M_TILE, M_TILE, k_nxt, KC, p.H, a_l2_mode);
+            }
             pipe_arrive<PIPE_MTE2, PIPE_MTE1>(nxt_l1);
         }
 

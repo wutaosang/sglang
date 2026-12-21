@@ -3,7 +3,7 @@
 # inside any Ascend 950 CANN 9.2.0 / 9.3.0 + PyTorch / torch_npu environment.
 #
 # Usage:
-#   bash build_from_source.sh [--out-dir ./custom_build] [--jobs 2] [--python python3] [--env-tag custom]
+#   bash build_from_source.sh [--out-dir ./custom_build] [--jobs 4] [--python python3] [--env-tag custom]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,17 +62,28 @@ ASC_INC_FLAGS=()
 [[ -d "${CANN_ARCH_DIR}/asc/include" ]] && ASC_INC_FLAGS+=(-isystem "${CANN_ARCH_DIR}/asc/include")
 [[ -d "${CANN_ARCH_DIR}/asc/impl" ]] && ASC_INC_FLAGS+=(-isystem "${CANN_ARCH_DIR}/asc/impl")
 
-echo "[1/4] Compiling 18 CCE variants (6 BF16 + 4 MXFP8 g1/cce + 4 MXFP8 dual_m + 2 MXFP8 m8v44_b16 + 2 MXFP8 n12_mg) with ${BISHENG} (jobs=${JOBS})..."
+echo "[1/4] Compiling 30 CCE variants (18 baseline/RC5 + 6 RC1 *_sg + 6 RC5 *_tp) with ${BISHENG} (jobs=${JOBS})..."
 VARIANTS=(
-    "ext0_nz:0:0:0:0:0" "ext1_nz:1:0:0:0:0" "ext0_nd:0:1:0:0:0" "ext1_nd:1:1:0:0:0" "lr_nz:2:0:0:0:0" "lr_nd:2:1:0:0:0"
-    "mxfp8_ext1_nz:1:0:1:1:0" "mxfp8_ext1_nd:1:1:1:1:0" "mxfp8_lr_nz:2:0:1:1:0" "mxfp8_lr_nd:2:1:1:1:0"
-    "mxfp8_ext1_nz_dm:1:0:1:2:0" "mxfp8_ext1_nd_dm:1:1:1:2:0" "mxfp8_lr_nz_dm:2:0:1:2:2" "mxfp8_lr_nd_dm:2:1:1:2:2"
-    "mxfp8_lr_nz_b16:2:0:1:2:1" "mxfp8_lr_nd_b16:2:1:1:2:1" "mxfp8_lr_nz_n12:2:0:1:2:3" "mxfp8_lr_nd_n12:2:1:1:2:3"
+    "ext0_nz:0:0:0:0:0:0:0" "ext1_nz:1:0:0:0:0:0:0" "ext0_nd:0:1:0:0:0:0:0" "ext1_nd:1:1:0:0:0:0:0" "lr_nz:2:0:0:0:0:0:0" "lr_nd:2:1:0:0:0:0:0"
+    "mxfp8_ext1_nz:1:0:1:1:0:0:0" "mxfp8_ext1_nd:1:1:1:1:0:0:0" "mxfp8_lr_nz:2:0:1:1:0:0:0" "mxfp8_lr_nd:2:1:1:1:0:0:0"
+    "mxfp8_ext1_nz_dm:1:0:1:2:0:0:0" "mxfp8_ext1_nd_dm:1:1:1:2:0:0:0" "mxfp8_lr_nz_dm:2:0:1:2:2:0:0" "mxfp8_lr_nd_dm:2:1:1:2:2:0:0"
+    "mxfp8_lr_nz_b16:2:0:1:2:1:0:0" "mxfp8_lr_nd_b16:2:1:1:2:1:0:0" "mxfp8_lr_nz_n12:2:0:1:2:3:0:0" "mxfp8_lr_nd_n12:2:1:1:2:3:0:0"
+    "mxfp8_lr_nz_sg:2:0:1:1:0:1:0" "mxfp8_lr_nd_sg:2:1:1:1:0:1:0"
+    "mxfp8_lr_nz_dm_sg:2:0:1:2:2:1:0" "mxfp8_lr_nd_dm_sg:2:1:1:2:2:1:0"
+    "mxfp8_lr_nz_n12_sg:2:0:1:2:3:1:0" "mxfp8_lr_nd_n12_sg:2:1:1:2:3:1:0"
+    "mxfp8_lr_nz_tp:2:0:1:1:0:1:1" "mxfp8_lr_nd_tp:2:1:1:1:0:1:1"
+    "mxfp8_lr_nz_dm_tp:2:0:1:2:2:1:1" "mxfp8_lr_nd_dm_tp:2:1:1:2:2:1:1"
+    "mxfp8_lr_nz_n12_tp:2:0:1:2:3:1:1" "mxfp8_lr_nd_n12_tp:2:1:1:2:3:1:1"
+    "mxfp8_lr_nz_n12_tp_gen:2:0:1:2:3:1:2" "mxfp8_lr_nd_n12_tp_gen:2:1:1:2:3:1:2"
 )
 pids=()
 for entry in "${VARIANTS[@]}"; do
-    IFS=":" read -r vname gate_mode weight_nd weight_mxfp8 tu_role dm_scope <<< "${entry}"
+    IFS=":" read -r vname gate_mode weight_nd weight_mxfp8 tu_role dm_scope enable_sg enable_tp <<< "${entry}"
     obj="${BUILD_DIR}/cce/cce_mega_kda-${vname}.o"
+    SG_FLAGS=()
+    [[ "${enable_sg}" == "1" ]] && SG_FLAGS+=("-DCCE_MEGA_KDA_ENABLE_SEQ_GATHER=1")
+    [[ "${enable_tp}" == "1" ]] && SG_FLAGS+=("-DCCE_MEGA_KDA_ENABLE_TP=1")
+    [[ "${enable_tp}" == "2" ]] && SG_FLAGS+=("-DCCE_MEGA_KDA_ENABLE_TP=1" "-DCCE_MEGA_KDA_TP_GEN=1")
     (
         "${BISHENG}" \
             -std=c++17 --npu-arch=dav-3510 -O2 -fPIC -c \
@@ -86,6 +97,7 @@ for entry in "${VARIANTS[@]}"; do
             "-DCCE_MEGA_KDA_TU_ROLE=${tu_role}" \
             "-DCCE_MEGA_KDA_DM_SCOPE=${dm_scope}" \
             "-DCCE_MEGA_KDA_LAUNCHER_NAME=cce_launch_mega_kda_${vname}" \
+            ${SG_FLAGS[@]+"${SG_FLAGS[@]}"} \
             -mllvm -enable-hiipu-vf-loop-unroll \
             -mllvm -cce-aicore-dcpreload-args=false \
             -Wno-unneeded-internal-declaration \
@@ -222,9 +234,9 @@ except Exception:
 info = {
     "env_tag": env_tag,
     "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-    "operator": "cce_mega_kda (MegaKDA-CCE v6.5-RC4 [@ 4a4be47]: T022 TP8 n12_mg Entry Flattening & c2_ch0 mod8==0 + T020 T1_rot Wave16 Head Rotation + 18-TU 3-Way Kernel Isolation + Single-Package Cross-CANN 9.2+/9.3 + BF16 Zero-Regression Guard [BUG-12] + NPUGraph Capture Zero-Leak [BUG-14])",
-    "git_commit": "4a4be4794a3b38a706ba6709a5c2db92c02d71b6",
-    "release_tag": "v6.5-RC4",
+    "operator": "cce_mega_kda (MegaKDA-CCE v6.6-RC13-S4D [@ d8a736e]: Single-Kernel KDA-TP 5x3 Generalization [Dedicated n12_tp_gen 32-TU Layout + M1 B128-S4 tp_g2_direct + M2a Inline BF16 Replay acc<=8 + M2b-1 B64-S8 G=2x32 CubeH0 + M2b-2 B128-S8 G=2x64 CubeH0 & Overlapped 8-Tile RS] + Inherits RC5..RC11 Pure Tier-1 Stack & Fixes + 0 ABI Change vs RC2..RC11 + 32-TU Zero-Spill + Single-Package Cross-CANN 9.2+/9.3 + NPUGraph Capture Zero-Leak [BUG-14])",
+    "git_commit": "d8a736e9383828c6915cd21895621ef3d7220eb0",
+    "release_tag": "v6.6-RC13-S4D",
     "arch": "dav-3510 (Ascend 950 / ARCH35)",
     "python_version": py_ver,
     "torch_version": torch_ver,
@@ -241,6 +253,7 @@ info = {
     "dt_needed": dt_needed,
     "coexist_sgl_kernel_npu": coexist,
     "sass_audit": {
+        "variants_total": len(variants),
         "total_s95_spills": total_s95,
         "total_v_spills": total_v_spills,
         "total_s95_refs": total_s95_refs,
@@ -251,7 +264,7 @@ with open(out_json, "w") as f:
     json.dump(info, f, indent=2)
 print(f"  SO        : {so_path} ({so_size/1024/1024:.2f} MB, SONAME={soname}, RPATH={has_rpath})")
 print(f"  DT_NEEDED : {', '.join(dt_needed)}")
-print(f"  SASS AUDIT: total_v_spills={total_v_spills}, total_s95_refs={total_s95_refs}, total_s95_spills={total_s95}, variants={variants}")
+print(f"  SASS AUDIT: total_v_spills={total_v_spills}, total_s95_refs={total_s95_refs}, total_s95_spills={total_s95}, variants={len(variants)}")
 if has_rpath:
     raise SystemExit("ERROR: unexpected RPATH/RUNPATH found in libmega_kda_cce.so")
 if any("libtorch_python" in d for d in dt_needed):
@@ -264,9 +277,19 @@ try:
 except ImportError:
     pass
 torch.ops.load_library(so_path)
-assert hasattr(torch.ops.cce, "mega_recurrent_kda"), "mega_recurrent_kda missing after load_library"
-assert hasattr(torch.ops.cce, "commit_kda_replayssm"), "commit_kda_replayssm missing after load_library"
-print(f"  ABI LOAD  : OK (torch {torch.__version__}, mega_recurrent_kda + commit_kda_replayssm)")
+for op_name in (
+    "mega_recurrent_kda",
+    "commit_kda_replayssm",
+    "kda_tp_alloc_sym",
+    "kda_tp_free_sym",
+    "kda_tp_ipc_export_key",
+    "kda_tp_ipc_import_key",
+    "kda_tp_ipc_close",
+    "kda_tp_get_effective_cores",
+    "kda_tp_query_dispatch_signature",
+):
+    assert hasattr(torch.ops.cce, op_name), f"{op_name} missing after load_library"
+print(f"  ABI LOAD  : OK (torch {torch.__version__}, mega_recurrent_kda + commit_kda_replayssm + kda_tp_*)")
 PY
 
 for pyf in mega_recurrent_kda.py mega_kda_cce.py; do

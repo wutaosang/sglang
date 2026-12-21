@@ -7,8 +7,8 @@
 
 支持三种状态模式：
 1. **标准 SGLang ReplaySSM 模式**（传入 `replayssm_rawv / rawk / g / beta`）：每请求仅占 **1 槽 `recurrent_state`**（状态池省 **87.5%–93.75%**），在单核 UB 内融合上一轮 `num_accepted_tokens` 步重放 + 1 次异步提交 + 本轮 0 快照 Verify + `~8 KB` ring 写出，稳态零额外 commit kernel。
-2. **非 ReplaySSM 双池零拷贝模式（方案 B）**（`replayssm_rawv=None`，传入 `initial_state_source` + `initial_state_indices` 且 `recurrent_state` 可直接为 5D `[R_int, L>=S, N, 128, 128]`）：直接只读 `cache.temporal[mamba_cache_indices]`、按二维独立步长写回 5D `cache.intermediate_ssm[intermediate_state_indices, 0:S]`，彻底消灭 3 处 `aclnnIndexSelect` 拷贝、`view(-1)` 连续性约束与外部 `Cast`（支持全部 4 种 `{FP32,BF16}²` 解耦精度），`pad_slot_id` 自动默认 `-1`（`0` 号槽为合法活跃槽）。
-3. **传统 4D 单池 Snapshot-All 模式**（`replayssm_rawv=None`, `initial_state_source=None`, 4D `recurrent_state`）：100% 向后兼容 `reference-dsl` 与历史调用方（`pad_slot_id` 默认 `0`；若传含 `0` 的真实槽位需显式传 `pad_slot_id=-1`）。
+2. **v5.7 非 ReplaySSM 双池零拷贝模式（方案 B）**（`replayssm_rawv=None`，传入 `initial_state_source` + `initial_state_indices` 且 `recurrent_state` 可直接为 5D `[R_int, L>=S, N, 128, 128]`）：直接只读 `cache.temporal[mamba_cache_indices]`、按二维独立步长写回 5D `cache.intermediate_ssm[intermediate_state_indices, 0:S]`，彻底消灭 3 处 `aclnnIndexSelect` 拷贝、`view(-1)` 连续性约束与外部 `Cast`（支持全部 4 种 `{FP32,BF16}²` 解耦精度），`pad_slot_id` 自动默认 `-1`（`0` 号槽为合法活跃槽）。
+3. **传统 4D 单池 Snapshot-All 模式**（`replayssm_rawv=None`, `initial_state_source=None`, 4D `recurrent_state`）：100% 向后兼容 `cannbot-dsl` 与历史调用方（`pad_slot_id` 默认 `0`；若传含 `0` 的真实槽位需显式传 `pad_slot_id=-1`）。
 
 ## 函数签名
 
@@ -24,12 +24,12 @@ output = mega_recurrent_kda(
     decay_projection_b_weight: torch.Tensor,                 # [P, 128]（或整块 [P_total, 128]）BF16（MXFP8 模式下仍保持 BF16，ND/NZ 独立可选）
     beta_projection_weight: torch.Tensor,                    # [N, H]（或整块 [N_total, H]）BF16 或 F8_E4M3（ND 或 FRACTAL_NZ）
     output_gate_projection_weight: Optional[torch.Tensor],   # [P, H]    BF16 ND/NZ（传 output_gate 或低秩 gate_a/b 时可传 None；MXFP8 仅支持 output_gate 或低秩 gate_a/b）
-    output_norm_weight: torch.Tensor,                        # [128]     FP32 或 BF16 ND（零拷贝支持 BF16）
+    output_norm_weight: torch.Tensor,                        # [128]     FP32 或 BF16 ND（v5.8 零拷贝支持 BF16）
     output_projection_weight: torch.Tensor,                  # [H, P]（或整块 [H, P_total] / strided ND）BF16 或 F8_E4M3（ND 或 FRACTAL_NZ）
-    conv1d_weight: torch.Tensor,                             # [3*P,1,4] / strided [3,N,4,128] / [3,N,128,4] / [4,3*P] / [3,4,128] BF16 或 FP32 ND（支持 FP32）
+    conv1d_weight: torch.Tensor,                             # [3*P,1,4] / strided [3,N,4,128] / [3,N,128,4] / [4,3*P] / [3,4,128] BF16 或 FP32 ND（v5.9 支持 FP32）
     conv_state: torch.Tensor,                                # [C, L_conv>=S+2, 3*P] BF16 或 FP32 ND (in-place，支持非连续 stride(0) / 切片 / 整块 3*P_total)
     recurrent_state: torch.Tensor,                           # 4D [R, N, 128, 128] 或 5D [R_int, L>=S, N, 128, 128] FP32 或 BF16 ND (in-place)
-    conv_state_indices: torch.Tensor,                        # [<=B]     INT32/INT64（原生 int64 零 Cast + OOB 核内保护 + 短索引）
+    conv_state_indices: torch.Tensor,                        # [<=B]     INT32/INT64（v5.9 原生 int64 零 Cast + OOB 核内保护 + 短索引）
     ssm_state_indices: torch.Tensor,                         # [<=B] (ReplaySSM 或 5D) 或 [<=B*S] (4D) INT32/INT64
     conv_num_accepted_tokens: Optional[torch.Tensor],        # [<=B]     INT32/INT64 或 None（None 默认全 1）
     num_accepted_tokens: Optional[torch.Tensor],             # [<=B]     INT32/INT64 或 None（None -> ReplaySSM 默认 0，Legacy 默认 1）
@@ -49,12 +49,12 @@ output = mega_recurrent_kda(
     pad_slot_id: Optional[int] = None,                       # None -> ReplaySSM / 双池 Scheme B / 5D 默认 -1；旧 4D 单池默认 0
     initial_state_source: Optional[torch.Tensor] = None,     # [R_src, N, 128, 128] FP32 或 BF16 只读初态源（仅非 ReplaySSM）
     initial_state_indices: Optional[torch.Tensor] = None,    # [<=B] INT32/INT64（指向 initial_state_source，含 0，<=pad_slot_id 跳过）
-    head_start: Optional[int] = None,                        # 多 Head-Group 零拷贝起始 head 号
-    head_end: Optional[int] = None,                          # 多 Head-Group 零拷贝结束 head 号（N = head_end - head_start <= 96）
-    output_gate_a_weight: Optional[torch.Tensor] = None,     # v6.x 低秩 Gate 第一级 [r, H] BF16 或 F8_E4M3（ND/NZ 独立可选，r%16==0）
-    output_gate_b_weight: Optional[torch.Tensor] = None,     # v6.x 低秩 Gate 第二级 [P, r]（或整块 [P_total, r]）BF16（MXFP8 模式下保持 BF16，ND/NZ 独立可选）
-    query_start_loc: Optional[torch.Tensor] = None,          # Stage 2 [B_act+1] INT32/INT64 核内有效长度与 2D ragged 映射
-    seq_len: Optional[int] = None,                           # Stage 2 2D hidden_states [T, H] 步长 S
+    head_start: Optional[int] = None,                        # v5.8 多 Head-Group 零拷贝起始 head 号
+    head_end: Optional[int] = None,                          # v5.8 多 Head-Group 零拷贝结束 head 号（N = head_end - head_start <= 96）
+    output_gate_a_weight: Optional[torch.Tensor] = None,     # v5.9/v6.0 低秩 Gate 第一级 [r, H] BF16 或 F8_E4M3（ND/NZ 独立可选，r%16==0）
+    output_gate_b_weight: Optional[torch.Tensor] = None,     # v5.9/v6.0 低秩 Gate 第二级 [P, r]（或整块 [P_total, r]）BF16（MXFP8 模式下保持 BF16，ND/NZ 独立可选）
+    query_start_loc: Optional[torch.Tensor] = None,          # v5.9 Stage 2 [B_act+1] INT32/INT64 核内有效长度与 2D ragged 映射
+    seq_len: Optional[int] = None,                           # v5.9 Stage 2 2D hidden_states [T, H] 步长 S
     qkv_projection_weight_scale: Optional[torch.Tensor] = None,     # v6.0 MXFP8: [3*P, H//32] 或 [3*P, H//64, 2] uint8 / float8_e8m0fnu
     decay_projection_a_weight_scale: Optional[torch.Tensor] = None, # v6.0 MXFP8: [128, H//32] 或 [128, H//64, 2] uint8 / float8_e8m0fnu
     beta_projection_weight_scale: Optional[torch.Tensor] = None,    # v6.0 MXFP8: [N, H//32] 或 [N, H//64, 2] uint8 / float8_e8m0fnu
@@ -78,7 +78,7 @@ commit_kda_replayssm(
     replayssm_rawk: torch.Tensor,                      # [num_layers, R_ring, N, L, 128] 或 [R_ring, N, L, 128] BF16
     replayssm_g: torch.Tensor,                         # [num_layers, R_ring, N, L, 128] 或 [R_ring, N, L, 128] FP32
     replayssm_beta: torch.Tensor,                      # [num_layers, R_ring, N, L]      或 [R_ring, N, L]      FP32
-    ssm_state_indices: torch.Tensor,                   # [B_flush] INT32/INT64（原生 int64 零 Cast）
+    ssm_state_indices: torch.Tensor,                   # [B_flush] INT32/INT64（v5.9 原生 int64 零 Cast）
     accept_lens: torch.Tensor,                         # [B_flush] INT32/INT64
     ring_indices: Optional[torch.Tensor] = None,       # [B_flush] INT32/INT64
     mamba_track_indices: Optional[torch.Tensor] = None,# [B_flush] INT32/INT64
@@ -100,10 +100,10 @@ commit_kda_replayssm(
    - **激活输入**：可直接传入常规 **BF16 `hidden_states`**（核内 64 AIV 通过 `vmxfp4v2` / `vcvt.bf16.f8e4m3` 与 `npu_dynamic_mx_quant` 0 字节偏差动态量化，兼容 2D ragged `query_start_loc`），或直接传入上游 RMSNorm 预量化的 **F8_E4M3 `hidden_states` + `hidden_states_scale`** 省去入口量化。输出恒为 **BF16**。
 3. **Workspace 查询**：`get_workspace_bytes(B, S, N, has_ext_gate=False, gate_rank=0, is_mxfp8=False, H=0)` 支持查询 MXFP8 模式的瞬态 workspace 字节数（全部来自 PyTorch `NPUCachingAllocator`，常驻独占显存恒为 `0 B`）。
 
-## 状态 Dtype 解耦、真实槽位索引、`num_accepted_tokens` 语义与同步诊断（v6.x）
+## 状态 Dtype 解耦、真实槽位索引、`num_accepted_tokens` 语义与同步诊断（v5.2–v6.0）
 
 1. **状态张量独立解耦**：`conv_state`（`BF16` / `FP32`）、`recurrent_state` / `checkpoint_state`（`FP32` / `BF16`）与 `initial_state_source`（`FP32` / `BF16`）全部独立解耦，适配 SGLang `--mamba-ssm-dtype` 与 MambaPool 独立池分配（零额外 `Cast`）。
-2. **真实槽位索引与 5D `intermediate_ssm`**：
+2. **真实槽位索引与 5D `intermediate_ssm`（v5.7）**：
    - 内核唯一槽位跳过规则为 `is_valid_slot(slot, pad_slot_id) := (slot >= 0) && (slot > pad_slot_id)`，对 `conv_state_indices` / `initial_state_indices` / `ssm_state_indices` 的槽位号无任何 `i+1` 或单调连续假设；`pad_slot_id=-1`（方案 B / 5D / ReplaySSM 默认值）下 **`0` 号槽是完全合法的活跃槽位**。
    - 5D `recurrent_state`（`[R_int, L>=S, N, 128, 128]`）配 `[B]` `ssm_state_indices` 按独立二维步长 `slot * stride_rec_slot + t * stride_rec_step` 写回，彻底免除 `view(-1, N, D, D)` 连续性依赖与 `[B*S]` 索引构造。
 3. **`num_accepted_tokens` 与 `conv_num_accepted_tokens` 语义**：

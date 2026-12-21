@@ -28,6 +28,20 @@ aclError cce_launch_mega_kda_mxfp8_lr_nz_b16(const megakda::MegaKdaParams *param
 aclError cce_launch_mega_kda_mxfp8_lr_nd_b16(const megakda::MegaKdaParams *params, aclrtStream stream);
 aclError cce_launch_mega_kda_mxfp8_lr_nz_n12(const megakda::MegaKdaParams *params, aclrtStream stream);
 aclError cce_launch_mega_kda_mxfp8_lr_nd_n12(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nz_sg(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nd_sg(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nz_dm_sg(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nd_dm_sg(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nz_n12_sg(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nd_n12_sg(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nz_tp(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nd_tp(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nz_dm_tp(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nd_dm_tp(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nz_n12_tp(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nd_n12_tp(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nz_n12_tp_gen(const megakda::MegaKdaParams *params, aclrtStream stream);
+aclError cce_launch_mega_kda_mxfp8_lr_nd_n12_tp_gen(const megakda::MegaKdaParams *params, aclrtStream stream);
 aclError cce_launch_commit_kda_replayssm_kernel(
     const megakda::CommitReplaySsmParams *params,
     aclrtStream stream);

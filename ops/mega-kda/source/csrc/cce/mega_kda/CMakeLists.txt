@@ -18,24 +18,38 @@ sgl_register_operator(
 )
 
 set(_sgl_mega_kda_variants
-    "ext0_nz:0:0:0:0:0"
-    "ext1_nz:1:0:0:0:0"
-    "ext0_nd:0:1:0:0:0"
-    "ext1_nd:1:1:0:0:0"
-    "lr_nz:2:0:0:0:0"
-    "lr_nd:2:1:0:0:0"
-    "mxfp8_ext1_nz:1:0:1:1:0"
-    "mxfp8_ext1_nd:1:1:1:1:0"
-    "mxfp8_lr_nz:2:0:1:1:0"
-    "mxfp8_lr_nd:2:1:1:1:0"
-    "mxfp8_ext1_nz_dm:1:0:1:2:0"
-    "mxfp8_ext1_nd_dm:1:1:1:2:0"
-    "mxfp8_lr_nz_dm:2:0:1:2:2"
-    "mxfp8_lr_nd_dm:2:1:1:2:2"
-    "mxfp8_lr_nz_b16:2:0:1:2:1"
-    "mxfp8_lr_nd_b16:2:1:1:2:1"
-    "mxfp8_lr_nz_n12:2:0:1:2:3"
-    "mxfp8_lr_nd_n12:2:1:1:2:3"
+    "ext0_nz:0:0:0:0:0:0:0"
+    "ext1_nz:1:0:0:0:0:0:0"
+    "ext0_nd:0:1:0:0:0:0:0"
+    "ext1_nd:1:1:0:0:0:0:0"
+    "lr_nz:2:0:0:0:0:0:0"
+    "lr_nd:2:1:0:0:0:0:0"
+    "mxfp8_ext1_nz:1:0:1:1:0:0:0"
+    "mxfp8_ext1_nd:1:1:1:1:0:0:0"
+    "mxfp8_lr_nz:2:0:1:1:0:0:0"
+    "mxfp8_lr_nd:2:1:1:1:0:0:0"
+    "mxfp8_ext1_nz_dm:1:0:1:2:0:0:0"
+    "mxfp8_ext1_nd_dm:1:1:1:2:0:0:0"
+    "mxfp8_lr_nz_dm:2:0:1:2:2:0:0"
+    "mxfp8_lr_nd_dm:2:1:1:2:2:0:0"
+    "mxfp8_lr_nz_b16:2:0:1:2:1:0:0"
+    "mxfp8_lr_nd_b16:2:1:1:2:1:0:0"
+    "mxfp8_lr_nz_n12:2:0:1:2:3:0:0"
+    "mxfp8_lr_nd_n12:2:1:1:2:3:0:0"
+    "mxfp8_lr_nz_sg:2:0:1:1:0:1:0"
+    "mxfp8_lr_nd_sg:2:1:1:1:0:1:0"
+    "mxfp8_lr_nz_dm_sg:2:0:1:2:2:1:0"
+    "mxfp8_lr_nd_dm_sg:2:1:1:2:2:1:0"
+    "mxfp8_lr_nz_n12_sg:2:0:1:2:3:1:0"
+    "mxfp8_lr_nd_n12_sg:2:1:1:2:3:1:0"
+    "mxfp8_lr_nz_tp:2:0:1:1:0:1:1"
+    "mxfp8_lr_nd_tp:2:1:1:1:0:1:1"
+    "mxfp8_lr_nz_dm_tp:2:0:1:2:2:1:1"
+    "mxfp8_lr_nd_dm_tp:2:1:1:2:2:1:1"
+    "mxfp8_lr_nz_n12_tp:2:0:1:2:3:1:1"
+    "mxfp8_lr_nd_n12_tp:2:1:1:2:3:1:1"
+    "mxfp8_lr_nz_n12_tp_gen:2:0:1:2:3:1:2"
+    "mxfp8_lr_nd_n12_tp_gen:2:1:1:2:3:1:2"
 )
 
 foreach(_entry IN LISTS _sgl_mega_kda_variants)
@@ -46,6 +60,17 @@ foreach(_entry IN LISTS _sgl_mega_kda_variants)
     list(GET _parts 3 _weight_mxfp8)
     list(GET _parts 4 _tu_role)
     list(GET _parts 5 _dm_scope)
+    list(GET _parts 6 _enable_sg)
+    list(GET _parts 7 _enable_tp)
+    set(_sg_defs "")
+    if(_enable_sg EQUAL 1)
+        list(APPEND _sg_defs CCE_MEGA_KDA_ENABLE_SEQ_GATHER=1)
+    endif()
+    if(_enable_tp EQUAL 1)
+        list(APPEND _sg_defs CCE_MEGA_KDA_ENABLE_TP=1)
+    elseif(_enable_tp EQUAL 2)
+        list(APPEND _sg_defs CCE_MEGA_KDA_ENABLE_TP=1 CCE_MEGA_KDA_TP_GEN=1)
+    endif()
     sgl_register_cce_kernel(
         ID cce_mega_kda
         ARCH 3510
@@ -61,6 +86,7 @@ foreach(_entry IN LISTS _sgl_mega_kda_variants)
             CCE_MEGA_KDA_TU_ROLE=${_tu_role}
             CCE_MEGA_KDA_DM_SCOPE=${_dm_scope}
             CCE_MEGA_KDA_LAUNCHER_NAME=cce_launch_mega_kda_${_variant}
+            ${_sg_defs}
         COMPILE_OPTIONS
             -mllvm -enable-hiipu-vf-loop-unroll
             -mllvm -cce-aicore-dcpreload-args=false

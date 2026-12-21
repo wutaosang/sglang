@@ -16,7 +16,7 @@ Default matrix matches the KDA linear-attention decode/MTP-verify configuration:
                                      Y (Fused Lazy ReplaySSM, acc in {0, 3, 6})}
   - weight_dtypes                in {mxfp8 (Layer-0 W8A8: FP8 E4M3+E8M0 qkv/o/f_a/g_a/b + BF16 f_b/g_b),
                                      bf16  (W16A16)}
-  - gate_mode                    in {fused_lr (default, v6.0+ in-kernel 2-stage low-rank gate),
+  - gate_mode                    in {fused_lr (default, v6.0/v5.9 in-kernel 2-stage low-rank gate),
                                      ext_lr   (external output_gate + optional --with-e2e),
                                      internal (BF16 full W_z)}
   - weight_formats               in {nz (FRACTAL_NZ High-Perf), nd (Full-ND Low-Mem)}
@@ -143,7 +143,7 @@ def load_mega_kda_ops(so_path: Optional[str]) -> tuple[Callable, Optional[Callab
 
     raise RuntimeError(
         "Could not locate libmega_kda_cce.so or installed sgl_kernel_npu.\n"
-        "Pass --so /path/to/libmega_kda_cce.so (e.g. from sgl-kernel-npu-mega-kda-v6.3-RC-ascend950/cann9.2+-torch2.13/)."
+        "Pass --so /path/to/libmega_kda_cce.so (e.g. from sgl-kernel-npu-mega-kda-v5.7-ascend950/cann9.3.0/)."
     )
 
 

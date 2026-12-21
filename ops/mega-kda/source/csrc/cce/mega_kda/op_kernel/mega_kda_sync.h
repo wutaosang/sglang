@@ -309,6 +309,14 @@ __aicore__ inline void icache_preload() {
     asc_icache_preload(reinterpret_cast<void*>(pc), LINES);
 }
 
+// Targeted PC-relative L1I/L2 instruction preload (v6.6-RC10: exact-fit 2KB-unit sizing
+// issued in AIV idle/barrier windows to eliminate cold-L2 & L1I fetch storms without bus bloat).
+template <uint32_t LINES = 8u, typename Fn>
+__aicore__ inline void icache_preload_fn(Fn fn) {
+    const uint64_t addr = reinterpret_cast<uint64_t>(fn) & 0xFFFFFFFFFFFFull;
+    asc_icache_preload(reinterpret_cast<const void*>(addr), static_cast<int64_t>(LINES));
+}
+
 __aicore__ inline void gm_dcache_invalidate() {
     asc_sync();
     asc_dcci_entire_out();

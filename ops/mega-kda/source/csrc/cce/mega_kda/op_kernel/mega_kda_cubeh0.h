@@ -75,6 +75,10 @@ struct CubeH0PanelArgs {
     asc_load_l2_cache_mode  kq_l2_mode;   // Recommended: NORMAL_FIRST_VICTIM (reads L2-warm KQ from AIV Stage A)
     asc_store_l2_cache_mode uw_l2_mode;   // Recommended: NORMAL_FIRST_VICTIM (keeps UW 100% L2-warm for AIV Stage C/D!)
     bool               is_fp16;           // true when recurrent_state & ws_kq_gm are FP16 (half) instead of BF16
+#if MKDA_ENABLE_TP
+    int32_t            pad_slot_id;       // Pad sentinel (e.g. -1): skip hole sequences with ssm_slot <= pad_slot_id
+    bool               paired_1to1;       // v6.6-RC11 S4a-2: AIC blk owns exact paired seqs {2*blk, 2*blk+1}
+#endif
 };
 
 namespace detail {
@@ -421,6 +425,23 @@ static constexpr uint32_t KQ2_ELEMS = 4096u;  // 32 * 128 BF16
 static constexpr uint32_t KQ2_BYTES = 8192u;  // 8 KB
 
 namespace detail {
+template <uint32_t G, uint32_t DIAG_STEP>
+__aicore__ inline void decode_paired_or_diag_chunk(
+    bool do_paired, uint32_t cpb,
+    uint32_t k, uint32_t blk, uint32_t num_cores, uint32_t eff_B, uint32_t c,
+    uint32_t& vi_o, uint32_t& hl0_o, uint32_t& cnt_o
+) {
+    if (do_paired) {
+        vi_o = k / cpb;
+        const uint32_t hc = k - vi_o * cpb;
+        hl0_o = hc * G;
+        const uint32_t rem = c - hl0_o;
+        cnt_o = (rem < G) ? rem : G;
+    } else {
+        decode_diag_chunk<G, DIAG_STEP>(k, blk, num_cores, eff_B, c, vi_o, hl0_o, cnt_o);
+    }
+}
+
 template <bool KQIsNZ>
 __aicore__ inline void issue_burst_mte2_split2(
     const CubeH0PanelArgs& a,
@@ -690,6 +711,9 @@ __aicore__ inline void aic_run_cubeh0_panel_split2(const CubeH0PanelArgs& a, uin
 template <uint32_t G = 3u, uint32_t L1_SLOTS = 4u, uint32_t DIAG_STEP = 7u, bool KQIsNZ = false, bool PreloadH0BeforeWaitKQ = false, bool IsFp16 = false>
 static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
     const CubeH0PanelArgs& a, uint32_t blk, uint32_t wait_kq_fid = 0u
+#if MKDA_ENABLE_SEQ_GATHER
+    , uint32_t ssm_idx_len = 0xFFFFFFFFu, uint32_t rec_pool_size = 0xFFFFFFFFu
+#endif
 ) {
     static_assert(static_cast<uint64_t>(L1_SLOTS) * G * (H0_BYTES + KQ2_BYTES) <= 512ull * 1024ull,
                   "N12 CubeH0 Split2 L1 ring exceeds 512 KB!");
@@ -697,6 +721,81 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
                   "N12 CubeH0 Split2 KQIsNZ L0A burst exceeds 32 KB!");
     if ASC_IS_AIC {
         const uint32_t cpb = (a.c + G - 1u) / G;
+#if MKDA_ENABLE_TP
+        uint64_t ssm_slots[64];
+#if MKDA_ENABLE_TP_GEN
+        const bool do_paired_b2 = a.paired_1to1 && (a.B == 2u * a.num_cores) && (blk < a.num_cores);
+        const bool do_paired_b1 = a.paired_1to1 && (a.B == a.num_cores) && (blk < a.num_cores);
+        const bool do_paired    = do_paired_b2 || do_paired_b1;
+#else
+        const bool do_paired = a.paired_1to1 && (a.B == 2u * a.num_cores) && (blk < a.num_cores);
+#endif
+        const bool compact_holes = do_paired || (a.B <= 64u);
+        uint32_t eff_B = a.B;
+        uint32_t my_chunks = 0u;
+        if (do_paired) {
+            uint32_t nv = 0u;
+#if MKDA_ENABLE_TP_GEN
+            const uint32_t bb0   = do_paired_b1 ? blk : (blk * 2u);
+            const uint32_t j_lim = do_paired_b1 ? 1u  : 2u;
+            for (uint32_t j = 0u; j < j_lim; ++j) {
+#else
+            const uint32_t bb0 = blk * 2u;
+            for (uint32_t j = 0u; j < 2u; ++j) {
+#endif
+                const uint32_t bb = bb0 + j;
+#if MKDA_ENABLE_SEQ_GATHER
+                const int64_t ss = (bb < ssm_idx_len) ? detail::load_ssm_slot(a, bb) : -1;
+                if (ss > static_cast<int64_t>(a.pad_slot_id) && ss >= 0 &&
+                    static_cast<uint64_t>(ss) < static_cast<uint64_t>(rec_pool_size)) {
+                    ssm_slots[nv++] = (static_cast<uint64_t>(bb) << 48) | static_cast<uint64_t>(ss);
+                }
+#else
+                const int64_t ss = detail::load_ssm_slot(a, bb);
+                if (ss > static_cast<int64_t>(a.pad_slot_id) && ss >= 0) {
+                    ssm_slots[nv++] = (static_cast<uint64_t>(bb) << 48) | static_cast<uint64_t>(ss);
+                }
+#endif
+            }
+            eff_B = nv;
+            my_chunks = nv * cpb;
+            if (my_chunks == 0u || a.c == 0u || a.out_cols == 0u) {
+                if constexpr (PreloadH0BeforeWaitKQ) {
+                    megakda::aic_wait_2aiv<PIPE_S>(wait_kq_fid);
+                    megakda::pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                }
+                return;
+            }
+        } else {
+            if (compact_holes) {
+                uint32_t nv = 0u;
+                for (uint32_t bb = 0u; bb < a.B; ++bb) {
+#if MKDA_ENABLE_SEQ_GATHER
+                    const int64_t ss = (bb < ssm_idx_len) ? detail::load_ssm_slot(a, bb) : -1;
+                    if (ss > static_cast<int64_t>(a.pad_slot_id) && ss >= 0 &&
+                        static_cast<uint64_t>(ss) < static_cast<uint64_t>(rec_pool_size)) {
+                        ssm_slots[nv++] = (static_cast<uint64_t>(bb) << 48) | static_cast<uint64_t>(ss);
+                    }
+#else
+                    const int64_t ss = detail::load_ssm_slot(a, bb);
+                    if (ss > static_cast<int64_t>(a.pad_slot_id) && ss >= 0) {
+                        ssm_slots[nv++] = (static_cast<uint64_t>(bb) << 48) | static_cast<uint64_t>(ss);
+                    }
+#endif
+                }
+                eff_B = nv;
+            }
+            const uint32_t total_chunks = eff_B * cpb;
+            if (blk >= a.num_cores || eff_B == 0u || a.c == 0u || a.out_cols == 0u || blk >= total_chunks) {
+                if constexpr (PreloadH0BeforeWaitKQ) {
+                    megakda::aic_wait_2aiv<PIPE_S>(wait_kq_fid);
+                    megakda::pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+                }
+                return;
+            }
+            my_chunks = (total_chunks - 1u - blk) / a.num_cores + 1u;
+        }
+#else
         const uint32_t total_chunks = a.B * cpb;
         if (blk >= a.num_cores || a.B == 0u || a.c == 0u || a.out_cols == 0u || blk >= total_chunks) {
             if constexpr (PreloadH0BeforeWaitKQ) {
@@ -706,21 +805,32 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
             return;
         }
         const uint32_t my_chunks = (total_chunks - 1u - blk) / a.num_cores + 1u;
+        const uint32_t eff_B = a.B;
 
         uint64_t ssm_slots[64];
         const uint32_t b_lim = (a.B <= 64u) ? a.B : 64u;
         for (uint32_t bb = 0u; bb < b_lim; ++bb) {
+#if MKDA_ENABLE_SEQ_GATHER
+            const int64_t ss = (bb < ssm_idx_len) ? detail::load_ssm_slot(a, bb) : -1;
+            ssm_slots[bb] = (ss >= 0 && static_cast<uint64_t>(ss) < static_cast<uint64_t>(rec_pool_size))
+                                ? static_cast<uint64_t>(ss) : 0ull;
+#else
             const int64_t ss = detail::load_ssm_slot(a, bb);
             ssm_slots[bb] = (ss >= 0) ? static_cast<uint64_t>(ss) : 0ull;
+#endif
         }
+#endif
 
+#if !MKDA_ENABLE_TP
+        constexpr bool do_paired = false;
+#endif
         uint32_t my_items = 0u;
         if (a.c % G == 0u) {
             my_items = my_chunks * G;
         } else {
             for (uint32_t k = 0u; k < my_chunks; ++k) {
                 uint32_t b, hl0, cnt;
-                detail::decode_diag_chunk<G, DIAG_STEP>(k, blk, a.num_cores, a.B, a.c, b, hl0, cnt);
+                detail::decode_paired_or_diag_chunk<G, DIAG_STEP>(do_paired, cpb, k, blk, a.num_cores, eff_B, a.c, b, hl0, cnt);
                 my_items += cnt;
             }
         }
@@ -739,9 +849,14 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
                 asc_set_gm2l1_nz_para(1u, 1u, static_cast<uint16_t>(G * HEAD_DIM), 0u);
             }
             for (uint32_t k = 0u; k < prefill; ++k) {
-                uint32_t b, hl0, cnt;
-                detail::decode_diag_chunk<G, DIAG_STEP>(k, blk, a.num_cores, a.B, a.c, b, hl0, cnt);
-                const uint64_t slot_b = (b < 64u) ? ssm_slots[b] : static_cast<uint64_t>(detail::load_ssm_slot(a, b));
+                uint32_t vi, hl0, cnt;
+                detail::decode_paired_or_diag_chunk<G, DIAG_STEP>(do_paired, cpb, k, blk, a.num_cores, eff_B, a.c, vi, hl0, cnt);
+#if MKDA_ENABLE_TP
+                const uint64_t packed = compact_holes ? ssm_slots[vi] : static_cast<uint64_t>(detail::load_ssm_slot(a, vi));
+                const uint64_t slot_b = compact_holes ? (packed & 0x0000FFFFFFFFFFFFull) : packed;
+#else
+                const uint64_t slot_b = (vi < 64u) ? ssm_slots[vi] : static_cast<uint64_t>(detail::load_ssm_slot(a, vi));
+#endif
                 __gm__ bf16* h0_src = const_cast<__gm__ bf16*>(
                     a.h0_gm + slot_b * static_cast<uint64_t>(a.stride_slot_elems) +
                     static_cast<uint64_t>(a.h0_offset + hl0) * H0_ELEMS);
@@ -762,8 +877,13 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
                 }
             }
             for (uint32_t k = 0u; k < prefill; ++k) {
-                uint32_t b, hl0, cnt;
-                detail::decode_diag_chunk<G, DIAG_STEP>(k, blk, a.num_cores, a.B, a.c, b, hl0, cnt);
+                uint32_t vi, hl0, cnt;
+                detail::decode_paired_or_diag_chunk<G, DIAG_STEP>(do_paired, cpb, k, blk, a.num_cores, eff_B, a.c, vi, hl0, cnt);
+#if MKDA_ENABLE_TP
+                const uint32_t b = compact_holes ? static_cast<uint32_t>(ssm_slots[vi] >> 48) : vi;
+#else
+                const uint32_t b = vi;
+#endif
                 const uint32_t idx0 = b * a.c + hl0;
                 __gm__ bf16* kq_src = const_cast<__gm__ bf16*>(a.ws_kq_gm + static_cast<uint64_t>(idx0) * KQ2_ELEMS);
                 if constexpr (KQIsNZ) {
@@ -786,9 +906,16 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
         } else {
             (void)wait_kq_fid;
             for (uint32_t k = 0u; k < prefill; ++k) {
-                uint32_t b, hl0, cnt;
-                detail::decode_diag_chunk<G, DIAG_STEP>(k, blk, a.num_cores, a.B, a.c, b, hl0, cnt);
-                const uint64_t slot_b = (b < 64u) ? ssm_slots[b] : static_cast<uint64_t>(detail::load_ssm_slot(a, b));
+                uint32_t vi, hl0, cnt;
+                detail::decode_paired_or_diag_chunk<G, DIAG_STEP>(do_paired, cpb, k, blk, a.num_cores, eff_B, a.c, vi, hl0, cnt);
+#if MKDA_ENABLE_TP
+                const uint64_t packed = compact_holes ? ssm_slots[vi] : static_cast<uint64_t>(detail::load_ssm_slot(a, vi));
+                const uint32_t b = compact_holes ? static_cast<uint32_t>(packed >> 48) : vi;
+                const uint64_t slot_b = compact_holes ? (packed & 0x0000FFFFFFFFFFFFull) : packed;
+#else
+                const uint32_t b = vi;
+                const uint64_t slot_b = (vi < 64u) ? ssm_slots[vi] : static_cast<uint64_t>(detail::load_ssm_slot(a, vi));
+#endif
                 detail::issue_burst_mte2_split2<KQIsNZ>(
                     a,
                     detail::l1_ptr<bf16>(static_cast<uint64_t>(k) * H0_SLOT_B),
@@ -800,8 +927,13 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
         uint32_t step = 0u;
         for (uint32_t bi = 0u; bi < my_chunks; ++bi) {
             const uint32_t s = bi % L1_SLOTS;
-            uint32_t b, hl0, cnt;
-            detail::decode_diag_chunk<G, DIAG_STEP>(bi, blk, a.num_cores, a.B, a.c, b, hl0, cnt);
+            uint32_t vi, hl0, cnt;
+            detail::decode_paired_or_diag_chunk<G, DIAG_STEP>(do_paired, cpb, bi, blk, a.num_cores, eff_B, a.c, vi, hl0, cnt);
+#if MKDA_ENABLE_TP
+            const uint32_t b = compact_holes ? static_cast<uint32_t>(ssm_slots[vi] >> 48) : vi;
+#else
+            const uint32_t b = vi;
+#endif
             const uint32_t idx0 = b * a.c + hl0;
 
             __cbuf__ bf16* h0_slot = detail::l1_ptr<bf16>(static_cast<uint64_t>(s) * H0_SLOT_B);
@@ -905,10 +1037,16 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
             if (bi + L1_SLOTS < my_chunks) {
                 detail::p_arrive<PIPE_MTE1, PIPE_MTE2>(s);
                 detail::p_wait<PIPE_MTE1, PIPE_MTE2>(s);
-                uint32_t nb, nhl0, ncnt;
-                detail::decode_diag_chunk<G, DIAG_STEP>(
-                    bi + L1_SLOTS, blk, a.num_cores, a.B, a.c, nb, nhl0, ncnt);
-                const uint64_t nslot = (nb < 64u) ? ssm_slots[nb] : static_cast<uint64_t>(detail::load_ssm_slot(a, nb));
+                uint32_t nvi, nhl0, ncnt;
+                detail::decode_paired_or_diag_chunk<G, DIAG_STEP>(do_paired, cpb, bi + L1_SLOTS, blk, a.num_cores, eff_B, a.c, nvi, nhl0, ncnt);
+#if MKDA_ENABLE_TP
+                const uint64_t npacked = compact_holes ? ssm_slots[nvi] : static_cast<uint64_t>(detail::load_ssm_slot(a, nvi));
+                const uint32_t nb = compact_holes ? static_cast<uint32_t>(npacked >> 48) : nvi;
+                const uint64_t nslot = compact_holes ? (npacked & 0x0000FFFFFFFFFFFFull) : npacked;
+#else
+                const uint32_t nb = nvi;
+                const uint64_t nslot = (nvi < 64u) ? ssm_slots[nvi] : static_cast<uint64_t>(detail::load_ssm_slot(a, nvi));
+#endif
                 detail::issue_burst_mte2_split2<KQIsNZ>(a, h0_slot, kq_slot, nb, nslot, nhl0, ncnt, s, cur_nz_cnt);
             }
         }
@@ -921,11 +1059,24 @@ static __aicore__ __attribute__((noinline)) void aic_run_n12_cubeh0_split2_impl(
 template <uint32_t G = 3u, uint32_t L1_SLOTS = 4u, uint32_t DIAG_STEP = 7u, bool KQIsNZ = false, bool PreloadH0BeforeWaitKQ = false>
 __aicore__ inline void aic_run_n12_cubeh0_split2(
     const CubeH0PanelArgs& a, uint32_t blk, uint32_t wait_kq_fid = 0u
+#if MKDA_ENABLE_SEQ_GATHER
+    , uint32_t ssm_idx_len = 0xFFFFFFFFu, uint32_t rec_pool_size = 0xFFFFFFFFu
+#endif
 ) {
     if (__builtin_expect(a.is_fp16, 0)) {
-        aic_run_n12_cubeh0_split2_impl<G, L1_SLOTS, DIAG_STEP, KQIsNZ, PreloadH0BeforeWaitKQ, true>(a, blk, wait_kq_fid);
+        aic_run_n12_cubeh0_split2_impl<G, L1_SLOTS, DIAG_STEP, KQIsNZ, PreloadH0BeforeWaitKQ, true>(
+            a, blk, wait_kq_fid
+#if MKDA_ENABLE_SEQ_GATHER
+            , ssm_idx_len, rec_pool_size
+#endif
+        );
     } else {
-        aic_run_n12_cubeh0_split2_impl<G, L1_SLOTS, DIAG_STEP, KQIsNZ, PreloadH0BeforeWaitKQ, false>(a, blk, wait_kq_fid);
+        aic_run_n12_cubeh0_split2_impl<G, L1_SLOTS, DIAG_STEP, KQIsNZ, PreloadH0BeforeWaitKQ, false>(
+            a, blk, wait_kq_fid
+#if MKDA_ENABLE_SEQ_GATHER
+            , ssm_idx_len, rec_pool_size
+#endif
+        );
     }
 }
 

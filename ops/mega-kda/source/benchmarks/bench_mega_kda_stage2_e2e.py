@@ -2,7 +2,7 @@
 """Inside-NPUGraph E2E A/B Benchmark for Stage 1 (Low-Rank Gate) + Stage 2 (Index Prep + Native int64 + 2D) Fusion.
 
 Compares exact SGLang per-layer pre-KDA + KDA pipelines inside NPUGraph:
-  [A] Baseline (Zero-Copy):
+  [A] Baseline (v5.8 Zero-Copy):
       1. Index prep small ops: Sub + Greater + ClipByValueV2 x2 + SelectV2 + Cast x4 + Fill + ZerosLike x2
       2. External 2-stage low-rank gate: MatMulV3 x2 (hidden @ gate_a^T, ga @ gate_b^T)
       3. mega_recurrent_kda(padded_3d, ..., output_gate=gate)

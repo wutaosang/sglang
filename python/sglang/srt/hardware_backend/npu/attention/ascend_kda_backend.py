@@ -364,6 +364,38 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             self.kda_batches: dict[int, KdaTPBatch] = {}
             self.kda_width = get_spec().speculative_num_draft_tokens or 1
             prepare_kda_tp_modules(model_runner.model, self.state_pool, self.kda_width)
+            # Static inputs of the RC11 dispatch-signature check, read once
+            # from the first KDA layer and the real pool so the signature the
+            # ranks compare is the one the launch resolves.
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                _kda_modules,
+                _projection_in_nz,
+            )
+
+            first = _kda_modules(model_runner.model)[0]
+            bundles = getattr(first.attn, "_megakda_weights", None)
+            self.kda_tp_dispatch = {
+                "num_heads": int(first.local_num_heads),
+                "weight_nd": not (
+                    bundles and _projection_in_nz(bundles[0].qkv_weight)
+                ),
+                "has_replayssm": self.kda_width > 1,
+                "rec_state_is_bf16": self.state_pool.mamba_cache.temporal.dtype
+                == torch.bfloat16,
+            }
+
+    def check_kda_tp_dispatch(self, bucket: int):
+        """RC11: agree on the kernel dispatch of a fused bucket before capture.
+
+        Host collective (``all_gather_object`` over the KDA CPU group): only
+        call it from a loop every rank executes identically, i.e. the graph
+        runner's capture order, never from per-rank metadata preparation. A
+        non-fused bucket never launches the in-kernel AllGather, so it is skipped.
+        """
+        comm = getattr(self, "kda_tp_comm", None)
+        if comm is None or bucket * self.kda_width > comm.max_local_tokens:
+            return
+        comm.check_dispatch_consensus(bucket, self.kda_width, **self.kda_tp_dispatch)
 
     def _prepare_kda_owner(self, batch: ForwardBatch):
         # Neither touch CSA request ids nor infer padding from sequence length:

@@ -1,14 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM target-only MegaKDA Mode B (rank-major HCCS TP8).
+"""GLM target-only MegaKDA Mode B (rank-major HCCS TP8), MegaKDA-CCE v6.6-RC13-S4D.
 
 Set SGLANG_NPU_MEGAKDA_TP_FUSION=1 and point SGL_MEGA_KDA_CCE_SO at
-libmega_kda_cce.so. SGLang initializes the TP context using its native ops.
-The KDA group owns the symmetric arena and device epoch across all layers,
-backends and graph captures. Never reset the epoch between replays.
+libmega_kda_cce.so (v6.6-RC13-S4D; the op ABI is unchanged since RC2 of
+v6.6). SGLang
+initializes the TP context using its native ops. The KDA group owns the
+symmetric arena and device epoch across all layers, backends and graph
+captures. Never reset the epoch between replays.
+
+RC11 adds two cross-rank guards that this module mirrors from the operator's
+own ``KdaTpCommContext``: the arena setup requires the same effective AI Core
+quota on every rank, and ``check_kda_tp_dispatch`` verifies, once per captured
+bucket on the capture stream, that every rank resolves the same kernel
+dispatch and P2P barrier protocol. Either mismatch would otherwise surface as
+a device-side HCCS signal poll that never completes.
+
+The kernel takes the rank-local BF16 activation and quantizes it to MXFP8
+across all AIVs *before* the AllGather (RC9 ``tp_g2_quant_bf16_local_pp``), so
+no host-side pre-quantization is needed for the halved gather payload; a
+pre-quantized FP8 activation plus ``hidden_states_scale`` stays accepted.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -26,6 +41,32 @@ logger = logging.getLogger(__name__)
 _MAX_SEQ_LEN = 16  # mega_kda_params.h MAX_S
 _SYM_MAGIC = 0x4B4441545053594D  # MegaKDA-CCE KDA TP symmetric arena
 _IPC_KEY_BYTES = 128
+# torch.ops.cce entries RC11 registers on top of the RC2 arena ops.
+_RC11_OPS = ("kda_tp_get_effective_cores", "kda_tp_query_dispatch_signature")
+# SHA256 of libmega_kda_cce.so in sgl-kernel-npu-mega-kda-v6.6-RC13-S4D-ascend950.
+_SO_SHA256 = "47d6dd3b8b526a9fc89fe337d24750cfc8ad7a05fbb1d52b62103445c04a35a4"
+# Dispatch signature fields, in the order torch.ops.cce.kda_tp_query_dispatch_signature
+# returns them (mega_kda_cce.py, RC11).
+_DISPATCH_FIELDS = (
+    "num_cores",
+    "B",
+    "num_groups",
+    "group_b",
+    "is_dm",
+    "is_n12_mg",
+    "protocol_id",
+    "use_tp_ilv",
+    "use_rc4_tilepipe",
+    "launch_flags",
+)
+
+
+def _sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _gather_stage(group, step, *args):
@@ -57,6 +98,18 @@ class _KdaTpComm:
         self._group = None
         try:
             devices = _gather_stage(group, self._allocate)
+            # RC11: every rank must run the kernel with the same effective AI
+            # Core quota, or the AIC/AIV pairing and the P2P barrier protocol
+            # diverge between ranks and the in-kernel AllGather deadlocks.
+            cores = [quota for _, _, quota in devices]
+            if len(set(cores)) > 1:
+                raise RuntimeError(
+                    "MegaKDA Mode B requires the same effective AI Core quota on "
+                    f"every TP rank, got per-rank effective_cores={cores}. Align "
+                    "torch.npu.set_stream_limit, device resource limits and "
+                    "MEGAKDA_NUM_AI_CORES across all ranks."
+                )
+            self.effective_cores = cores[self.rank]
             keys = _gather_stage(group, self._export, devices)
             # From this point, even a partial import needs collective teardown.
             self._group = group
@@ -92,12 +145,14 @@ class _KdaTpComm:
         )
         if rc:
             raise RuntimeError(f"kda_tp_write_sym_header returned {rc}")
-        return torch.npu.current_device(), os.getpid()
+        device = torch.npu.current_device()
+        quota = int(cce.kda_tp_get_effective_cores(int(device)))
+        return int(device), os.getpid(), quota
 
     def _export(self, devices):
         cce = torch.ops.cce
         local_device = devices[self.rank][0]
-        for device, _ in devices:
+        for device, _, _ in devices:
             if device != local_device:
                 # Other communicators may already have enabled this peer.
                 cce.kda_tp_enable_peer_access(device)
@@ -113,7 +168,7 @@ class _KdaTpComm:
         self._local_key = result[:_IPC_KEY_BYTES]
         if flags == 0:
             pids = torch.tensor(
-                [pid for _, pid in devices], dtype=torch.int32, device="cpu"
+                [pid for _, pid, _ in devices], dtype=torch.int32, device="cpu"
             )
             rc = cce.kda_tp_ipc_set_import_pids(self._local_key, pids)
             if rc:
@@ -143,6 +198,58 @@ class _KdaTpComm:
         self.epoch = torch.zeros(1, dtype=torch.int64, device=device)
         # Publish these tensors only after they are visible to capture and eager streams.
         torch.npu.synchronize()
+
+    def check_dispatch_consensus(
+        self,
+        b_local,
+        seq_len,
+        *,
+        num_heads=12,
+        weight_nd=True,
+        has_replayssm=True,
+        rec_state_is_bf16=True,
+        gate_rank=128,
+    ):
+        """RC11 guard: every rank must resolve the same kernel dispatch for a shape.
+
+        Call once per captured bucket on the stream the kernel is captured
+        on (and never from a rank-local path such as bucket creation: the
+        ``all_gather_object`` below is a host collective). The op returns the
+        dispatch the kernel would pick for this shape on the active stream;
+        a mismatch means the ranks would run different barrier protocols and
+        the device-side HCCS signal poll would never complete, so fail here.
+        Returns the local signature.
+        """
+        cce = torch.ops.cce
+        device = torch.device("npu", torch.npu.current_device())
+        signature = cce.kda_tp_query_dispatch_signature(
+            int(b_local),
+            int(seq_len),
+            int(num_heads),
+            int(self.hidden_size),
+            int(self.world_size),
+            bool(weight_nd),
+            bool(has_replayssm),
+            bool(rec_state_is_bf16),
+            False,  # has_seq_gather: Mode B never packs
+            True,  # is_mxfp8: required by _preflight
+            int(gate_rank),
+            int(device.index if device.index is not None else torch.npu.current_device()),
+        )
+        mine = tuple(int(x) for x in signature.tolist())
+        all_sigs = self._group.all_gather_object(mine)
+        if any(sig != mine for sig in all_sigs):
+            detail = ", ".join(
+                f"rank{r}={dict(zip(_DISPATCH_FIELDS, sig))}"
+                for r, sig in enumerate(all_sigs)
+            )
+            raise RuntimeError(
+                "MegaKDA Mode B dispatch signature mismatch "
+                f"(b_local={b_local}, seq_len={seq_len}, num_heads={num_heads}): "
+                f"{detail}. Align stream core limits and MEGAKDA_* flags across "
+                "all TP ranks before launch."
+            )
+        return mine
 
     def _unmap_peers(self):
         failed = {}
@@ -230,6 +337,13 @@ def _preflight(model, group, width):
             raise ValueError(
                 f"MegaKDA needs ReplaySSM ring length divisible by 8 and <= 64, got {length}"
             )
+        if width == 8 and length > 16:
+            # v6.6-RC13-S4D S=8 calling contract (MANIFEST s8_calling_contract):
+            # the specialized TP8 path takes ReplaySSM ring_len in {8, 16}.
+            raise ValueError(
+                "MegaKDA Mode B with T=8 needs ReplaySSM ring length 8 or 16, got "
+                f"{length}; lower --linear-replayssm-cache-len"
+            )
     elif mamba.enable_linear_replayssm:
         raise ValueError(
             "MegaKDA single-token decode updates state directly, disable --enable-linear-replayssm"
@@ -241,7 +355,22 @@ def _preflight(model, group, width):
     ):
         raise ValueError("MegaKDA Mode B requires MegaKDA verify and the CCE backend")
     library = mega_kda_cce.load_library()
-    logger.info("MegaKDA Mode B library %s", library)
+    # RC11 registers the quota / dispatch-signature ops the arena setup and
+    # the pre-capture guard below are built on; an RC2..RC10 build must be
+    # rejected here, before any rank allocates IPC memory.
+    missing = [op for op in _RC11_OPS if not hasattr(torch.ops.cce, op)]
+    if missing:
+        raise ValueError(
+            "MegaKDA Mode B needs libmega_kda_cce.so v6.6-RC11 or newer "
+            f"(vendored: v6.6-RC13-S4D): torch.ops.cce lacks {missing} (loaded {library})"
+        )
+    digest = _sha256_of(library) if os.path.isfile(library) else None
+    logger.info(
+        "MegaKDA Mode B library %s sha256=%s%s",
+        library,
+        digest,
+        " (matches v6.6-RC13-S4D)" if digest == _SO_SHA256 else "",
+    )
     modules = prepare_kda_tp_weights(model, width, fused=True)
     for module in modules:
         _validate_layer(module)
@@ -284,16 +413,25 @@ def initialize_kda_tp(model, group, width):
 
     group.kda_tp_comm = _KdaTpComm(group, tokens)
     logger.info(
-        "MegaKDA Mode B ranks=%s T=%d max_local_tokens=%d arena_bytes=%d",
+        "MegaKDA Mode B ranks=%s T=%d max_local_tokens=%d arena_bytes=%d "
+        "effective_cores=%d",
         group.ranks,
         width,
         group.kda_tp_comm.max_local_tokens,
         group.kda_tp_comm.total_sym_bytes,
+        group.kda_tp_comm.effective_cores,
     )
 
 
 def run_megakda_tp(comm, layer, cache, rows, x):
-    """Launch once on local BF16 activations. The kernel returns the reduced shard."""
+    """Launch once on local BF16 activations. The kernel returns the reduced shard.
+
+    The canonical entry (RC11+): the kernel quantizes the BF16 rows to MXFP8 on all
+    AIVs before the AllGather, so the gathered payload is already halved and no
+    host pre-quantization runs here. The result is written into (and returned
+    as) one bucket-private ``rows.out_local`` buffer, so every layer of the
+    bucket and every graph replay shares a stable address.
+    """
     tokens = rows.bucket * rows.width
     if (
         not 0 < tokens <= comm.max_local_tokens
@@ -303,13 +441,20 @@ def run_megakda_tp(comm, layer, cache, rows, x):
         raise ValueError(
             "MegaKDA Mode B needs a nonempty local BF16 [B*T,H] bucket within IPC capacity"
         )
+    out = rows.out_local
+    if out is None:
+        # Allocated at the first launch of the bucket (the graph runner's warm
+        # run precedes capture), then reused by every layer and replay.
+        rows.out_local = out = torch.empty(
+            (tokens, comm.hidden_size), dtype=torch.bfloat16, device=x.device
+        )
     w = layer._megakda_weights[0]
     rawv, rawk, g, beta = (
         megakda_verify._replayssm_ring(cache) if rows.width > 1 else (None,) * 4
     )
     # No seq_gather_*, query_start_loc or separate projection reduction.
     # Each -1 skips all state writes, including writes to the raw replay ring.
-    return torch.ops.cce.mega_recurrent_kda(
+    result = torch.ops.cce.mega_recurrent_kda(
         x.contiguous(),
         w.qkv_weight,
         w.decay_a_weight,
@@ -348,4 +493,9 @@ def run_megakda_tp(comm, layer, cache, rows, x):
         tp_rank=comm.rank,
         tp_world_size=comm.world_size,
         tp_epoch=comm.epoch,
+        out=out,
     )
+    if result.data_ptr() != out.data_ptr():
+        # Tensor(g!) contract: the residual add must read the buffer we own.
+        raise RuntimeError("MegaKDA Mode B did not return the out_local buffer")
+    return result

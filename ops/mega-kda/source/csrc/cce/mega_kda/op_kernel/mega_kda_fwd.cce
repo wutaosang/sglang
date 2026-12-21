@@ -56,6 +56,26 @@
 #define CCE_MEGA_KDA_DEFINE_COMMIT_KERNEL 1
 #endif
 
+#if defined(CCE_MEGA_KDA_TP_GEN) && (CCE_MEGA_KDA_TP_GEN != 0)
+// Isolate dedicated TP-generalization kernel symbols from v6.6-RC11 B=128 S=6 *_tp TUs.
+#define mega_kda_cce_kernel              mega_kda_cce_tp_gen_kernel
+#define mega_kda_stream_g1_kernel        mega_kda_stream_g1_tp_gen_kernel
+#define mega_kda_stream_g1_dual_m_kernel mega_kda_stream_g1_dual_m_tp_gen_kernel
+#define mega_kda_n12_mg_kernel           mega_kda_n12_mg_tp_gen_kernel
+#elif defined(CCE_MEGA_KDA_ENABLE_TP) && (CCE_MEGA_KDA_ENABLE_TP != 0)
+// Isolate weak __global__ kernel symbols and ACLRT stub registrations from baseline RC5 and RC1 *_sg TUs.
+#define mega_kda_cce_kernel              mega_kda_cce_tp_kernel
+#define mega_kda_stream_g1_kernel        mega_kda_stream_g1_tp_kernel
+#define mega_kda_stream_g1_dual_m_kernel mega_kda_stream_g1_dual_m_tp_kernel
+#define mega_kda_n12_mg_kernel           mega_kda_n12_mg_tp_kernel
+#elif defined(CCE_MEGA_KDA_ENABLE_SEQ_GATHER) && (CCE_MEGA_KDA_ENABLE_SEQ_GATHER != 0)
+// Isolate weak __global__ kernel symbols and ACLRT stub registrations from the 18 baseline RC5 TUs.
+#define mega_kda_cce_kernel              mega_kda_cce_sg_kernel
+#define mega_kda_stream_g1_kernel        mega_kda_stream_g1_sg_kernel
+#define mega_kda_stream_g1_dual_m_kernel mega_kda_stream_g1_dual_m_sg_kernel
+#define mega_kda_n12_mg_kernel           mega_kda_n12_mg_sg_kernel
+#endif
+
 #include "mega_kda_kernel.h"
 
 extern "C" aclError CCE_MEGA_KDA_LAUNCHER_NAME(

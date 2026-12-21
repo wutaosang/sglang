@@ -5,7 +5,7 @@
 > - **原生 MXFP8 (`F8_E4M3` + OCP `E8M0` block-32 scale) 硬件双引擎 GEMM**：`qkv_proj`（拼接 `[3*P, H]`）、`o_proj`、`f_a_proj`、`g_a_proj`、`b_proj` 全面支持 MXFP8，同时保留 `f_b_proj` 与 `g_b_proj` 为高精度 **BF16**（各自独立可选 ND 或 `FRACTAL_NZ`）；
 > - **ND 与 `FRACTAL_NZ` 双排布零误差支持**：原生接受原始 ND 权重与 `npu_format_cast(w, 29)` 转后的 `FRACTAL_NZ` 权重，ND 与 NZ 数值 **`0.00e+00` 逐位一致**；
 > - **片上 64-AIV 动态量化 + 预量化 FP8 双入口**：可直接传常规 BF16 `hidden_states`（核内 `vmxfp4v2 + vcvt.bf16.f8e4m3` 与 `npu_dynamic_mx_quant` 0 字节偏差，支持 2D ragged `query_start_loc`），或直接传上游预量化 `F8_E4M3` `hidden_states` + `hidden_states_scale` 跳过入口量化；Scale 同时接受 `uint8` / `float8_e8m0fnu` 与 2D `[Out, In//32]` / 3D `[Out, In//64, 2]`；详见 §2.4。
-> **全栈融合能力（全部完整继承，与 MXFP8 正交组合）**：
+> **v5.9 全栈融合能力（全部完整继承，与 MXFP8 正交组合）**：
 > - **Stage 1 核内融合两级低秩 Output Gate**：传入 `output_gate_a_weight [r, H]` + `output_gate_b_weight [P, r]`（或整块 `[P_total, r]` 配 `head_start/head_end`），跳过核外两次 `MatMulV3`（省 `14.12 us/层`，支持 NZ/ND 任意组合）；
 > - **Stage 2 核内吸收全部索引准备与 2D Ragged Padding 小算子**（省 `~25 us/层`）：
 >   - 全部索引张量原生支持 `int64` / `int32`（零 `Cast`）；
@@ -17,7 +17,7 @@
 > - `head_start=None, head_end=None` 支持多 Head-Group 整块未切片权重零拷贝（含 `qkv`、`o_proj`、`fb`、`w_z`、`w_gate_b`、`beta`、`conv1d_weight`、`conv_state`、`output_gate`、`A_log`、`dt_bias`）。
 > **覆盖两种 SGLang 运行模式**：
 > 1. **ReplaySSM 模式（`--enable-linear-replayssm-spec`）**：0 `intermediate_ssm`（省 87.5%–93.75% 状态显存），单核融合惰性重放，`B=16, S=6, N=96, H=7168, BF16, ext=1, a=0` 达 **`275.8–279.6 us` (NZ) / `318.0 us` (ND)**（32 AIC 推算 `~242 us`）。
-> 2. **非 ReplaySSM 模式（方案 B 双池零拷贝 + 原生 5D `intermediate_ssm`）**：保留 `temporal + intermediate_ssm` 双池的前提下，通过 **`initial_state_source` + `initial_state_indices` + 原生 5D `recurrent_state`** 彻底消灭 SGLang 侧全部 3 处 `aclnnIndexSelect / index_copy` 拷贝与 `view(-1)` 连续性限制，配合核内 2×32 KB BF16 乒乓 MTE3 与 FP32 BIU 去争抢，端到端提速 **`1.80x–2.51x`**（`B=16, S=6, N=96, NZ BF16`: **`694.3 -> 348.8 us`，单层省 `345.5 us`，69 层省 `23.8 ms`/步**；`NZ FP32`: **`1090.8 -> 449.8 us`，69 层省 `44.2 ms`/步**）。
+> 2. **非 ReplaySSM 模式（v5.7 方案 B 双池零拷贝 + 原生 5D `intermediate_ssm`）**：保留 `temporal + intermediate_ssm` 双池的前提下，通过 **`initial_state_source` + `initial_state_indices` + 原生 5D `recurrent_state`** 彻底消灭 SGLang 侧全部 3 处 `aclnnIndexSelect / index_copy` 拷贝与 `view(-1)` 连续性限制，配合核内 2×32 KB BF16 乒乓 MTE3 与 FP32 BIU 去争抢，端到端提速 **`1.80x–2.51x`**（`B=16, S=6, N=96, NZ BF16`: **`694.3 -> 348.8 us`，单层省 `345.5 us`，69 层省 `23.8 ms`/步**；`NZ FP32`: **`1090.8 -> 449.8 us`，69 层省 `44.2 ms`/步**）。
 > **可运行完整样例**：[`examples/example_replayssm_no_intermediate.py`](../examples/example_replayssm_no_intermediate.py)（ReplaySSM 无 `intermediate_ssm`）与 [`tests/test_mega_kda_dual_pool.py`](../tests/test_mega_kda_dual_pool.py)（方案 B 非 ReplaySSM 双池 + 5D `intermediate_ssm` 全套契约测试）。
 
 ---
@@ -28,7 +28,7 @@
 
 | 方案 | KDA 状态池大小 | 每轮每 `(req, head)` 状态 HBM 流量 | Kernel 数量 / 层 | Radix `extra_buffer` | 典型大 Batch 延迟 (`TP16-mb32`, ND) |
 | :--- | :--- | :--- | :--- | :--- |---:|
-| **旧方案：Snapshot-All** (`ref` / v5 默认) | `max_reqs × S × 64 KB`（`8×`） | `1` 读 + `8` 写 = **`576 KB`** | 1 (`Verify`) + `move_intermediate_cache_kda` | 支持 | `1434.9 us` (CB) / `932.3 us` (v5) |
+| **旧方案：Snapshot-All** (`cannbot` / v5 默认) | `max_reqs × S × 64 KB`（`8×`） | `1` 读 + `8` 写 = **`576 KB`** | 1 (`Verify`) + `move_intermediate_cache_kda` | 支持 | `1434.9 us` (CB) / `932.3 us` (v5) |
 | **路径 B：标准 2-Phase ReplaySSM**（GPU 当前路线） | `max_reqs × 1 × 64 KB`（**省 87.5%**）+ `~8 KB` ring | Verify(`1` 读 + `8 KB` 写) + Commit(`1` 读 + `8 KB` 读 + `1` 写) = **`208 KB`** | 1 (`Verify`) + 1 (`commit_kda_replayssm`) | 支持 | `~730 + 217 = 947 us` |
 | **路径 A：MegaKDA v5 融合惰性 ReplaySSM（推荐）** | `max_reqs × 1 × 64 KB`（**省 87.5%**）+ `~8 KB` ring | **单核内** `1` 读 + `~4 KB` 读 + `1` 异步写 + `8 KB` 写 = **`~140 KB`（降 76%）** | **1 (`mega_recurrent_kda`，稳态 0 额外 commit)** | **核内原生支持** | **`792.8 us`（`1.81x` vs CB，比路径 B 快 `154.7 us/层`！）** |
 
@@ -52,22 +52,22 @@
 from sgl_kernel_npu.operators.attention.kda import mega_recurrent_kda
 
 output = mega_recurrent_kda(
-    # --- 原有 21 个参数（位置与签名 100% 向后兼容；放宽 hidden_states 2D 与 acc 可选 None；v6.0 支持 MXFP8 权重与预量化 FP8 输入） ---
+    # --- 原有 21 个参数（位置与签名 100% 向后兼容；v5.9 放宽 hidden_states 2D 与 acc 可选 None；v6.0 支持 MXFP8 权重与预量化 FP8 输入） ---
     hidden_states: torch.Tensor,                             # 3D [B, S, H] 或 2D [T, H] BF16 ND；v6.0 MXFP8 亦可直接传预量化 F8_E4M3 + hidden_states_scale
     qkv_projection_weight: torch.Tensor,                     # [3*P, H]（或整块 [3*P_total, H]）BF16 或 F8_E4M3（ND 或 FRACTAL_NZ）
     decay_projection_a_weight: torch.Tensor,                 # [128, H]           BF16 或 F8_E4M3（ND 或 FRACTAL_NZ）
     decay_projection_b_weight: torch.Tensor,                 # [P, 128]           BF16（MXFP8 模式下仍为 BF16，ND/NZ 独立可选）
     beta_projection_weight: torch.Tensor,                    # [N, H]             BF16 或 F8_E4M3（ND 或 FRACTAL_NZ）
     output_gate_projection_weight: Optional[torch.Tensor],   # [P, H]             BF16 ND/NZ（传 output_gate 或低秩 gate_a/b 时可传 None；MXFP8 仅用低秩或外部 gate）
-    output_norm_weight: torch.Tensor,                        # [128]              FP32 或 BF16 ND（零拷贝支持 BF16）
+    output_norm_weight: torch.Tensor,                        # [128]              FP32 或 BF16 ND（v5.8 零拷贝支持 BF16）
     output_projection_weight: torch.Tensor,                  # [H, P] 或整块 [H, P_total] / strided ND BF16 或 F8_E4M3（ND 或 FRACTAL_NZ）
-    conv1d_weight: torch.Tensor,                             # [3*P,1,4] / strided [3,N,4,128] (4*P,512,1,4) / [3,N,128,4] / [4,3*P] / [3,4,128] BF16 或 FP32 ND（支持 FP32）
+    conv1d_weight: torch.Tensor,                             # [3*P,1,4] / strided [3,N,4,128] (4*P,512,1,4) / [3,N,128,4] / [4,3*P] / [3,4,128] BF16 或 FP32 ND（v5.9 支持 FP32）
     conv_state: torch.Tensor,                                # [C, L_conv>=S+2, 3*P]（或整块 3*P_total）BF16 或 FP32 ND (in-place)
     recurrent_state: torch.Tensor,                           # 4D [R, N, 128, 128] 或 5D [R_int, L>=S, N, 128, 128] FP32/BF16 ND (in-place)
-    conv_state_indices: torch.Tensor,                        # [<=B] INT32/INT64（原生 int64 零 Cast + 未钳制 OOB 核内保护 + 短索引）
-    ssm_state_indices: torch.Tensor,                         # [<=B] (ReplaySSM 或 5D) 或 [<=B*S] (4D) INT32/INT64（原生 int64 + OOB 保护）
-    conv_num_accepted_tokens: Optional[torch.Tensor],        # [<=B] INT32/INT64 或 None（v6.x: None 默认全 1）
-    num_accepted_tokens: Optional[torch.Tensor],             # [<=B] INT32/INT64 或 None（v6.x: None -> ReplaySSM 默认 0，Legacy 默认 1）
+    conv_state_indices: torch.Tensor,                        # [<=B] INT32/INT64（v5.9 原生 int64 零 Cast + 未钳制 OOB 核内保护 + 短索引）
+    ssm_state_indices: torch.Tensor,                         # [<=B] (ReplaySSM 或 5D) 或 [<=B*S] (4D) INT32/INT64（v5.9 原生 int64 + OOB 保护）
+    conv_num_accepted_tokens: Optional[torch.Tensor],        # [<=B] INT32/INT64 或 None（v5.9: None 默认全 1）
+    num_accepted_tokens: Optional[torch.Tensor],             # [<=B] INT32/INT64 或 None（v5.9: None -> ReplaySSM 默认 0，Legacy 默认 1）
     A_log: torch.Tensor,                                     # [N] 或 [1,1,N,1]（或整块 [N_total]）FP32 或 BF16
     dt_bias: torch.Tensor,                                   # [N, 128] / [N*128] / [1,1,N,128]（或整块 [N_total, 128]）FP32 或 BF16
     scale: float,                                            # 128 ** -0.5
@@ -85,19 +85,19 @@ output = mega_recurrent_kda(
     replayssm_steps_to_track: Optional[torch.Tensor] = None, # [<=B] INT32/INT64（可选 0..acc-1 跨边界步号；<0 跳过）
     pad_slot_id: Optional[int] = None,                       # None 时：ReplaySSM / 双池 Scheme B / 5D recurrent_state 默认 -1；旧 4D 单池默认 0
 
-    # --- 新增：非 ReplaySSM 双池零拷贝初态源（方案 B；仅非 ReplaySSM 模式可用） ---
+    # --- v5.7 新增：非 ReplaySSM 双池零拷贝初态源（方案 B；仅非 ReplaySSM 模式可用） ---
     initial_state_source: Optional[torch.Tensor] = None,     # [R_src, N, 128, 128] FP32 或 BF16 ND（只读！dtype 独立于 recurrent_state！）
     initial_state_indices: Optional[torch.Tensor] = None,    # [<=B] INT32/INT64（指向 initial_state_source 的真实槽位，含 0，<=pad_slot_id 跳过）
 
-    # --- 新增：多 Head-Group 整块权重零拷贝范围 [head_start, head_end)（默认 None 不切片） ---
+    # --- v5.8 新增：多 Head-Group 整块权重零拷贝范围 [head_start, head_end)（默认 None 不切片） ---
     head_start: Optional[int] = None,                        # 起始 head 号（0 <= head_start < head_end）
     head_end: Optional[int] = None,                          # 结束 head 号（有效头数 N = head_end - head_start <= 96）
 
-    # --- v6.x Stage 1：核内融合两级低秩 Output Gate（与 output_gate 互斥，跳过 2 次外部 MatMulV3） ---
+    # --- v5.9/v6.0 Stage 1：核内融合两级低秩 Output Gate（与 output_gate 互斥，跳过 2 次外部 MatMulV3） ---
     output_gate_a_weight: Optional[torch.Tensor] = None,     # [r, H] BF16 或 F8_E4M3（ND 或 FRACTAL_NZ，独立于主权重排布，r >= 16 && r % 16 == 0）
     output_gate_b_weight: Optional[torch.Tensor] = None,     # [P, r] 或整块 [P_total, r] BF16（MXFP8 模式下仍保持 BF16，ND/NZ 独立可选）
 
-    # --- Stage 2：核内 query_start_loc 屏蔽与原生 2D [T, H] seq_len ---
+    # --- v5.9 Stage 2：核内 query_start_loc 屏蔽与原生 2D [T, H] seq_len ---
     query_start_loc: Optional[torch.Tensor] = None,          # [B_act + 1] INT32/INT64（核内自动算 eff_s = clamp(s[b+1]-s[b], 0, S)）
     seq_len: Optional[int] = None,                           # 2D hidden_states [T, H] 时指定步长 S（3D 时可省略）
 
@@ -112,7 +112,7 @@ output = mega_recurrent_kda(
 ) -> torch.Tensor                                            # [B, S, H] 或 [T, H] BF16 ND（预量化 FP8 输入同样输出 BF16）
 ```
 
-#### SGLang 极简一行零拷贝全融合调用范式（彻底消除前置 12 小算子 + 2×MatMulV3 + 全部权重拷贝）
+#### v5.9 SGLang 极简一行零拷贝全融合调用范式（彻底消除前置 12 小算子 + 2×MatMulV3 + 全部权重拷贝）
 
 ```python
 # 直接把原始 2D hidden_states [T, H]、原始 int64 query_start_loc、未 clamp 的原始 int64 slots/scratch、
@@ -149,9 +149,9 @@ out_2d = mega_recurrent_kda(
 | `replayssm_track_indices` | `prev_mamba_track_indices[:B]` | `[B]`（可选） | `INT32` | Radix `extra_buffer` 跨检查点间隔时上一轮要保存的快照目标槽位（`<= pad_slot_id` 跳过） |
 | `replayssm_steps_to_track` | `prev_mamba_steps_to_track[:B]` | `[B]`（可选） | `INT32` | 上一轮重放中需要快照的第 `r` 步（`0 <= r < num_accepted_tokens[b]`；`-1` 跳过） |
 
-> **关键不变量与同步报错保证**：
+> **关键不变量与同步报错保证（v5.5）**：
 > 1. 4 个 ring 张量（`replayssm_rawv / rawk / g / beta`）要么全为 `None`（旧 Snapshot-All 模式），要么同时传入（ReplaySSM 模式）。
-> 2. **`N ∈ [1, 96]` 单 Head Group 直跑（EP64 DP64 / 单机 DP8 必读）**：原生支持最高 `N = 96` 个头，SGLang 侧应将 MegaKDA-CCE 的 `_head_group_size(num_heads)` 上限设为 **`96`**（`N=96` 单组直跑，**无需再拆成 `4×24`**；叠加上 `N>=24` 流式权重 L2 保护与 `S<=2` 预取后，DP96 `S=8` 再降 `-2.0%~-12.1%`、`S=1` 再降 `-10.8%~-13.6%`）。
+> 2. **`N ∈ [1, 96]` 单 Head Group 直跑（EP64 DP64 / 单机 DP8 必读）**：v5.4/v5.5 原生支持最高 `N = 96` 个头，SGLang 侧应将 MegaKDA-CCE 的 `_head_group_size(num_heads)` 上限设为 **`96`**（`N=96` 单组直跑，**无需再拆成 `4×24`**；v5.5 叠加上 `N>=24` 流式权重 L2 保护与 `S<=2` 预取后，DP96 `S=8` 再降 `-2.0%~-12.1%`、`S=1` 再降 `-10.8%~-13.6%`）。
 > 3. **`conv_state` 布局与 SGLang Ascend `MambaPool` 100% 一致**：SGLang Ascend `_init_npu_conv_state` 与 `KimiLinearStateShape` 均分配为 `[layers, pool, window, channels]`（单层 `[pool, S+2, 3*P]`），直接零转置传入即可；若在开启 MTP 扩窗（`L = S_draft + 2 > 3`）下临时执行 `S = 1` 普通 Decode，直接传零拷贝视图 **`conv_states[:, -3:, :]`**（依赖外层 32B 对齐 `stride(0)` 支持）以对齐 prefill/rollback 的右端窗口。
 > 4. **零拷贝 Strided 外层视图兼容**：若上层因其他原因仍按 head group 切片传入 `t[:, h0:h1]`（`replayssm_*`、`recurrent_state`、`conv_state`）或 `output_gate[:, :, h0*128:h1*128]` / `[:, :, h0:h1, :]`，只要内层维度连续、外层 `stride(0)` / 行 stride 非重叠且满足 32B DMA 对齐，即可直接零拷贝原地读写（**切勿调用 `.contiguous()`**，否则原地写回将落到临时副本导致丢状态）。
 > 5. **`conv_state` 与 `recurrent_state` dtype 完全解耦**：支持全部 4 种独立组合 `(BF16, FP32)`、`(BF16, BF16)`、`(FP32, FP32)`、`(FP32, BF16)`，零额外编译变体、FP32 零回退。
@@ -209,14 +209,14 @@ commit_kda_replayssm(
 
 ---
 
-### 2.3 非 ReplaySSM 零拷贝接入（方案 B：消灭全部 3 处 `aclnnIndexSelect` 与 `view(-1)` 依赖！）
+### 2.3 非 ReplaySSM 零拷贝接入（v5.7 方案 B：消灭全部 3 处 `aclnnIndexSelect` 与 `view(-1)` 依赖！）
 
 当业务阶段暂未开启 `--enable-linear-replayssm-spec`、需要保留 SGLang 现有的 `cache.temporal` + `cache.intermediate_ssm` 双池时，旧包装层会在每层 `mega_recurrent_kda` 前后执行 3 处设备侧拷贝（触发大量 `aclnnIndexSelect_GatherV2AiCore` / `index_copy_` / `Cast`，在 `B=16, S=6, N=96` 下额外消耗 **`321–641 us/层`**，69 层合计多花 **`22–44 ms/步`**！）：
 1. `temporal_src <- cache.temporal[mamba_cache_indices]`（+ 可能的 FP32/BF16 `Cast`）
 2. `conv_updates <- cache.conv[0][mamba_cache_indices]` + 写回
 3. `scratch_updates <- cache.intermediate_ssm[intermediate_state_indices]` + 写回
 
-**方案 B 通过两项内核级能力，让不开 ReplaySSM 也能做到 3/3 全部 0 Copy**：
+**v5.7 方案 B 通过两项内核级能力，让不开 ReplaySSM 也能做到 3/3 全部 0 Copy**：
 1. **`initial_state_source` + `initial_state_indices`（只读初态源）**：内核直接从 `cache.temporal[mamba_cache_indices[b]]` 读取初始状态（保证 `100%` 只读不修改），且 **`initial_state_source` 与 `recurrent_state` 的 dtype (`{FP32, BF16}`) 完全解耦**（支持全部 4 种组合 `FP32->FP32`、`BF16->BF16`、`FP32->BF16`、`BF16->FP32`，核内 `t==0` 直接完成精度转换，连外部 `Cast` 也一并消灭！）。
 2. **原生 5D `recurrent_state`（`[R_int, L>=S, N, 128, 128]`）+ `[B]` `ssm_state_indices`**：内核直接按二维独立步长 `out_slot * stride_rec_slot + t * stride_rec_step + head * 16384` 把 `t = 0..S-1` 写回 `cache.intermediate_ssm[intermediate_state_indices[b], t]`，无需再构造 `[B*S]` 索引、无需 `view(-1, N, D, D)`！
 
@@ -230,14 +230,14 @@ commit_kda_replayssm(
 >   ```
 >   物理地址按 `slot * stride_conv_slot + hist_off * (3 * P) + ch_off` 直接计算。
 > - **必须注意 `pad_slot_id` 默认值**：
->   - **方案 B（传入 `initial_state_source` 或 5D `recurrent_state`）及 ReplaySSM 模式**：`pad_slot_id` **自动默认 `-1`**（建议调用方仍显式写 `pad_slot_id=-1`）。此时 **`0` 是完全合法的活跃槽位**，仅 `slot <= -1`（SGLang `PAD_SLOT_ID = -1`）跳过读写并将该行输出置 0。
->   - **旧版 4D 单池 Legacy**（`initial_state_source=None` 且 `recurrent_state.dim()==4` 且 `replayssm_rawv=None`）：为 100% 向后兼容 `reference-dsl`，`pad_slot_id` 默认仍为 **`0`**；若在旧 4D 模式下传含 `0` 的真实槽位，**务必显式传入 `pad_slot_id=-1`**！
+>   - **v5.7 方案 B（传入 `initial_state_source` 或 5D `recurrent_state`）及 ReplaySSM 模式**：`pad_slot_id` **自动默认 `-1`**（建议调用方仍显式写 `pad_slot_id=-1`）。此时 **`0` 是完全合法的活跃槽位**，仅 `slot <= -1`（SGLang `PAD_SLOT_ID = -1`）跳过读写并将该行输出置 0。
+>   - **旧版 4D 单池 Legacy**（`initial_state_source=None` 且 `recurrent_state.dim()==4` 且 `replayssm_rawv=None`）：为 100% 向后兼容 `cannbot-dsl`，`pad_slot_id` 默认仍为 **`0`**；若在旧 4D 模式下传含 `0` 的真实槽位，**务必显式传入 `pad_slot_id=-1`**！
 > - **两项安全边界**：
 >   1. 同一 batch 内不同**活跃**请求不能共享同一个 `conv_state` 槽（并发写回会产生数据竞争），但 `-1` padding 槽允许任意多行重复且绝不访存。
 >   2. 若 `cache.conv[0]` 按最大 `S_max` 分配导致 `L_conv > S + 2`（例如 `L_conv = 10` 但当前 `S = 6`），直接零拷贝切片 **`cache.conv[0][:, -(S + 2):, :]`** 传入即可（`stride_conv_slot` 已原生支持非连续外维槽步长，且 `3 * P = 3 * N * 128` 天然满足 32B DMA 对齐），同时 `conv_num_accepted_tokens` 传全 `S`（右端对齐历史 `[L-3 : L]`，与 `conv_state_rollback` 100% 逐位一致！）。
 >
 > **Q2：如果用 `ssm_state_indices = slot * S + step` 指向 `intermediate_ssm.view(-1, N, D, D)`，是否依赖 `intermediate_ssm` 每层块连续？**
-> - **是的，4D `view(-1, ...)` 强依赖 `stride(0) == L * stride(1)` 且 `L == S`（否则 `view` 报错或触发隐式拷贝）——但 已经原生支持 5D `recurrent_state`，强烈建议直接放弃 `view(-1)` 和 `slot * S + step`！**
+> - **是的，4D `view(-1, ...)` 强依赖 `stride(0) == L * stride(1)` 且 `L == S`（否则 `view` 报错或触发隐式拷贝）——但 v5.7 已经原生支持 5D `recurrent_state`，强烈建议直接放弃 `view(-1)` 和 `slot * S + step`！**
 > - 直接把 5D **`cache.intermediate_ssm`**（`[R_int, L, N, 128, 128]`，`L >= S`）传给 `recurrent_state`，`ssm_state_indices` 直接传 **`[B]` 的 `intermediate_state_indices`**（每请求 1 个真实槽位号，含 0，`-1` 跳过）：
 >   - 核内按 `out_slot * stride_rec_slot + t * stride_rec_step + head * 16384` 独立二维寻址；
 >   - 仅要求最内层 `[N, 128, 128]` 连续、`stride(1)` 与 `stride(0)` 非重叠且 32B 对齐；
@@ -293,7 +293,7 @@ def forward_kda_mega_verify_legacy_zerocopy(
         lower_bound=float(layer.lower_bound),
         rms_norm_eps=float(layer.rms_norm_eps),
         output_gate=output_gate,
-        pad_slot_id=-1,                 # 方案 B 默认即为 -1，显式写明更清晰
+        pad_slot_id=-1,                 # v5.7 方案 B 默认即为 -1，显式写明更清晰
         initial_state_source=layer_cache.temporal,   # [R_src, N, 128, 128] 只读初态池（BF16/FP32 独立！）
         initial_state_indices=mamba_cache_indices,   # [B] 真实槽位（含 0，-1 跳过）
     )
@@ -557,7 +557,7 @@ def update_mamba_state_after_mtp_verify_lazy(
 
 ### 18-Shape 实测性能对比（Ascend 950DT NPU 7，Full-ND 权重，`H=7168, S=8, L=8, D=128`，两级低秩 `output_gate`）
 
-> 对比口径：`CB(NZ)` 为 `reference-dsl`（强制 `FRACTAL_NZ`）；`v5-Snap` 为 MegaKDA v5 Snapshot-All（Full-ND）；`Rep(a=0/4/8)` 为 MegaKDA v5 融合惰性 ReplaySSM（Full-ND，分别对应上一轮接受 `0 / 4 / 8` token）；`Path B 2-Phase` = `Rep(a=0) + Commit1L(a=4)`。
+> 对比口径：`CB(NZ)` 为 `cannbot-dsl`（强制 `FRACTAL_NZ`）；`v5-Snap` 为 MegaKDA v5 Snapshot-All（Full-ND）；`Rep(a=0/4/8)` 为 MegaKDA v5 融合惰性 ReplaySSM（Full-ND，分别对应上一轮接受 `0 / 4 / 8` token）；`Path B 2-Phase` = `Rep(a=0) + Commit1L(a=4)`。
 
 | Shape | CB Graph (NZ) | v5-Snap (ND) | Rep `a=0` (Verify) | **Rep `a=4` (稳态 ND)** | Rep `a=8` (满接受 ND) | **Rep E2E `a=4`** | Commit 1L (`a=4`) | Path B (2-Phase) | **Path A vs Path B** | **Path A vs CB** | **Path A vs v5** |
 | :--- |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -580,14 +580,28 @@ def update_mamba_state_after_mtp_verify_lazy(
 | `TP4-mb16` | 675.6 | 552.9 | 416.5 | **466.3** | 541.0 | **489.4** | 85.7 | 502.2 | **`-35.9 us`** | **1.45x** | **1.19x** |
 | `TP4-mb32` | 1367.8 | 1086.9 | 742.2 | **867.2** | 1004.1 | **1105.6** | 161.1 | 903.4 | **`-36.2 us`** | **1.58x** | **1.25x** |
 
-- **全量 18-Shape 几何均值汇总（实测）**：
+- **全量 18-Shape 几何均值汇总（v5.3 实测）**：
   - **Full-ND**：`Rep(a=0)` **`1.70x`** vs CB；**`Rep(a=4)` 稳态 `1.55x`** vs CB（`1.41x–1.99x`）；**`Rep E2E(a=4)` `1.40x`** vs CB；`Rep(a=8)` 满接受 **`1.39x`** vs CB。
   - **FRACTAL_NZ**：`Rep(a=0)` **`1.74x`** vs CB；**`Rep(a=4)` 稳态 `1.55x`** vs CB（`TP16-mb32` `766.2 us / 1.87x`、`TP8-mb32` `813.1 us / 1.61x`）；**`Rep E2E(a=4)` `1.40x`** vs CB。
-  - **路径 A（融合惰性）vs 路径 B（2-Phase）**：即使在 `Commit1L` 经三槽预取提速 `25.4%`（`215.7 -> 161.0 us`）后，**路径 A 依然在 18/18 全部完胜路径 B**（`TP16-mb32` 每层再省 **`103.2 us`**，69 层单步再省 **`7.1 ms`**），且 Full-ND 与 FRACTAL_NZ 差距缩至 **`0.5%`**（`1.005x`）！
+  - **路径 A（融合惰性）vs 路径 B（2-Phase）**：即使在 v5.3 `Commit1L` 经三槽预取提速 `25.4%`（`215.7 -> 161.0 us`）后，**路径 A 依然在 18/18 全部完胜路径 B**（`TP16-mb32` 每层再省 **`103.2 us`**，69 层单步再省 **`7.1 ms`**），且 Full-ND 与 FRACTAL_NZ 差距缩至 **`0.5%`**（`1.005x`）！
   - **大 batch 即使 100% 满接受（`acc=8` = 16 步递推）仍全面快于 v5 Snapshot-All**：`TP16-mb32` `893.7 vs 932.3 us`、`TP8-mb32` `953.3 vs 955.8 us`、`TP4-mb32` `1004.1 vs 1086.9 us`（快 `83 us`），同时 KDA 状态显存直降 **87.5%**（FP32）/ **93.75%**（BF16）！
 - 原始实测 JSON：`benchmarks/megakda_cce_replayssm_nd.json` · `benchmarks/megakda_cce_replayssm_nz.json`。
 
-### 6.1 最新实机性能基线
+### 6.1 v5.3 解耦 BF16/FP32 状态实机性能对比（Ascend 950DT NPU 7，无降频 NPUGraph，Full-ND `ext=1`）
 
-> 最新 Ascend 950DT 32-AIC 全维度（`N=96` 30 格、`TP8 N=12` 30 格、64 卡 SGLang 2D、BF16 20 格）实测数据请直接查阅根目录 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与交互式看板 [v63_roofline_dashboard.html](v63_roofline_dashboard.html)。
+| 测试场景 | v5.1 FP32 | v5.2 FP32 | **v5.3 FP32** | **FP32 vs v5.1** | v5.2 BF16 | **v5.3 BF16** | **BF16 vs v5.2** | **v5.3 BF16 vs FP32** | **v5.3 FP32c+BF16r** |
+| :--- |---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `TP16_mb1_Replay_a4` | `62.5 us` | `62.4 us` | **`62.3 us`** | **`-0.40%`** | `63.6 us` | **`63.1 us`** | **`-0.71%`** | `+1.36%` | `62.7 us` |
+| `TP16_mb8_Replay_a4` | `250.1 us` | `252.7 us` | **`247.6 us`** | **`-1.00%`** | `261.4 us` | **`251.8 us`** | **`-3.68%`** | `+1.70%` | `252.1 us` |
+| `TP16_mb32_Replay_a4` | `777.0 us` | `781.1 us` | **`759.9 us`** | **`-2.19%`** | `786.8 us` | **`754.6 us`** | **`-4.10%`** | **`-0.70%`** | **`758.9 us`** |
+| `TP8_mb1_Replay_a4` | `72.9 us` | `73.8 us` | **`71.6 us`** | **`-1.84%`** | `74.6 us` | **`73.3 us`** | **`-1.76%`** | `+2.32%` | **`71.7 us`** |
+| `TP8_mb8_Replay_a4` | `253.1 us` | `261.4 us` | **`252.2 us`** | **`-0.39%`** | `264.4 us` | **`258.7 us`** | **`-2.18%`** | `+2.59%` | `259.5 us` |
+| `TP8_mb32_Replay_a4` | `801.1 us` | `798.7 us` | **`787.2 us`** | **`-1.73%`** | `830.1 us` | **`799.6 us`** | **`-3.67%`** | `+1.58%` | `803.3 us` |
+| `TP4_mb8_Replay_a4` | `280.0 us` | `280.3 us` | **`276.4 us`** | **`-1.28%`** | `285.5 us` | **`274.5 us`** | **`-3.87%`** | **`-0.70%`** | `277.0 us` |
+| `TP4_mb32_Replay_a4` | `828.2 us` | `833.5 us` | **`825.5 us`** | **`-0.33%`** | `848.1 us` | **`828.1 us`** | **`-2.35%`** | `+0.32%` | `834.7 us` |
+| `TP16_mb8_Legacy` | `258.2 us` | `258.3 us` | **`258.8 us`** | `+0.23%` | `296.4 us` | **`277.2 us`** | **`-6.47%`** | `+7.11%` | `278.4 us` |
+| `TP8_mb8_Legacy` | `261.9 us` | `262.1 us` | **`261.5 us`** | **`-0.18%`** | `301.4 us` | **`283.4 us`** | **`-5.97%`** | `+8.39%` | `284.1 us` |
+| `Commit69L_TP16_B16` | `455.7 us` | `455.5 us` | **`336.9 us`** | **`-26.07%`** | `435.3 us` | **`344.3 us`** | **`-20.91%`** | `+2.20%` | `344.7 us` |
+| `Commit69L_TP8_B64` | `3725.4 us` | `3728.4 us` | **`2631.6 us`** | **`-29.36%`** | `3503.6 us` | **`2691.6 us`** | **`-23.17%`** | `+2.28%` | `2691.8 us` |
 
+- **结论**：v5.3 借助零额外 Pass 融合 + `PK_B32` 无 `VDINTLV` 4 路软件流水 + `Conv1D` 寄存器舍入 + 5D Commit 三槽预取 + 代码体减半（`-51%`），**FP32 在 11/12 场景反超 v5.1**（ReplaySSM `-0.33% ~ -2.19%`，69 层 Commit **`-26.1% ~ -29.4%`**），**BF16 在 12/12 场景全面击败 v5.2**（ReplaySSM `-0.71% ~ -4.10%`，Legacy `-6.0% ~ -6.5%`，69 层 Commit **`-20.9% ~ -23.2%`**），且跨版本 v5.3 vs v5.2 全模式全 dtype 保持 **`0.00e+00` 逐位一致**！原始实测 JSON：`benchmarks/megakda_v53_bf16_fp32_bench.json`。

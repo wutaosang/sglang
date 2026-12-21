@@ -81,6 +81,61 @@ __aicore__ inline void gm_dcache_invalidate_range(__gm__ const void* ptr, uint64
     }
 }
 
+#if MKDA_ENABLE_TP
+__aicore__ inline void aic_wait_l2_flag_eq1(__gm__ const uint64_t* flag_ptr) {
+    // v6.6-RC11 S2: Use scalar DSB_DDR (not asc_sync()/pipe_barrier(PIPE_ALL)) so polling an
+    // L2-hot ready flag NEVER drains in-flight Q0 PIPE_M / PIPE_FIX (~4.6 us stall eliminated!).
+    for (;;) {
+        asc_dcci_single(const_cast<__gm__ void*>(reinterpret_cast<__gm__ const void*>(flag_ptr)));
+        dsb(mem_dsb_t::DSB_DDR);
+        if (*reinterpret_cast<volatile __gm__ const uint64_t*>(flag_ptr) == 1ull) break;
+    }
+    pipe_sync<PIPE_S, PIPE_MTE2>(0u);
+}
+
+#if MKDA_T033_DIAG
+__aicore__ inline uint64_t t033_diag_load_flags(
+    const MegaKdaParams& p,
+    uint32_t core_slot,
+    __gm__ uint64_t*& out_ts
+) {
+    out_ts = nullptr;
+    if (p.tp_world_size != 8u || p.tp_epoch == nullptr) return 0ull;
+    __gm__ uint8_t* ep_u8 = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ void*>(p.tp_epoch));
+    gm_dcache_invalidate_range(ep_u8, 128ull);
+    dsb(mem_dsb_t::DSB_DDR);
+    __gm__ const uint64_t* ep64 = reinterpret_cast<__gm__ const uint64_t*>(ep_u8);
+    if (ep64[8] != T033_DIAG_MAGIC) return 0ull;
+    const uint64_t flags = ep64[9];
+    if ((flags & (T033_DIAG_RECORD_TS | T033_DIAG_CALIB_SYNC)) != 0ull) {
+        const uint64_t max_steps = ep64[10];
+        const uint64_t base_ep   = ep64[11];
+        const uint64_t cur_ep0   = ep64[0];
+        const uint64_t step_idx  = (cur_ep0 >= base_ep) ? (cur_ep0 - base_ep) : 0ull;
+        if (step_idx < max_steps) {
+            out_ts = reinterpret_cast<__gm__ uint64_t*>(
+                ep_u8 + T033_DIAG_TS_OFF_B + step_idx * T033_DIAG_TS_STEP_B +
+                static_cast<uint64_t>(core_slot) * 256ull);
+        }
+    }
+    return flags;
+}
+
+__aicore__ inline void t033_ts_mark(__gm__ uint64_t* ts, uint32_t idx) {
+    if (ts != nullptr) {
+        ts[idx] = static_cast<uint64_t>(get_sys_cnt());
+    }
+}
+
+__aicore__ inline void t033_ts_flush(__gm__ uint64_t* ts) {
+    if (ts != nullptr) {
+        gm_dcache_invalidate_range(ts, 256ull);
+        dsb(mem_dsb_t::DSB_DDR);
+    }
+}
+#endif
+#endif
+
 // -----------------------------------------------------------------------------
 // G1 / G8: Read-only 2D Uniform vs Ragged predicate (cold check kept noinline
 //          so hot 3D paths avoid scalar loop / I-cache bloat)

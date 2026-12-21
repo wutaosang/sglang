@@ -68,6 +68,63 @@ static constexpr uint32_t MKDA_I64_RING_IDX   = 1u << 5;
 static constexpr uint32_t MKDA_I64_TRACK_IDX  = 1u << 6;
 static constexpr uint32_t MKDA_I64_TRACK_STEP = 1u << 7;
 static constexpr uint32_t MKDA_I64_QSTART_LOC = 1u << 8;
+static constexpr uint32_t MKDA_I64_SEQ_GATHER_SRC = 1u << 9;
+static constexpr uint32_t MKDA_I64_SEQ_GATHER_DST = 1u << 10;
+
+// Sequence-level KDA-TP pre/post gather flags (MegaKdaParams::seq_gather_flags)
+static constexpr uint32_t MKDA_SG_SRC_IS_BF16 = 1u << 0;
+
+// Compile-time isolation guard: ALL 18 baseline RC5 TUs compile with MKDA_ENABLE_SEQ_GATHER=0
+// (bit-identical .o SHA256 & 448B MegaKdaParams -> guaranteed 0.00 us old-path regression).
+// Dedicated *_sg TUs pass -DCCE_MEGA_KDA_ENABLE_SEQ_GATHER=1 (MKDA_ENABLE_TP=0, bit-identical to v6.6-RC1).
+// Dedicated *_tp TUs pass -DCCE_MEGA_KDA_ENABLE_SEQ_GATHER=1 -DCCE_MEGA_KDA_ENABLE_TP=1.
+// Host C++ sees the full struct whose leading 448B / 512B layouts are byte-for-byte identical.
+#if defined(CCE_MEGA_KDA_ENABLE_SEQ_GATHER)
+#define MKDA_ENABLE_SEQ_GATHER (CCE_MEGA_KDA_ENABLE_SEQ_GATHER != 0)
+#elif defined(CCE_MEGA_KDA_WEIGHT_MXFP8)
+#define MKDA_ENABLE_SEQ_GATHER 0
+#else
+#define MKDA_ENABLE_SEQ_GATHER 1
+#endif
+
+#if defined(CCE_MEGA_KDA_ENABLE_TP)
+#define MKDA_ENABLE_TP (CCE_MEGA_KDA_ENABLE_TP != 0)
+#elif defined(CCE_MEGA_KDA_WEIGHT_MXFP8)
+#define MKDA_ENABLE_TP 0
+#else
+#define MKDA_ENABLE_TP 1
+#endif
+
+// Dedicated TP-generalization TU flag (mxfp8_lr_{nz,nd}_n12_tp_gen, T032):
+// Isolates non-B128-S6 TP8 fast paths (B=128 S=4, S=8, etc.) in their own lean ELFs
+// so the v6.6-RC11 B=128 S=6 n12_tp TU keeps 100% identical SASS and L1I layout.
+#if defined(CCE_MEGA_KDA_TP_GEN)
+#define MKDA_ENABLE_TP_GEN (CCE_MEGA_KDA_TP_GEN != 0)
+#else
+#define MKDA_ENABLE_TP_GEN 0
+#endif
+
+// Symmetric buffer header magic & layout indices (stored as 16 x uint64 at byte offset 0 of each rank's sym buf):
+//   [0]=magic ("KDATPSYM"), [1..2]=off_x_fp8[0..1], [3..4]=off_x_sc[0..1],
+//   [5..6]=off_partial[0..1], [7..8]=off_sig[0..1], [9]=max_local_tokens, [10]=hidden_size, [11]=world_size
+static constexpr uint64_t KDA_TP_SYM_MAGIC = 0x4B4441545053594DULL;
+static constexpr uint32_t KDA_TP_MAX_WORLD = 8u;
+
+#if defined(CCE_MEGA_KDA_T033_DIAG) && (CCE_MEGA_KDA_T033_DIAG == 1)
+#define MKDA_T033_DIAG 1
+static constexpr uint64_t T033_DIAG_MAGIC      = 0x5430333344494147ULL;
+static constexpr uint64_t T033_DIAG_SKIP_AG    = 1ull << 0;
+static constexpr uint64_t T033_DIAG_SKIP_PC    = 1ull << 1;
+static constexpr uint64_t T033_DIAG_SKIP_RS    = 1ull << 2;
+static constexpr uint64_t T033_DIAG_CALIB_SYNC = 1ull << 3;
+static constexpr uint64_t T033_DIAG_RECORD_TS  = 1ull << 4;
+static constexpr uint64_t T033_DIAG_SAVE_SNAP  = 1ull << 5;
+static constexpr uint64_t T033_DIAG_TS_OFF_B   = 4096ull;
+static constexpr uint64_t T033_DIAG_TS_STEP_B  = 96ull * 32ull * 8ull;
+static constexpr uint64_t T033_DIAG_SNAP_OFF_B = 4ull * 1024ull * 1024ull;
+#else
+#define MKDA_T033_DIAG 0
+#endif
 
 // CommitReplaySsmParams INT64 dtype bitmask flags
 static constexpr uint32_t COMMIT_I64_SSM_IDX    = 1u << 0;
@@ -142,7 +199,8 @@ static inline WorkspaceSlotLayout compute_workspace_layout(
     bool ragged_ext_gate = false,
     bool is_mxfp8 = false,
     uint32_t total_rows_for_x = 0u,
-    bool need_x_fp8_buf = false
+    bool need_x_fp8_buf = false,
+    bool need_out_packed_buf = false
 ) {
     const uint32_t P = N * HEAD_DIM;
     const uint32_t N_pad = mkda_ceil_align(N, FRACTAL_W);
@@ -210,13 +268,14 @@ static inline WorkspaceSlotLayout compute_workspace_layout(
     } else {
         l.off_ga_tmp = 0ull;
     }
-    if (ragged_rows > 0u && H > 0u) {
-        const uint64_t io_bytes = mkda_align_up_64(static_cast<uint64_t>(ragged_rows) * H * 2ull, 512ull);
-        if (!is_mxfp8) {
+    if ((ragged_rows > 0u || need_out_packed_buf) && H > 0u) {
+        const uint32_t out_rows = (ragged_rows > 0u) ? ragged_rows : total_rows_for_x;
+        const uint64_t io_bytes = mkda_align_up_64(static_cast<uint64_t>(out_rows) * H * 2ull, 512ull);
+        if (ragged_rows > 0u && !is_mxfp8) {
             l.off_hidden_packed = cur; cur += io_bytes;
         }
         l.off_output_packed = cur; cur += io_bytes;
-        if (ragged_ext_gate) {
+        if (ragged_rows > 0u && ragged_ext_gate) {
             l.off_gate_packed = cur;
             cur += mkda_align_up_64(static_cast<uint64_t>(ragged_rows) * P * 2ull, 512ull);
         } else {
@@ -1073,6 +1132,26 @@ struct MegaKdaParams {
     uint32_t               fb_is_nd;                  // Per-tensor BF16 format flag for w_fb in MXFP8 mode (0=NZ, 1=ND)
     uint32_t               hidden_is_prequant_fp8;    // 1 if caller supplied pre-quantized float8_e4m3fn hidden_states + scale
     uint32_t               mx_quant_scale_alg;        // 0 = PyTorch/OCP default floor(log2(amax))-8, 1 = ceil_pow2(amax/448)
+#if MKDA_ENABLE_SEQ_GATHER
+    // Optional KDA-TP fused sequence-level pre/post gather + pad/zero-mask (appended at end; nullptr/0 when disabled)
+    MKDA_GM const void*    seq_gather_src;            // [B] INT32/INT64: src seq idx in hidden_raw_2d (<0 or >=B_in -> zero)
+    MKDA_GM const void*    seq_gather_dst;            // [B_out] INT32/INT64: dst seq idx from packed output (<0 or >=B -> zero)
+    MKDA_GM const void*    seq_pad_mask;              // Optional [B] BOOL/UINT8: non-zero -> packed[b] = 0
+    MKDA_GM const void*    seq_out_zero_mask;         // Optional [B_out] BOOL/UINT8: non-zero -> output_raw_2d[i] = 0
+    uint32_t               seq_gather_b_in;           // Input sequence count B_in (hidden_raw_2d has B_in * S rows)
+    uint32_t               seq_gather_b_out;          // Output sequence count B_out (output_raw_2d has B_out * S rows)
+    uint32_t               seq_gather_flags;          // MKDA_SG_* bitmask
+    uint32_t               seq_gather_reserved;       // 8-byte alignment padding
+#endif
+#if MKDA_ENABLE_TP
+    // Optional KDA-TP in-kernel HCCS P2P AllGather + ReduceScatter (appended after seq_gather; nullptr/0/1 when disabled)
+    MKDA_GM const void*    tp_peer_sym_ptrs;          // [tp_world_size] INT64 NPU tensor: symmetric buffer base VAs per rank
+    MKDA_GM void*          tp_epoch;                  // [1] INT64 NPU tensor: monotonic step counter (0 host sync, NPUGraph-safe)
+    uint32_t               tp_rank;                   // Rank index in [0 .. tp_world_size - 1]
+    uint32_t               tp_world_size;             // 1 = disabled, 2..8 = in-kernel P2P TP
+    uint32_t               tp_b_local;                // Local input sequences per rank (hidden_raw_2d has tp_b_local * S rows)
+    uint32_t               tp_b_out_local;            // Local output sequences per rank (output_raw_2d has tp_b_out_local * S rows)
+#endif
 };
 
 static inline bool should_launch_stream_g1(const MegaKdaParams& p) {
@@ -1094,7 +1173,8 @@ static inline bool use_m384_multi_group_stream(
     uint32_t runtime_flags,
     bool is_mxfp8,
     bool use_fused_conv,
-    bool ragged_ext_gate = false
+    bool ragged_ext_gate = false,
+    bool is_tp = false
 ) {
     if (!is_mxfp8 || !use_fused_conv || ragged_ext_gate || G < 2u || N != 12u || num_cores != 32u) {
         return false;
@@ -1102,7 +1182,9 @@ static inline bool use_m384_multi_group_stream(
     if ((runtime_flags & MKDA_FLAG_DISABLE_HP_STREAM) != 0u) {
         return false;
     }
-    if (group_rows == 0u || group_rows > 384u || B < 65u || S < 2u || S > 6u) {
+    const bool ok_tp_s8 = is_tp && (S == 8u) && (group_rows == 256u) &&
+                          (((B == 64u) && (G == 2u)) || ((B == 128u) && (G == 4u)));
+    if (group_rows == 0u || group_rows > 384u || (!ok_tp_s8 && (B < 65u || S < 2u || S > 6u))) {
         return false;
     }
     const uint32_t total_o_nf = H / FRACTAL_W;
@@ -1116,6 +1198,12 @@ static inline bool should_launch_m8v44_b16(const MegaKdaParams& p, bool weight_n
     if (p.rec_state_is_bf16 == 0u || p.conv_state_is_fp32 == 1u) return false;
     if (p.replayssm_enabled == 0u || p.replayssm_rawv == nullptr) return false;
     if (p.ext_gate_is_ragged_2d != 0u) return false;
+#if MKDA_ENABLE_SEQ_GATHER
+    if (p.seq_gather_src != nullptr || p.seq_gather_dst != nullptr) return false;
+#endif
+#if MKDA_ENABLE_TP
+    if (p.tp_world_size > 1u) return false;
+#endif
     const uint64_t rows_g = static_cast<uint64_t>(p.B) * p.S;
     const uint64_t m_pad  = ((rows_g + FRACTAL_W - 1ull) / FRACTAL_W) * FRACTAL_W;
     if (p.B < 12u || p.B > 20u || p.S < 3u || p.S > 6u || m_pad > 128ull) return false;

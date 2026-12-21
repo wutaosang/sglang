@@ -122,6 +122,9 @@ class KdaTPBatch:
             # Direct decode updates the working state in place, without a ring.
             self.pending.zero_()
             self.history.fill_(1)
+        # MegaKDA Mode B writes every layer's local output into this one
+        # bucket-private buffer (out=), allocated at the first launch.
+        self.out_local = None
         self._replay_gather = None
 
     @property

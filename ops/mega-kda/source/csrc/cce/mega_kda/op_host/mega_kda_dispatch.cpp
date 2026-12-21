@@ -129,7 +129,38 @@ extern "C" aclError cce_launch_mega_kda_fwd_mode_ex(
             eff_params.runtime_flags |= megakda::MKDA_FLAG_STATE_L2_NORMAL;
         }
         const bool is_dm = megakda::should_launch_stream_g1_dual_m(eff_params);
+        const bool has_tp = (eff_params.tp_world_size > 1u);
+        const bool has_sg = (eff_params.seq_gather_src != nullptr) || (eff_params.seq_gather_dst != nullptr);
         if (gate_mode == megakda::GATE_MODE_LOW_RANK_AB) {
+            if (has_tp) {
+                if (is_dm) {
+                    if (megakda::should_launch_n12_mg(eff_params)) {
+                        if ((eff_params.tp_world_size == 8u && eff_params.B == 128u && eff_params.S == 4u) ||
+                            (eff_params.S == 8u)) {
+                            return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_n12_tp_gen(&eff_params, stream)
+                                             : cce_launch_mega_kda_mxfp8_lr_nz_n12_tp_gen(&eff_params, stream);
+                        }
+                        return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_n12_tp(&eff_params, stream)
+                                         : cce_launch_mega_kda_mxfp8_lr_nz_n12_tp(&eff_params, stream);
+                    }
+                    return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_dm_tp(&eff_params, stream)
+                                     : cce_launch_mega_kda_mxfp8_lr_nz_dm_tp(&eff_params, stream);
+                }
+                return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_tp(&eff_params, stream)
+                                 : cce_launch_mega_kda_mxfp8_lr_nz_tp(&eff_params, stream);
+            }
+            if (has_sg) {
+                if (is_dm) {
+                    if (megakda::should_launch_n12_mg(eff_params)) {
+                        return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_n12_sg(&eff_params, stream)
+                                         : cce_launch_mega_kda_mxfp8_lr_nz_n12_sg(&eff_params, stream);
+                    }
+                    return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_dm_sg(&eff_params, stream)
+                                     : cce_launch_mega_kda_mxfp8_lr_nz_dm_sg(&eff_params, stream);
+                }
+                return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_sg(&eff_params, stream)
+                                 : cce_launch_mega_kda_mxfp8_lr_nz_sg(&eff_params, stream);
+            }
             if (megakda::should_launch_m8v44_b16(eff_params, weight_nd)) {
                 return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd_b16(&eff_params, stream)
                                  : cce_launch_mega_kda_mxfp8_lr_nz_b16(&eff_params, stream);
@@ -144,6 +175,9 @@ extern "C" aclError cce_launch_mega_kda_fwd_mode_ex(
             }
             return weight_nd ? cce_launch_mega_kda_mxfp8_lr_nd(&eff_params, stream)
                              : cce_launch_mega_kda_mxfp8_lr_nz(&eff_params, stream);
+        }
+        if (has_sg) {
+            return ACL_ERROR_INVALID_PARAM;
         }
         if (gate_mode == megakda::GATE_MODE_EXT_PRECOMP) {
             if (is_dm) {

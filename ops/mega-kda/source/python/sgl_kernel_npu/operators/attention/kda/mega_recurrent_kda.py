@@ -20,9 +20,11 @@ from __future__ import annotations
 import os
 import pathlib
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 import torch
+
+from .mega_kda_cce import KdaTpCommContext, create_kda_tp_comm
 
 from ...utils.generation import Generation
 from ...utils.registry import get_impl_by_name, register_impl, register_operator
@@ -160,6 +162,15 @@ def _cce_impl(
     output_gate_a_weight_scale: Optional[torch.Tensor] = None,
     hidden_states_scale: Optional[torch.Tensor] = None,
     mx_quant_scale_alg: int = 0,
+    seq_gather_src: Optional[torch.Tensor] = None,
+    seq_gather_dst: Optional[torch.Tensor] = None,
+    seq_pad_mask: Optional[torch.Tensor] = None,
+    seq_out_zero_mask: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    tp_peer_sym_ptrs: Optional[torch.Tensor] = None,
+    tp_rank: int = 0,
+    tp_world_size: int = 1,
+    tp_epoch: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     _ensure_cce_mega_kda_loaded(required=True)
     return torch.ops.cce.mega_recurrent_kda(
@@ -207,6 +218,15 @@ def _cce_impl(
         output_gate_a_weight_scale,
         hidden_states_scale,
         int(mx_quant_scale_alg),
+        _pass_idx(seq_gather_src),
+        _pass_idx(seq_gather_dst),
+        _pass_idx(seq_pad_mask),
+        _pass_idx(seq_out_zero_mask),
+        out,
+        tp_peer_sym_ptrs,
+        int(tp_rank),
+        int(tp_world_size),
+        tp_epoch,
     )
 
 
@@ -256,10 +276,19 @@ def mega_recurrent_kda(
     output_gate_a_weight_scale: Optional[torch.Tensor] = None,
     hidden_states_scale: Optional[torch.Tensor] = None,
     mx_quant_scale_alg: int = 0,
+    seq_gather_src: Optional[torch.Tensor] = None,
+    seq_gather_dst: Optional[torch.Tensor] = None,
+    seq_pad_mask: Optional[torch.Tensor] = None,
+    seq_out_zero_mask: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    tp_peer_sym_ptrs: Optional[torch.Tensor] = None,
+    tp_rank: int = 0,
+    tp_world_size: int = 1,
+    tp_epoch: Optional[torch.Tensor] = None,
     *,
     impl: str = "auto",
 ) -> torch.Tensor:
-    """Run fused QKV + Conv1D+SiLU + [Optional Lazy ReplaySSM or Dual-Pool Legacy] + Recurrent KDA + RMSNorm + Gate + O_proj (BF16 or MXFP8 W8A8)."""
+    """Run fused QKV + Conv1D+SiLU + [Optional Lazy ReplaySSM or Dual-Pool Legacy] + Recurrent KDA + RMSNorm + Gate + O_proj + [Optional In-Kernel KDA-TP AG+RS]."""
     return get_impl_by_name("attention.kda.mega_recurrent_kda", impl)(
         hidden_states,
         qkv_projection_weight,
@@ -305,7 +334,30 @@ def mega_recurrent_kda(
         output_gate_a_weight_scale,
         hidden_states_scale,
         mx_quant_scale_alg,
+        seq_gather_src,
+        seq_gather_dst,
+        seq_pad_mask,
+        seq_out_zero_mask,
+        out,
+        tp_peer_sym_ptrs,
+        tp_rank,
+        tp_world_size,
+        tp_epoch,
     )
+
+
+def mega_kda_tp(
+    *args: Any,
+    comm: Optional[KdaTpCommContext] = None,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Concise alias for ``mega_recurrent_kda`` with in-kernel KDA-TP AllGather + ReduceScatter."""
+    if comm is not None:
+        kwargs.setdefault("tp_peer_sym_ptrs", comm.peer_sym_ptrs)
+        kwargs.setdefault("tp_rank", comm.rank)
+        kwargs.setdefault("tp_world_size", comm.world_size)
+        kwargs.setdefault("tp_epoch", comm.epoch)
+    return mega_recurrent_kda(*args, **kwargs)
 
 
 @register_impl(
@@ -377,6 +429,9 @@ def commit_kda_replayssm(
 
 __all__ = [
     "mega_recurrent_kda",
+    "mega_kda_tp",
+    "KdaTpCommContext",
+    "create_kda_tp_comm",
     "commit_kda_replayssm",
     "get_workspace_bytes",
     "get_cached_workspace_bytes",
