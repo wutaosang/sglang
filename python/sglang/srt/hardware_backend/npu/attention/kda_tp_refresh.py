@@ -21,6 +21,7 @@ def _owner_desc(
     WIDTH: tl.constexpr,
     B: tl.constexpr,
     BLOCK: tl.constexpr,
+    TOKEN_BLOCK: tl.constexpr,
 ):
     i = tl.arange(0, BLOCK)
     mask = i < B
@@ -29,10 +30,15 @@ def _owner_desc(
     if WIDTH == 1:
         start -= 1
     live = req > 0
-    # EP routing is owner-local, including on an idle rank. It must not
-    # inherit compact order or depend on the sequence length.
-    for t in tl.static_range(WIDTH):
-        tl.store(EpRows + i * WIDTH + t, live, mask)
+    # Write the EP mask contiguously in owner-local token order, including
+    # holes and idle ranks. Only request IDs determine which rows are live.
+    if WIDTH == 1:
+        tl.store(EpRows + i, live, mask)
+    else:
+        t = tl.arange(0, TOKEN_BLOCK)
+        token_mask = t < B * WIDTH
+        token_req = tl.load(Requests + t // WIDTH, token_mask, 0)
+        tl.store(EpRows + t, token_req > 0, token_mask)
     u = tl.load(Mapping + req, live & (req < num_requests), 0).to(tl.int64)
     slot = tl.minimum(tl.maximum(u, 0), capacity)
     stride = capacity + 1
@@ -173,6 +179,7 @@ def try_refresh(rows, requests, req_pool, positions):
         width,
         b,
         16,
+        triton.next_power_of_2(b * width),
     )
     rows.group.all_gather_into_tensor(rows.desc, local)
     _refresh_rows[(1,)](

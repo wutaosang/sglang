@@ -95,7 +95,6 @@ def _visible(pos, RATIO: tl.constexpr):
 
 @triton.jit
 def _compressor_metadata(
-    Live,
     Start,
     Lens,
     Slots,
@@ -131,7 +130,10 @@ def _compressor_metadata(
     valid = t < BS * DN
     r = t // DN
     j = t % DN
-    live = tl.load(Live + r, valid, 0).to(tl.int1)
+    # Request IDs already include padding and sticky failure masking. Use
+    # the same ID for visibility and the closed-block table lookup.
+    req = tl.load(Reqs + r, valid, 0).to(tl.int64)
+    live = req > 0
     if Positions is None:
         start = tl.load(Start + r, valid, -1)
     else:
@@ -169,7 +171,6 @@ def _compressor_metadata(
     tl.store(Counts + r, tl.minimum(count, N), head)
 
     closed = valid & (j < N) & (j < count)
-    req = tl.load(Reqs + r, closed, 0).to(tl.int64)
     end = tl.minimum((first + j + 1) * RATIO - 1, WIDTH - 1)
     loc = tl.load(Table + req * STRIDE_R + end * STRIDE_C, closed, 0)
     # Triton signed division truncates toward zero. Preserve the -1 sentinel.
@@ -215,7 +216,6 @@ def prepare_compressor(meta, table, ratio, positions=None):
         assert positions.numel() == meta.T
     block = 128
     _compressor_metadata[(triton.cdiv(meta.T, block),)](
-        meta.valid,
         meta.start_pos,
         meta.lens,
         meta.state_slots,

@@ -13,7 +13,6 @@ _ACCEPT_FLAG = list(KdaCheck).index(KdaCheck.ACCEPT)
 def _csa_commit_rows(
     OpenRows,
     Slots,
-    Valid,
     Rows,
     Accept,
     Counts,
@@ -30,7 +29,10 @@ def _csa_commit_rows(
     # A single program validates the whole submission before publishing any
     # acceptance counts. The stable rank skips holes without sorting on device.
     i = tl.arange(0, BLOCK)
-    live = tl.load(Valid + i, i < bs, 0).to(tl.int32)
+    # The saved request IDs define the live lanes, including interior holes.
+    # Reuse the order check's load instead of round-tripping a separate bool mask.
+    expected = tl.load(OpenRows + i, i < bs, 0)
+    live = (expected > 0).to(tl.int32)
     slots = tl.load(Slots + i, i < bs, 0).to(tl.int32)
     before = i[:, None] > i[None, :]
     if PADDED:
@@ -45,7 +47,6 @@ def _csa_commit_rows(
         rank = tl.where(live != 0, rank, total + i - rank)
         active = (i < bs) & (rank < restore_count)
         submit = active & (rank < n)
-    expected = tl.load(OpenRows + i, i < bs, 0)
     actual = tl.load(Rows + rank, submit, 0)
     accepted = tl.load(Accept + rank, submit, 0) + accept_offset
     # Two live owners may not write to the same slot. Multiple padding lanes
@@ -162,7 +163,6 @@ def commit_window(
         or saved_idx.shape[0] < tokens
         or saved_idx.shape[1:] != (layers, di)
         or snap.loc.numel() != tokens
-        or snap.valid.numel() != bs
         or snap.slots.numel() != bs
         or max(state.numel(), index.numel(), raw.numel(), work.numel()) >= 2**31
         or any(
@@ -172,7 +172,6 @@ def commit_window(
                 accept_lens,
                 snap.rows,
                 snap.slots,
-                snap.valid,
                 snap.loc,
                 flags,
                 state,
@@ -190,7 +189,6 @@ def commit_window(
     _csa_commit_rows[(1,)](
         snap.rows,
         snap.slots,
-        snap.valid,
         rows if n else snap.rows,
         accept_lens if n else snap.rows,
         counts,

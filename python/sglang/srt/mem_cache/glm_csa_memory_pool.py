@@ -1284,7 +1284,6 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             loc=loc,
             width=width,
             offsets=offsets,
-            valid=valid,
             live_count=live_count,
             restore_count=restore_count,
         )
@@ -1328,12 +1327,12 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         # runners supply the padding count, so ordinary commits only copy live rows.
         batch = torch.arange(bs, device=rows.device)
         if n != bs or snap.restore_count != bs:
-            batch = torch.sort(batch + (~snap.valid).long() * bs).indices[
+            batch = torch.sort(batch + (snap.rows <= 0).long() * bs).indices[
                 : snap.restore_count
             ]
         bad_shape = n != accept_lens.numel() or n > bs
         if bad_shape or n > snap.restore_count:
-            commit_ok = snap.valid.new_zeros(())
+            commit_ok = snap.rows.new_zeros((), dtype=torch.bool)
             accept_lens = torch.zeros_like(batch)
         else:
             submitted = batch if n == snap.restore_count else batch[:n]

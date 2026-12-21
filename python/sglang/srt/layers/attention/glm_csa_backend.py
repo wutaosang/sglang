@@ -807,7 +807,8 @@ class GlmCsaMetadata:
         req_to_token = self._token_table
         if not self._fuse_step:
             self.start_pos.copy_(positions.reshape(bs, self.dn)[:, 0])
-            self.start_pos.masked_fill_(~self.valid, -1)
+            # Match the fused compressor on every dynamic draft refresh.
+            self.start_pos.masked_fill_(self.reqs <= 0, -1)
         if self._fused_metadata:
             from .glm_csa_metadata_kernels import prepare_compressor
 

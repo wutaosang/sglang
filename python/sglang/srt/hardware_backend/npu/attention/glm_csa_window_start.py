@@ -20,7 +20,6 @@ def _window_metadata(
     Flags,
     SavedRows,
     Slots,
-    Valid,
     LiveCount,
     Offsets,
     Cols,
@@ -92,7 +91,6 @@ def _window_metadata(
     first = mask & (q == 0)
     tl.store(SavedRows + b, row, first)
     tl.store(Slots + b, slot, first)
-    tl.store(Valid + b, live, first)
     tl.store(LiveCount, count)
     if ZeroKeep is not None:
         tl.store(ZeroKeep + b, 0, first)
@@ -271,7 +269,6 @@ def _snapshot(
             loc=slots.new_empty((bs, width)),
             width=width,
             offsets=slots.new_empty(width),
-            valid=rows.new_empty(bs, dtype=torch.bool),
             live_count=slots.new_empty(()),
             zero_keep=None if role == "target" else torch.empty_like(prefix),
         )
@@ -288,7 +285,6 @@ def _snapshot(
         flags,
         snap.rows,
         slots,
-        snap.valid,
         snap.live_count,
         snap.offsets,
         snap.cols,
