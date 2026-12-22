@@ -42,6 +42,36 @@ class TestHFTransformersLoading(unittest.TestCase):
     def write_config(self, config):
         Path(self.model_path, "config.json").write_text(json.dumps(config))
 
+    def test_kimi_k32_flash_config_loads_without_remote_code(self):
+        self.write_config(
+            {
+                "model_type": "kimi_k32_flash",
+                "architectures": ["KimiK32FlashForConditionalGeneration"],
+                "auto_map": {
+                    "AutoConfig": "configuration_kimi_k32_flash.KimiK32FlashConfig"
+                },
+                "text_config": {
+                    "model_type": "kimi_k32_flash_text",
+                    "hidden_size": 512,
+                    "num_attention_heads": 8,
+                    "linear_attn_config": {"kda_layers": [1], "full_attn_layers": [2]},
+                    "moba_config": {"block_size": 4, "topk": 8},
+                },
+                "vision_config": {"merge_kernel_size": [3, 3]},
+            }
+        )
+
+        config = get_config(self.model_path, trust_remote_code=False)
+        text = get_hf_text_config(config)
+        self.assertEqual(config.architectures, ["KimiK32FlashForConditionalGeneration"])
+        self.assertEqual(text.model_type, "kimi_k32_flash_text")
+        self.assertEqual(text.head_dim, 256)
+        self.assertEqual(text.num_key_value_heads, 1)
+        self.assertEqual(text.linear_attn_config["full_attn_layers"], [2])
+        self.assertEqual(text.moba_config, {"block_size": 4, "topk": 8})
+        self.assertEqual(config.vision_config.merge_kernel_size, (3, 3))
+        self.assertEqual(config.vision_config.text_hidden_size, text.hidden_size)
+
     def text_config(self):
         return {
             "model_type": "llama",
