@@ -26,7 +26,7 @@ NODE_IPS=(
 export SKIP_DECODE=1
 
 export SGL_KDA_CONV_QKV_OUT=1
-export SGL_KDA_SPARSE_CONV_STATE=1
+export SGL_KDA_SPARSE_CONV_STATE=0
 
 #export SGLANG_GLM_CSA_PREFILL_META_IMPL=eager
 export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
@@ -55,7 +55,7 @@ LOCAL_HOST2=$(hostname -I | awk '{print $2}')
 echo "${LOCAL_HOST1}"
 echo "${LOCAL_HOST2}"
 
-DP_SIZE=8
+DP_SIZE=1
 PER_RANK_BS=16
 VERIFY_TOKENS=6
 
@@ -122,14 +122,16 @@ for i in "${!NODE_IPS[@]}"; do
             --node-rank ${i} \
             --pp-size 4 \
             --tp-size 8 \
-            --attn-dp-size 8 \
+            --attn-cp-size 8 \
+            --enable-prefill-cp \
+            --cp-strategy interleave \
             --enable-dense-mlp-attn-tp \
             --moe-a2a-backend ascend_ops \
             --moe-ascend-ops-config '{"prefill": "deepgemm", "decode": "deepgemm"}' \
             --attention-backend ascend \
             --device npu \
-            --chunked-prefill-size $((4096 * DP_SIZE)) \
-            --max-prefill-tokens 1600000 \
+            --chunked-prefill-size $((4096 * 8)) \
+            --max-prefill-tokens 16000000 \
             --trust-remote-code \
             --mem-fraction-static 0.78 \
             --disable-decode-cuda-graph \
