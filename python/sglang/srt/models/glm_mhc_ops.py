@@ -33,11 +33,11 @@ def _env_flag(name: str, default: bool) -> bool:
 def fused_boundary_enabled() -> bool:
     """Whether the fused FFN -> attention boundary may run.
 
-    Off by default on an NPU build; ``SGLANG_GLM_MHC_FUSED_BOUNDARY=1`` restores
-    the PyTorch path.
+    On by default on an NPU build; set ``SGLANG_GLM_MHC_FUSED_BOUNDARY=0`` to
+    restore the PyTorch path.
     """
     on_npu = hasattr(torch, "npu") and torch.npu.is_available()
-    return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", False)
+    return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", True)
 
 
 def dense_boundary_enabled(*, next_sparse=False, identity_post=True) -> bool:

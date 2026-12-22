@@ -3,7 +3,7 @@
 This file contains the GLM adapter and its TileLang kernel. It can also be
 installed as glm_mhc_ops.py to keep the model's existing import path.
 The model checks fused_boundary_enabled() and mhc_post_pre_full_available().
-Set SGLANG_GLM_MHC_FUSED_BOUNDARY=1 to opt in. The adapter defaults to
+Enabled by default; set SGLANG_GLM_MHC_FUSED_BOUNDARY=0 to disable. The adapter defaults to
 16384 tokens, configurable with SGLANG_GLM_MHC_FUSED_MAX_TOKENS.
 
 Use mhc_post_pre_full(**kwargs) for the 14-argument model API. Only the
@@ -21,6 +21,12 @@ same NPU. Four residual streams, T >= 0, H a multiple of 128 in [128, 65536].
     rmsnorm_weight [H] (optional)                     BF16 or FP32
 
 Use pack_fn(fn) once for fixed weights and reuse the result across lengths.
+
+Matching GLM-5.x prefill calls (H = 7168, fp32 fn [24, 4*H], a norm weight,
+and tokens >= SGLANG_GLM_MHC_TL_MIN_TOKENS, default 384) automatically run the
+optimized TileLang v4 kernel in ``mhc_pre_prefill.py``. Decode (small token
+counts), ``initial=True`` stack-entry calls, and every other layer keep the
+general kernel.
 """
 
 import os
@@ -32,6 +38,7 @@ import torch
 __all__ = [
     "fused_boundary_enabled",
     "boundary_max_tokens",
+    "mhc_tl_min_tokens",
     "mhc_post_pre_full_available",
     "mhc_post_pre_full",
     "pack_fn",
@@ -49,9 +56,9 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 def fused_boundary_enabled() -> bool:
-    """Return the model's opt-in flag on NPU. The default is off."""
+    """Return the model's boundary flag on NPU. The default is on."""
     on_npu = hasattr(torch, "npu") and torch.npu.is_available()
-    return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", False)
+    return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", True)
 
 
 def boundary_max_tokens() -> int:
@@ -60,6 +67,17 @@ def boundary_max_tokens() -> int:
         return int(raw)
     except ValueError:
         return 16384
+
+
+@lru_cache(maxsize=1)
+def mhc_tl_min_tokens() -> int:
+    """The token count from which the mhc_tl backend takes a matching layer;
+    below it the general kernel is faster. SGLANG_GLM_MHC_TL_MIN_TOKENS,
+    default 384."""
+    try:
+        return max(int(os.environ.get("SGLANG_GLM_MHC_TL_MIN_TOKENS", "384")), 1)
+    except ValueError:
+        return 384
 
 
 @lru_cache(maxsize=1)
@@ -153,10 +171,19 @@ def mhc_post_pre_full(
 
     # Preserve the six return slots, skipping the two unused output stores.
     clamp = 0.0 if post_soft_clamp_limit is None else float(post_soft_clamp_limit)
+    x, residual, post_mix = x.contiguous(), residual.contiguous(), post_mix.contiguous()
+    if not initial and num_tokens >= mhc_tl_min_tokens():
+        from .mhc_pre_prefill import try_fused
+
+        fused = try_fused(
+            x, residual, post_mix, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_post_mult_value,
+            clamp, sinkhorn_eps, sinkhorn_iters, rmsnorm_weight, rmsnorm_eps)
+        if fused is not None:
+            return fused
     return op(
-        x=x.contiguous(),
-        residual=residual.contiguous(),
-        post_mix=post_mix.contiguous(),
+        x=x,
+        residual=residual,
+        post_mix=post_mix,
         fn=fn,
         hc_scale=hc_scale,
         hc_base=hc_base,

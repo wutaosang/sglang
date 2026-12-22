@@ -95,6 +95,10 @@ class SchedulerProfilerManager:
         profile_prefix: str = "",
         detailed_annotations: bool = False,
         profile_stages: Optional[List[str]] = None,
+        only_ranks: Optional[List[int]] = None,
+        only_rank_0: bool = False,
+        profiler_level: Optional[str] = None,
+        aic_metrics: Optional[str] = None,
     ) -> ProfileReqOutput:
         if envs.SGLANG_PROFILE_V2.get():
             self.detailed_annotations = detailed_annotations
@@ -135,6 +139,22 @@ class SchedulerProfilerManager:
         self.profile_prefix = profile_prefix
         self.detailed_annotations = detailed_annotations
 
+        # Rank filtering: a large PP x TP grid writes one trace directory per
+        # rank and exports them concurrently, which dominates the wall time of
+        # the profiled window. Restrict the capture to a subset instead.
+        self.profile_only_ranks = only_ranks
+        self.profile_only_rank_0 = only_rank_0
+        self._profile_enabled_locally = self._should_profile_this_rank()
+        self.profiler_level_name = profiler_level
+        self.aic_metrics_name = aic_metrics
+        if not self._profile_enabled_locally:
+            logger.info(
+                "Rank %s skipped for this profile (only_ranks=%s, only_rank_0=%s)",
+                self._global_rank(),
+                only_ranks,
+                only_rank_0,
+            )
+
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.get_forward_ct() + 1)
 
@@ -162,6 +182,60 @@ class SchedulerProfilerManager:
         # into the step span while a detailed-annotation profile is active.
         set_detailed_annotations_enabled(enabled)
 
+    def _global_rank(self) -> int:
+        """This process's rank in the (pp, tp) grid: ``pp_rank * tp_size + tp_rank``."""
+        parallel = get_parallel()
+        return parallel.pp_rank * max(parallel.tp_size, 1) + parallel.tp_rank
+
+    def _should_profile_this_rank(self) -> bool:
+        """Whether this rank records a trace for the pending profile request.
+
+        ``only_rank_0`` selects the first PP stage's whole TP group; an explicit
+        ``only_ranks`` wins over it.
+        """
+        parallel = get_parallel()
+        if self.profile_only_ranks:
+            return self._global_rank() in set(self.profile_only_ranks)
+        if self.profile_only_rank_0:
+            return parallel.pp_rank == 0
+        return True
+
+    def _resolve_profiler_level(self):
+        """Map ``profiler_level`` to a ``torch_npu.profiler.ProfilerLevel``."""
+        name = (self.profiler_level_name or "").strip()
+        if not name:
+            return torch_npu.profiler.ProfilerLevel.Level1
+        level = getattr(torch_npu.profiler.ProfilerLevel, name, None)
+        if level is None:
+            logger.warning(
+                "Unknown profiler_level %r; falling back to Level1. "
+                "Choices: %s",
+                name,
+                [n for n in dir(torch_npu.profiler.ProfilerLevel) if n.startswith("Level")],
+            )
+            return torch_npu.profiler.ProfilerLevel.Level1
+        return level
+
+    def _resolve_aic_metrics(self):
+        """Map ``aic_metrics`` to a ``torch_npu.profiler.AiCMetrics``."""
+        name = (self.aic_metrics_name or "").strip()
+        if not name:
+            return torch_npu.profiler.AiCMetrics.PipeUtilization
+        metrics = getattr(torch_npu.profiler.AiCMetrics, name, None)
+        if metrics is None:
+            logger.warning(
+                "Unknown aic_metrics %r; falling back to PipeUtilization. "
+                "Choices: %s",
+                name,
+                [
+                    n
+                    for n in dir(torch_npu.profiler.AiCMetrics)
+                    if not n.startswith("_")
+                ],
+            )
+            return torch_npu.profiler.AiCMetrics.PipeUtilization
+        return metrics
+
     def _start_profile(
         self, stage: Optional[ForwardMode] = None
     ) -> ProfileReqOutput | None:
@@ -173,6 +247,13 @@ class SchedulerProfilerManager:
         logger.info(
             f"Profiling starts{stage_str}. Traces will be saved to: {self.torch_profiler_output_dir} (with profile id: {self.profile_id})",
         )
+
+        # A rank outside the requested subset still has to advance the same
+        # forward counters so every PP stage stops profiling at the same step;
+        # it just never opens a capture.
+        if not self._profile_enabled_locally:
+            self.profile_in_progress = True
+            return ProfileReqOutput(success=True, message="Succeeded")
 
         activities = self.profiler_activities
         with_stack = self.torch_profiler_with_stack
@@ -246,9 +327,9 @@ class SchedulerProfilerManager:
                     if not _is_npu
                     else torch_npu.profiler._ExperimentalConfig(
                         export_type=torch_npu.profiler.ExportType.Text,
-                        profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                        profiler_level=self._resolve_profiler_level(),
                         msprof_tx=False,
-                        aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                        aic_metrics=self._resolve_aic_metrics(),
                         l2_cache=False,
                         op_attr=False,
                         data_simplification=False,
@@ -469,6 +550,10 @@ class SchedulerProfilerManager:
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
                     recv_req.profile_stages,
+                    recv_req.only_ranks,
+                    recv_req.only_rank_0,
+                    recv_req.profiler_level,
+                    recv_req.aic_metrics,
                 )
             else:
                 self._init_profile(
@@ -483,6 +568,11 @@ class SchedulerProfilerManager:
                     recv_req.merge_profiles,
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
+                    recv_req.profile_stages,
+                    recv_req.only_ranks,
+                    recv_req.only_rank_0,
+                    recv_req.profiler_level,
+                    recv_req.aic_metrics,
                 )
                 return self._start_profile()
         else:

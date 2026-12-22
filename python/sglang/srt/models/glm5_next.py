@@ -2,7 +2,7 @@ import logging
 import math
 from array import array
 from contextlib import nullcontext
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import nn
@@ -19,7 +19,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.model_config import is_deepseek_dsa
-from sglang.srt.distributed.utils import divide
+from sglang.srt.distributed.utils import divide, get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
@@ -377,6 +377,96 @@ class Glm5NextVisionModel(GlmOcrVisionModel):
         )
 
 
+def is_current_stream_capturing() -> bool:
+    try:
+        if is_npu():
+            return torch.npu.is_current_stream_capturing()
+        return torch.cuda.is_current_stream_capturing()
+    except Exception:
+        return False
+
+
+class MergedMXFP8LinearWeights(nn.Module):
+    """Output-dim concatenation of several MXFP8 linear weights, built after loading.
+
+    The source projections load exactly as before. ``build`` copies their
+    processed weights and scales into one ``weight`` [K, N_total] and one
+    ``weight_scale_inv`` [K // 64, N_total, 2], keeping the strided transpose
+    layout that ``NPUMXFP8LinearMethod`` expects (so one GEMM over the merged
+    weights computes what the source GEMMs did). ``forward`` accepts either the
+    BF16 activations or the ``(quantized activations, scale)`` pair that
+    ``NPUMXFP8LinearMethod.apply`` consumes.
+    """
+
+    def __init__(self, source_names: Sequence[str]):
+        super().__init__()
+        self.source_names = tuple(source_names)
+        self.weight: Optional[nn.Parameter] = None
+        self.weight_scale: Optional[nn.Parameter] = None
+        self.weight_scale_inv: Optional[nn.Parameter] = None
+        self.quant_method = None
+        self._kernel = None
+
+    def build(self, owner: nn.Module) -> bool:
+        """Concatenate the source weights; handles raw and processed layouts.
+
+        Raw (end of ``load_weights``): ``weight`` [N, K] float8 and
+        ``weight_scale`` [N, K // 32] uint8, as loaded from the checkpoint; the
+        generic ``process_weights_after_loading`` pass then re-lays the merged
+        module out exactly like its sources. Processed (``post_load_weights``
+        or a lazy build): ``weight`` [K, N] and ``weight_scale_inv`` [K // 64, N, 2]
+        transpose views.
+        """
+        sources = [getattr(owner, name, None) for name in self.source_names]
+        if all(
+            getattr(s, "weight_scale", None) is not None
+            and getattr(s, "weight", None) is not None
+            and s.weight.dtype == torch.float8_e4m3fn
+            and not getattr(s, "mxfp8_tp_padding", None)
+            for s in sources
+        ):
+            weight = torch.cat([s.weight for s in sources], dim=0)
+            weight_scale = torch.cat([s.weight_scale for s in sources], dim=0)
+            self.weight = nn.Parameter(weight, requires_grad=False)
+            self.weight_scale = nn.Parameter(weight_scale, requires_grad=False)
+            self.weight_scale_inv = None
+            # Opt in to the generic process_weights_after_loading pass.
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                NPUMXFP8LinearMethod,
+            )
+
+            self.quant_method = NPUMXFP8LinearMethod()
+            return True
+        if any(
+            getattr(s, "weight", None) is None
+            or s.weight.dtype != torch.float8_e4m3fn
+            or getattr(s, "weight_scale_inv", None) is None
+            for s in sources
+        ):
+            self.weight = self.weight_scale = self.weight_scale_inv = None
+            return False
+        # [K, N] and [K//64, N, 2] are transpose views of [N, K] / [N, K//64, 2]
+        # storage; concatenate that storage and transpose back.
+        weight = torch.cat([s.weight.t() for s in sources], dim=0).t()
+        weight_scale_inv = torch.cat(
+            [s.weight_scale_inv.transpose(0, 1) for s in sources], dim=0
+        ).transpose(0, 1)
+        self.weight = nn.Parameter(weight, requires_grad=False)
+        self.weight_scale_inv = nn.Parameter(weight_scale_inv, requires_grad=False)
+        self.weight_scale = None
+        self.quant_method = None
+        return True
+
+    def forward(self, x):
+        if self._kernel is None:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                NPUMXFP8LinearMethod,
+            )
+
+            self._kernel = NPUMXFP8LinearMethod()
+        return self._kernel.apply(self, x)
+
+
 class Glm5NextLinearAttention(nn.Module):
     _PACKED_MODULES_MAPPING = {
         "fused_qkvbfg_a_proj": [
@@ -390,6 +480,36 @@ class Glm5NextLinearAttention(nn.Module):
         "fused_bfg_a_proj": ["b_proj", "f_a_proj", "g_a_proj"],
         "fused_fg_b_proj": ["f_b_proj", "g_b_proj"],
     }
+
+    @classmethod
+    def _can_fuse_bfg_mxfp8(
+        cls,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+    ) -> bool:
+        """Whether b_proj/f_a_proj/g_a_proj are all ModelSlim MXFP8 projections.
+
+        They read the same activations, so their FP8 weights and uint8 scales can
+        be concatenated along the output dim for prefill. The 32-element scale
+        groups along K are untouched by that concatenation, so the merged GEMM
+        computes exactly what the three separate GEMMs did.
+        """
+        if quant_config is None or quant_config.get_name() != "modelslim":
+            return False
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.modelslim.schemes.modelslim_mxfp8 import (
+            ModelSlimMXFP8Scheme,
+        )
+
+        for proj in ("b_proj", "f_a_proj", "g_a_proj"):
+            probe = LinearBase(1, 1)
+            try:
+                quant_config.get_quant_method(probe, prefix=f"{prefix}.{proj}")
+            except Exception:
+                return False
+            if not isinstance(getattr(probe, "scheme", None), ModelSlimMXFP8Scheme):
+                return False
+        return True
 
     @classmethod
     def _can_fuse_proj(
@@ -576,6 +696,30 @@ class Glm5NextLinearAttention(nn.Module):
                     parallel_group=head_parallel_group,
                 )
 
+        # Prefill-only merge of b_proj/f_a_proj/g_a_proj for ModelSlim MXFP8
+        # checkpoints: the three projections stay in place (decode, and any
+        # non-extend batch, keeps using them); the merged copy is built in
+        # post_load_weights and used by extend batches only.
+        self.fuse_bfg_prefill = (
+            not self.do_fuse_qkvbfg
+            and not self.fuse_bfg
+            and self._can_fuse_bfg_mxfp8(quant_config, prefix)
+        )
+        if self.fuse_bfg_prefill:
+            from sglang.srt.layers.quantization.modelslim.schemes.modelslim_mxfp8 import (
+                ModelSlimMXFP8Scheme,
+            )
+
+            self.prefill_fused_bfg_a_proj = MergedMXFP8LinearWeights(
+                ("b_proj", "f_a_proj", "g_a_proj")
+            )
+            self.prefill_bfg_split_sizes = [self.local_num_heads, 2 * self.head_dim]
+            # qkv_proj reads the same activations: when it is MXFP8 too, one
+            # dynamic quant feeds both the qkv GEMM and the merged GEMM.
+            self.prefill_share_qkv_quant = isinstance(
+                getattr(self.qkv_proj, "scheme", None), ModelSlimMXFP8Scheme
+            )
+
         self.dt_bias = nn.Parameter(
             torch.empty(divide(projection_size, head_shard_size), dtype=torch.float32)
         )
@@ -716,7 +860,53 @@ class Glm5NextLinearAttention(nn.Module):
         """
         return
 
+    def forward_qkvbfg_prefill_fused(
+        self, hidden_states: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        quantized_hidden = None
+        if self.prefill_share_qkv_quant:
+            # Quantize the activations once; apply() accepts the
+            # (quantized activations, scale) pair and skips its own dynamic quant.
+            from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+            act = hidden_states
+            if act.dtype not in (torch.float16, torch.bfloat16):
+                act = act.to(torch.bfloat16)
+            qx, input_scale = npu_quant_ops.dynamic_mx_quant(
+                act.reshape(-1, act.shape[-1]), dst_type=torch.float8_e4m3fn
+            )
+            quantized_hidden = (qx, input_scale)
+        qkv, _ = self.qkv_proj(
+            hidden_states if quantized_hidden is None else quantized_hidden
+        )
+        fused_states = self.prefill_fused_bfg_a_proj(
+            hidden_states if quantized_hidden is None else quantized_hidden
+        )
+        if quantized_hidden is not None:
+            # apply() rebuilds the output shape from the 2D quantized activations
+            shape = (*hidden_states.shape[:-1], -1)
+            qkv = qkv.reshape(shape)
+            fused_states = fused_states.reshape(shape)
+
+        beta, fg_a_states = torch.split(
+            fused_states, self.prefill_bfg_split_sizes, dim=-1
+        )
+        # Two matmuls reading the f_a / g_a column slices in place.
+        f_a_states, g_a_states = fg_a_states.split(self.head_dim, dim=-1)
+        forget_gate = self.f_b_proj(f_a_states)[0]
+        g_proj_states = self.g_b_proj(g_a_states)[0]
+        return qkv, beta, forget_gate, g_proj_states
+
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
+        if self.fuse_bfg_prefill and forward_batch.forward_mode.is_extend():
+            merged = self.prefill_fused_bfg_a_proj
+            if merged.weight is None and not is_current_stream_capturing():
+                # Loaders that run neither hook above: weights are final by the
+                # first forward. Never build while a graph is being captured.
+                merged.build(self)
+            if merged.weight_scale_inv is not None:
+                return self.forward_qkvbfg_prefill_fused(hidden_states)
+
         qkv, _ = self.qkv_proj(hidden_states)
 
         if self.fuse_bfg:
@@ -1024,9 +1214,6 @@ class Glm5NextDecoderLayer(nn.Module):
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         is_sparse = self._is_layer_sparse(config, layer_id, is_nextn)
-        next_layer_is_sparse = self._is_layer_sparse(
-            config, layer_id + 1, is_nextn=False
-        )
         # Let the next attention consume the pending iHC update. The dense
         # transition keeps its original exit contract when TBO splits the batch.
         self._mhc_fused_boundary = (
@@ -1034,17 +1221,8 @@ class Glm5NextDecoderLayer(nn.Module):
             and fused_boundary_enabled()
             and not is_batch_invariant_mode_enabled()
         )
-        self._mhc_full_fused = (
-            self._mhc_fused_boundary
-            and not terminal
-            and (
-                is_sparse
-                or dense_boundary_enabled(
-                    next_sparse=next_layer_is_sparse,
-                    identity_post=self.ffn_identity_res,
-                )
-            )
-            and mhc_post_pre_full_available()[0]
+        self._mhc_full_fused = self._should_defer_ffn_post(
+            config, layer_id, is_nextn=is_nextn
         )
         self._mhc_attn_read_fused = (
             self._mhc_fused_boundary
@@ -1112,6 +1290,42 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
     @classmethod
+    def _is_pp_stage_last(cls, num_hidden_layers: int, layer_id: int) -> bool:
+        pp_size = get_parallel().pp_size
+        if pp_size <= 1:
+            return False
+        for rank in range(pp_size - 1):
+            _, end_layer = get_pp_indices(num_hidden_layers, rank, pp_size)
+            if layer_id == end_layer - 1:
+                return True
+        return False
+
+    @classmethod
+    def _should_defer_ffn_post(
+        cls, config, layer_id: int, *, is_nextn: bool = False
+    ) -> bool:
+        terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
+        is_sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
+        next_layer_is_sparse = cls._is_layer_sparse(
+            config, layer_id + 1, is_nextn=False
+        )
+        return (
+            bool(getattr(config, "mhc", False))
+            and fused_boundary_enabled()
+            and not is_batch_invariant_mode_enabled()
+            and not terminal
+            and (is_nextn or not cls._is_pp_stage_last(config.num_hidden_layers, layer_id))
+            and (
+                is_sparse
+                or dense_boundary_enabled(
+                    next_sparse=next_layer_is_sparse,
+                    identity_post=bool(getattr(config, "mhc_identity_res", False)),
+                )
+            )
+            and mhc_post_pre_full_available()[0]
+        )
+
+    @classmethod
     def stage_facts(cls, config, layer_id, *, is_nextn=False, mhc=None):
         """The attention and FFN stages the layer at ``layer_id`` declares:
         the model's shared declaration function (see make_layers), which the
@@ -1120,7 +1334,15 @@ class Glm5NextDecoderLayer(nn.Module):
         layer's own reads and updates of them; without it, the stages
         declare what those do."""
         if config.mhc:
-            residual = MHCState.facts() if mhc is None else mhc
+            residual = (
+                MHCState.facts(
+                    defer_ffn_post=cls._should_defer_ffn_post(
+                        config, layer_id, is_nextn=is_nextn
+                    )
+                )
+                if mhc is None
+                else mhc
+            )
         else:
             residual = PLAIN_RESIDUAL_OPS
         sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
@@ -1409,11 +1631,6 @@ class Glm5NextDecoderLayer(nn.Module):
             mix_a_unavailable_reason,
             quant_output_available,
         )
-        # from sglang.kernels.ops.attention.csa.fused_mhc_post_ihc_pre_norm.fused_mhc_post_ihc_pre_norm import (
-        #     mix_a_boundary,
-        #     mix_a_unavailable_reason,
-        #     quant_output_available,
-        # )
         from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
             _PENDING_ROUTE_ATTR,
             _UNSET_PENDING_ROUTE,
@@ -1563,6 +1780,8 @@ class Glm5NextDecoderLayer(nn.Module):
             hc_mult = self.config.hc_mult
             hidden_size = self.config.hidden_size
             num_tokens = hidden_states.shape[0]
+            if num_tokens == 0:
+                return hidden_states.new_zeros((0, hc_mult * hidden_size))
             residual = residual.reshape(num_tokens, hc_mult, hidden_size)
             out = (
                 residual.float()
@@ -2821,6 +3040,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self._prepare_fused_decode_layers()
             self._prepare_ffn_fn_bf16_split()
             self._prepare_mhc_norm_weight_fp32()
+            self._build_prefill_fused_bfg()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2847,6 +3067,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self._prepare_fused_decode_layers()
             self._prepare_ffn_fn_bf16_split()
             self._prepare_mhc_norm_weight_fp32()
+            self._build_prefill_fused_bfg()
 
     def _prepare_mhc_norm_weight_fp32(self) -> None:
         """Cache each deferred-boundary layer's attention-input norm gamma in fp32.
@@ -2878,6 +3099,29 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if not torch.isfinite(weight).all():
                 continue
             norm._mhc_norm_weight_fp32 = weight.detach().float().contiguous()
+
+    def _build_prefill_fused_bfg(self) -> None:
+        """Build the prefill-only merged b/f_a/g_a weights once weights are final.
+
+        Called at the end of ``load_weights`` (raw layout, re-laid out by the
+        generic ``process_weights_after_loading`` pass) and from
+        ``post_load_weights`` for loaders that skip ``load_weights``. A layer
+        whose projections did not end up as MXFP8 keeps no merged weights and
+        falls back to the separate projections.
+        """
+        if self.model is None:
+            return
+        for layer in self.model.layers:
+            attn = getattr(layer, "self_attn", None)
+            merged = getattr(attn, "prefill_fused_bfg_a_proj", None)
+            if merged is None or merged.weight_scale_inv is not None:
+                continue
+            if not merged.build(attn):
+                logger.warning(
+                    "prefill fused b/f_a/g_a weights not built for %s: "
+                    "projections are not all MXFP8; using separate projections",
+                    getattr(attn, "prefix", layer),
+                )
 
     def _prepare_ffn_fn_bf16_split(self) -> None:
         """Pre-split each mixed mHC/iHC layer's ``hc_ffn_fn`` for the mix_a boundary.

@@ -11,25 +11,32 @@ sleep 3
 
 export TASK_QUEUE_ENABLE=0
 
-NODE_IPS=(
-    '141.61.141.22'
-    '141.61.141.66'
-    '141.61.141.26'
-    '141.61.141.54'
-)
 #NODE_IPS=(
-#  '141.61.141.14'
-#  '141.61.141.18'
-#  '141.61.141.58'
-#  '141.61.141.62'
+#    '141.61.141.22'
+#    '141.61.141.66'
+#    '141.61.141.26'
+#    '141.61.141.54'
 #)
+NODE_IPS=(
+  '141.61.141.14'
+  '141.61.141.18'
+  '141.61.141.58'
+  '141.61.141.62'
+)
 export SKIP_DECODE=1
-export SGLANG_GLM_CSA_PREFILL_META_IMPL=eager
+
+export SGL_KDA_CONV_QKV_OUT=1
+export SGL_KDA_SPARSE_CONV_STATE=1
+
+#export SGLANG_GLM_CSA_PREFILL_META_IMPL=eager
+export SGLANG_GLM_MHC_FUSED_BOUNDARY=1
+export SGLANG_GLM_MHC_TL_MIN_TOKENS=999999
 export SGLANG_PP_LAYER_PARTITION=20,20,20,18
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 #export PYTHONPATH=/mnt/share/z00515769/sglang_pri/python:$PYTHONPATH
-export PYTHONPATH=/mnt/share/l00890003/codes/y_1220/sglang/python:$PYTHONPATH
 
+export PYTHONPATH=/mnt/share/y00992653/Agentic_Script/tmp/conv1d_qkv_out/formal/pkg/:$PYTHONPATH
+export PYTHONPATH=/mnt/share/l00890003/codes/y_1220/sglang/python:$PYTHONPATH
 #export TILELANG_VERBOSE=1
 
 #export PYTHONPATH=/mnt/share/r00648901/deepinfer/sglang-dev/python:$PYTHONPATH
@@ -69,7 +76,7 @@ export SGLANG_GLM_CSA_SFA_PREFILL=1
 export SGLANG_GLM_CSA_SFA_PREFILL_MXFP8=1
 export SGLANG_GLM_CSA_SFA_DECODE_MXFP8=1
 export ASCEND_FAKE_TOPK=1
-export AVOID_NAN=1
+#export AVOID_NAN=1
 
 export SGLANG_GLM_CSA_COMPRESSOR_IMPL=tilelang
 export SGLANG_GLM_CSA_INDEXER_P128=1
@@ -124,7 +131,7 @@ for i in "${!NODE_IPS[@]}"; do
             --chunked-prefill-size $((4096 * DP_SIZE)) \
             --max-prefill-tokens 1600000 \
             --trust-remote-code \
-            --mem-fraction-static 0.8 \
+            --mem-fraction-static 0.78 \
             --disable-decode-cuda-graph \
             --disable-prefill-cuda-graph \
             --max-running-requests $((PER_RANK_BS * DP_SIZE)) \

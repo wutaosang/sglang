@@ -44,9 +44,9 @@ _DEFAULT_SO_CANDIDATES = (
 
 
 def mix_a_enabled() -> bool:
-    """Whether the fused mix_a boundary is enabled (default on, opt out)."""
+    """Whether the fused mix_a boundary is enabled (default on, set 0 to disable)."""
     raw = os.environ.get("SGLANG_GLM_USE_FUSED_MHC_IHC", "1").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return raw not in ("0", "false", "no", "off")
 
 
 def _search_paths() -> list[str]:
@@ -206,8 +206,6 @@ def mix_a_boundary(
         raise ValueError("y_fp8 and y_sf must both be provided or both be None")
     if y_fp8 is not None and not quant_output_available():
         raise RuntimeError("loaded mix_a kernel does not accept y_fp8/y_sf")
-    num_tokens, hidden_size = x.shape
-    hc_mult = residual.shape[1]
     if post_mix.dim() == 3:
         post_mix = post_mix.squeeze(-1)
     # The adapter TORCH_CHECKs that every tensor operand is contiguous; make the
@@ -221,35 +219,15 @@ def mix_a_boundary(
     hc_scale = hc_scale.contiguous()
     hc_base = hc_base.contiguous()
     norm_weight = norm_weight.contiguous()
+
     limit_val = 0.0 if soft_clamp_limit is None else float(soft_clamp_limit)
 
-    # Step 1: use the pre-split fn only when both blocks are present and the
-    # loaded kernel exposes the extra operands; otherwise the kernel splits fn.
-    # fn0/fn1 are optional trailing operands, so pass them by keyword.
+    kwargs = {"y_fp8": y_fp8, "y_sf": y_sf}
     if presplit_fn0 is not None and presplit_fn1 is not None and presplit_available():
-        y, residual_mid, post_next = op(
-            x,
-            residual,
-            post_mix,
-            comb_mix,
-            fn,
-            hc_scale,
-            hc_base,
-            norm_weight,
-            float(norm_eps),
-            float(rms_eps),
-            float(hc_eps),
-            float(hc_post_mult_value),
-            limit_val,
-            fn0=presplit_fn0.contiguous(),
-            fn1=presplit_fn1.contiguous(),
-            y_fp8=y_fp8,
-            y_sf=y_sf,
-        )
-        return y, residual_mid, post_next
+        kwargs["fn0"] = presplit_fn0.contiguous()
+        kwargs["fn1"] = presplit_fn1.contiguous()
 
-    # Step 2: no pre-split pair (or legacy schema) -- the kernel splits fn itself.
-    y, residual_mid, post_next = op(
+    return op(
         x,
         residual,
         post_mix,
@@ -263,7 +241,5 @@ def mix_a_boundary(
         float(hc_eps),
         float(hc_post_mult_value),
         limit_val,
-        y_fp8=y_fp8,
-        y_sf=y_sf,
+        **kwargs,
     )
-    return y, residual_mid, post_next

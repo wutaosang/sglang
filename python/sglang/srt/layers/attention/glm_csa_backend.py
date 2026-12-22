@@ -117,6 +117,20 @@ _COMPRESSOR_IMPL_ENV = "SGLANG_GLM_CSA_COMPRESSOR_IMPL"
 _COMPRESSOR_IMPLS = ("compressor_v2", "eager", "tilelang")
 
 
+def _prefill_meta_impl() -> str:
+    """``SGLANG_GLM_CSA_PREFILL_META_IMPL``: ``fused`` (default, one launch) or
+    ``eager`` (the reference op-by-op builder, :meth:`GlmCsaMetadata.update_prefill_eager`)."""
+    impl = os.environ.get("SGLANG_GLM_CSA_PREFILL_META_IMPL", "fused")
+    impl = impl.strip().lower() or "fused"
+    if impl not in ("fused", "eager"):
+        raise ValueError(f"unknown SGLANG_GLM_CSA_PREFILL_META_IMPL={impl!r}")
+    return impl
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and n & (n - 1) == 0
+
+
 def _is_npu_stream_capturing() -> bool:
     """Whether the current NPU stream is being captured into a graph.
 
@@ -484,6 +498,10 @@ class GlmCsaMetadata:
         # Ghost-cleaned device copy of ``start_pos`` the kernels consume, kept
         # so the per-layer call does not rebuild it with ``torch.where``.
         self.compress_start_pos_t = None
+        # Fused-prefill scratch: ghost-cleaned start positions written by the
+        # metadata kernel.  Kept separate from ``start_pos_clean`` so the fused
+        # path can size it to the live prefill batch (``bs`` can grow).
+        self.clean_start_t = torch.empty(bs, dtype=torch.int32, device=device)
         # Number of real (non TP/DP-pad) token rows in ``x``.  Prefill-only:
         # the graph path never pads and must stay free of host reads.
         self.compress_real_tokens = None
@@ -509,6 +527,10 @@ class GlmCsaMetadata:
         self.comp_block_idx = torch.empty(
             self.num_comp_rows, dtype=torch.int64, device=device
         )
+        # Batch size the row grid above was allocated for.  Prefill metadata is
+        # a singleton that outlives a batch, so ``bs`` can grow between
+        # forwards and ``_ensure_comp_grid`` must reallocate on that too.
+        self._grid_bs = bs
 
         # ---- prefill-only per-request lists (None on the graph path) --------
         self.reqs_list = None
@@ -550,6 +572,26 @@ class GlmCsaMetadata:
         self.attn_out = None
         self.attn_out_has_ghost = None
 
+    def _ensure_prefill_request_buffers(self, bs: int, device) -> None:
+        """(Re)build the ``[B]`` / ``[B + 1]`` per-request staging tensors the
+        fused kernel writes.
+
+        Prefill metadata is a class-level singleton, but ``bs`` varies between
+        forwards while the eager reference rebuilds these tensors every call
+        (``update_prefill_eager``).  Mirror that here so the fused kernel can
+        never index past a buffer sized for an earlier, smaller batch.
+        """
+        if getattr(self, "_prefill_bs", None) == bs and self.seq_lens.shape[0] == bs:
+            return
+        self._prefill_bs = bs
+        self.seq_lens = torch.empty(bs, dtype=torch.int32, device=device)
+        self.lens = torch.empty(bs, dtype=torch.int32, device=device)
+        self.start_pos = torch.empty(bs, dtype=torch.int32, device=device)
+        self.seqused_clean = torch.empty(bs, dtype=torch.int32, device=device)
+        self.start_pos_clean = torch.empty(bs, dtype=torch.int32, device=device)
+        self.clean_start_t = torch.empty(bs, dtype=torch.int32, device=device)
+        self.cu_seqlens = torch.empty(bs + 1, dtype=torch.int32, device=device)
+
     def _ensure_comp_grid(self, max_new: int) -> None:
         """(Re)allocate the row->slot grid when ``max_new`` changes.
 
@@ -557,12 +599,24 @@ class GlmCsaMetadata:
         the batch's extend lengths, so the buffers are reallocated only when a
         longer chunk arrives.
         """
-        if self.comp_offsets is not None and self.max_new == max_new:
+        if (
+            self.comp_offsets is not None
+            and self.max_new == max_new
+            and getattr(self, "_grid_bs", None) == self.bs
+        ):
             return
         self.max_new = max_new
         bs = self.bs
+        self._grid_bs = bs
         device = self.seq_lens.device
-        self.i_new = torch.arange(max_new, dtype=torch.int64, device=device)
+        # ``i_new`` only ever changes length with ``max_new``; keep a capacity
+        # arange and hand out a slice so a length change costs no kernel launch.
+        i_new_cap = getattr(self, "_i_new_cap", None)
+        if i_new_cap is None or i_new_cap.numel() < max_new:
+            new_cap = max(max_new, 2 * (i_new_cap.numel() if i_new_cap is not None else 0), 1024)
+            i_new_cap = torch.arange(new_cap, dtype=torch.int64, device=device)
+            self._i_new_cap = i_new_cap
+        self.i_new = i_new_cap[:max_new]
         self.comp_b_start = torch.empty(bs, dtype=torch.int64, device=device)
         self.comp_nblk = torch.empty(bs, dtype=torch.int64, device=device)
         self.comp_offsets = torch.empty(bs, dtype=torch.int64, device=device)
@@ -589,6 +643,7 @@ class GlmCsaMetadata:
         self.comp_block_ids = torch.empty(
             bs, max_new, dtype=torch.int32, device=device
         )
+        self.comp_offsets_i32 = torch.empty(bs, dtype=torch.int32, device=device)
         self.comp_row_flat = torch.empty(
             bs * max_new, dtype=torch.int64, device=device
         )
@@ -970,6 +1025,42 @@ class GlmCsaMetadata:
             .to(torch.int32)
         )
 
+    # ------------------------------------------------------------------
+    # Prefill / extend: fused geometry (host staging + ONE kernel launch)
+    # ------------------------------------------------------------------
+    def _prefill_fusable(self, pool) -> bool:
+        """The fused kernel tiles key pages in powers of two; anything else
+        (and CPU tensors) keeps the reference path."""
+        if self.seq_lens.device.type == "cpu":
+            return False
+        page_k = pool.indexer_block_size() if hasattr(pool, "indexer_block_size") else None
+        return page_k is not None and _is_power_of_two(page_k)
+
+    def _pf_buf(self, name: str, numel: int, dtype: torch.dtype) -> torch.Tensor:
+        """Capacity-cached flat scratch for the fused prefill path; returns a
+        ``[:numel]`` view (length 0 allowed)."""
+        bufs = self.__dict__.setdefault("_pf_bufs", {})
+        buf = bufs.get(name)
+        if buf is None or buf.numel() < numel:
+            cap = max(numel, 2 * buf.numel() if buf is not None else 0, 1024)
+            buf = torch.empty(cap, dtype=dtype, device=self.seq_lens.device)
+            bufs[name] = buf
+        return buf[:numel]
+
+    def _pf_shape(self, name: str, shape, dtype: torch.dtype) -> torch.Tensor:
+        """Exact-shape scratch (consumers slice rows / columns of it).  Zero-sized
+        dims are backed by a one-element allocation so the kernel always gets a
+        valid pointer."""
+        bufs = self.__dict__.setdefault("_pf_bufs", {})
+        key = f"{name}{tuple(shape)}{dtype}"
+        buf = bufs.get(key)
+        if buf is None:
+            alloc = tuple(max(s, 1) for s in shape)
+            buf = torch.empty(alloc, dtype=dtype, device=self.seq_lens.device)
+            buf = buf[tuple(slice(0, s) for s in shape)]
+            bufs[key] = buf
+        return buf
+
     def update_prefill(
         self,
         forward_batch,
@@ -977,7 +1068,387 @@ class GlmCsaMetadata:
         pool: "GlmCsaTokenToKVPool",
         ratio: int,
     ) -> None:
-        """In-place refresh for a prefill / extend batch.
+        """In-place refresh for a prefill / extend batch -- fused geometry.
+
+        Produces exactly the tensors :meth:`update_prefill_eager` produces, but
+        in one device dispatch:
+
+        * every scalar the old path read back from the device
+          (``start_pos.tolist()``, ``cu_seqlens.tolist()``, the
+          ``indexer_page_table`` alignment probe) is derived on the host from
+          ``seq_lens_cpu`` / ``extend_seq_lens_cpu``;
+        * the per-request Python loops (key pages, raw windows) and the ~60
+          small tensor ops are folded into ONE Triton launch
+          (``glm_csa_metadata_kernels.build_prefill_metadata``) that reads a
+          single pinned ``[13, B + 1]`` int64 staging buffer plus
+          ``req_to_token``;
+        * the only remaining device ops are ``torch.tensor(reqs)`` and the
+          ``_csa_state_slots`` lookup (the kernel needs the state slots as an
+          input), i.e. 2 H2D copies, 1 lookup and 1 launch per forward.
+
+        ``SGLANG_GLM_CSA_PREFILL_META_IMPL=eager`` selects the reference path;
+        it is also used on CPU and when the key page width is not a power of
+        two the kernel can tile.
+        """
+        if _prefill_meta_impl() == "eager" or not self._prefill_fusable(pool):
+            return self.update_prefill_eager(forward_batch, positions, pool, ratio)
+
+        from .glm_csa_metadata_kernels import (
+            GEO_REALIDX_ROW,
+            GEO_ROWS,
+            build_prefill_metadata,
+        )
+
+        bs = forward_batch.batch_size
+        self.bs = bs
+        n_rows = positions.shape[0]
+        device = self.seq_lens.device
+        width = self.raw_width
+        self._ensure_prefill_request_buffers(bs, device)
+
+        # ---- host geometry (pure Python; no device work) ------------------
+        req_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
+        seq_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        ext_cpu = forward_batch.extend_seq_lens_cpu
+        if req_cpu is not None:
+            reqs = [int(v) for v in req_cpu.tolist()[:bs]]
+        else:
+            reqs = [int(v) for v in forward_batch.req_pool_indices.tolist()[:bs]]
+        if seq_cpu is not None:
+            seqs = [int(v) for v in seq_cpu.tolist()[:bs]]
+        else:
+            seqs = [int(v) for v in forward_batch.seq_lens.tolist()[:bs]]
+        if ext_cpu is not None:
+            lens = [int(v) for v in (ext_cpu.tolist() if hasattr(ext_cpu, "tolist") else ext_cpu)]
+        else:
+            lens = [int(v) for v in forward_batch.extend_seq_lens.tolist()]
+        if len(lens) < bs:
+            lens += [1] * (bs - len(lens))
+        lens = lens[:bs]
+
+        starts = [s - l for s, l in zip(seqs, lens)]
+        dense = [-1] * bs
+        d = 0
+        for i in range(bs):
+            if lens[i] > 0 and seqs[i] > 0:
+                dense[i] = d
+                d += 1
+        has_ghost = any(l == 0 or s == 0 for l, s in zip(lens, seqs)) or sum(lens) != n_rows
+
+        from sglang.srt.layers.cp.utils import is_cp_active
+
+        cp_local = is_cp_active(forward_batch)
+        cp_size = cp_rank = None
+        if cp_local:
+            from sglang.srt.layers.cp.base import ContextParallelStrategyKind, get_cp_strategy
+            from sglang.srt.runtime_context import get_parallel
+
+            assert get_cp_strategy().kind == ContextParallelStrategyKind.INTERLEAVE, (
+                "GLM-CSA prefill CP row layout assumes the interleave strategy"
+            )
+            parallel = get_parallel()
+            cp_size, cp_rank = parallel.attn_cp_size, parallel.attn_cp_rank
+            from sglang.srt.layers.cp.interleave import interleave_rows_per_request
+
+            sfa_lens_host = list(interleave_rows_per_request(lens, cp_rank, cp_size))
+        else:
+            sfa_lens_host = list(lens)
+
+        real_idx = [i for i in range(bs) if sfa_lens_host[i] != 0 and seqs[i] != 0]
+        nreal = len(real_idx)
+        real_pos = [-1] * bs
+        for k, i in enumerate(real_idx):
+            real_pos[i] = k
+        sfa_cu = [0]
+        for n in sfa_lens_host:
+            sfa_cu.append(sfa_cu[-1] + n)
+        total_real = sfa_cu[-1]
+
+        cu = [0]
+        for n in lens:
+            cu.append(cu[-1] + n)
+
+        nblk_hist = [s // ratio for s in seqs]
+        nblk_off = [0]
+        for n in nblk_hist:
+            nblk_off.append(nblk_off[-1] + n)
+
+        page_k = pool.indexer_block_size()
+        page_cnt = [(n + page_k - 1) // page_k for n in nblk_hist]
+        page_off = [0]
+        for n in page_cnt:
+            page_off.append(page_off[-1] + n)
+        nblk_max = max(nblk_hist, default=0)
+
+        start_c = [max(s, 0) for s in starts]
+        ln_c = [0 if s < 0 else l for s, l in zip(starts, lens)]
+        first = [s // ratio for s in start_c]
+        comp_nblk = [(s + l) // ratio - f for s, l, f in zip(start_c, ln_c, first)]
+        comp_offsets = [0]
+        for n in comp_nblk:
+            comp_offsets.append(comp_offsets[-1] + n)
+
+        max_new = max(((l + ratio - 1) // ratio for l in lens), default=0)
+        self._ensure_comp_grid(max_new)
+        num_comp_rows = min(n_rows, n_rows // ratio + bs)
+        if self.num_comp_rows != num_comp_rows:
+            self.num_comp_rows = num_comp_rows
+            # ``build_prefill_metadata``'s row partition stores every entry
+            # [0, num_comp_rows) unconditionally, so no -1 prefill is needed.
+            self.row_to_slot = torch.empty(num_comp_rows, dtype=torch.int64, device=device)
+            self.scatter_scratch = torch.empty(num_comp_rows + 1, dtype=torch.int64, device=device)
+            self.comp_valid = torch.empty(num_comp_rows, dtype=torch.bool, device=device)
+            self.comp_block_kv = torch.empty(num_comp_rows, dtype=torch.int64, device=device)
+            self.comp_block_idx = torch.empty(num_comp_rows, dtype=torch.int64, device=device)
+        if self.comp_slots_new.dtype != torch.int64 or not self.comp_slots_new.is_contiguous():
+            self.comp_slots_new = torch.empty(bs, max_new, dtype=torch.int64, device=device)
+
+        # ---- one pinned staging buffer -> one H2D ------------------------
+        def _row(vals, fill=0):
+            return list(vals) + [fill] * (bs + 1 - len(vals))
+
+        host = torch.tensor(
+            [
+                _row(reqs),
+                _row(seqs),
+                _row(lens),
+                _row(dense),
+                _row(real_pos),
+                cu,
+                comp_offsets,
+                nblk_off,
+                page_off,
+                sfa_cu,
+                _row(sfa_lens_host),
+                _row(nblk_hist),
+                _row(real_idx, fill=-1),
+            ],
+            dtype=torch.int64,
+        )
+        pf = self.__dict__.setdefault("_pf_geo", {})
+        geo = pf.get("dev")
+        if geo is None or geo.shape[1] != bs + 1:
+            pf["pin"] = torch.empty((GEO_ROWS, bs + 1), dtype=torch.int64, pin_memory=True)
+            geo = pf["dev"] = torch.empty((GEO_ROWS, bs + 1), dtype=torch.int64, device=device)
+        pf["pin"].copy_(host)
+        geo.copy_(pf["pin"], non_blocking=True)
+
+        # ---- scratch + the two inputs the kernel cannot derive ------------
+        self.reqs = torch.tensor(reqs, dtype=torch.int64, device=device)
+        state_slots = _csa_state_slots(self.reqs)
+        dummy_kv, dummy_idx = _padding_blocks(pool)
+
+        page_w = max((page_cnt[i] for i in real_idx), default=0)
+        sfa_m = max((nblk_hist[i] for i in real_idx), default=0)
+        shared = (
+            hasattr(pool, "sfa_block_size")
+            and pool.sfa_block_size() > 1
+            and pool.sfa_block_size() == page_k
+        )
+        if nreal == 0:
+            block_table_real = torch.zeros((0, 0), dtype=torch.int32, device=device)
+        else:
+            # Exact width (may be 0) matches the eager ``pad_sequence`` result;
+            # ``_pf_shape`` backs a zero-width view with a real allocation so
+            # the Triton pointer stays valid.
+            block_table_real = self._pf_shape("bt_real", (nreal, page_w), torch.int32)
+        if shared and block_table_real.shape[1] > 0:
+            sfa_block_table = block_table_real
+        elif shared:
+            sfa_block_table = self._pf_shape("sfa_bt", (nreal, 1), torch.int32)
+            # No page exists, so the kernel skips this table; eager publishes
+            # zeros here, so match it instead of leaking scratch contents.
+            sfa_block_table.zero_()
+        elif nreal == 0:
+            sfa_block_table = self._pf_shape("sfa_bt", (0, 1), torch.int32)
+        else:
+            sfa_block_table = self._pf_shape("sfa_bt", (nreal, max(sfa_m, 1)), torch.int32)
+
+        self.kernel_slots = self._pf_buf("ks", bs, state_slots.dtype)
+        self.cycle_table = self._pf_buf("ct", bs, torch.int32)
+        # ``compress_start_pos_t`` is exactly the ghost-cleaned start position
+        # the kernel writes into ``start_pos_clean``; alias it instead of
+        # leaving a separate scratch buffer uninitialised.
+        self.compress_start_pos_t = self.start_pos_clean
+        local_lens_t = self._pf_buf("llt", bs, torch.int32)
+        self._pf_local_lens_t = local_lens_t
+        if self.row_request.numel() != n_rows:
+            self.row_request = torch.empty(n_rows, dtype=torch.int32, device=device)
+        if self.indexer_key_lens.numel() != n_rows:
+            self.indexer_key_lens = self._pf_buf("ikl", n_rows, torch.int32)
+        raw_idx_rows = self._pf_buf("raw_rows", n_rows * width, torch.int32).view(n_rows, width)
+        total_cap = max(total_real, 1)
+        sfa_local = self._pf_buf("sfa_local", total_cap * width, torch.int32).view(total_cap, width)
+        sfa_flat = self._pf_buf("sfa_flat", total_cap * width, torch.int32).view(total_cap, width)
+        sfa_req = self._pf_buf("sfa_req", total_cap, torch.int32)
+        self.sfa_raw_idx_local = sfa_local[:total_real]
+        self.sfa_raw_idx_flat = sfa_flat[:total_real]
+        self.sfa_req_indices = sfa_req[:total_real]
+        self.sfa_lens_t = self._pf_buf("sfa_lens", max(nreal, 1), torch.int32)[:nreal]
+        self.sfa_cu_seqlens = self._pf_buf("sfa_cu", nreal + 1, torch.int32)
+        if nreal == 0:
+            self.sfa_cu_seqlens.zero_()
+        self.req_comp_slots_flat = self._pf_buf("rcs", nblk_off[-1], torch.int64)
+        self.req_block_ids_flat = self._pf_buf("rbi", nblk_off[-1], torch.int32)
+        self.req_pages_flat = self._pf_buf("rpg", page_off[-1], torch.int32)
+        self.raw_idx_rows = raw_idx_rows
+        raw_rows_max = max(
+            max((min(seqs[i] - lens[i], 2) + lens[i] for i in real_idx), default=0), 1
+        )
+        # ``build_prefill_metadata`` reads these two tables off ``meta``; publish
+        # them before the launch (they are only refreshed below in the host
+        # attribute block).  Without this the kernel receives the stale
+        # ``None`` from ``__init__``.
+        self.block_table_real = block_table_real
+        self.sfa_block_table = sfa_block_table
+        # ``build_prefill_metadata`` sizes the lane grid from ``meta.T`` and
+        # passes it to the kernel, so publish the live token count first.
+        self.T = n_rows
+
+        build_prefill_metadata(
+            self,
+            geo,
+            get_req_to_token_pool().req_to_token,
+            positions,
+            state_slots,
+            ratio,
+            cp_size if cp_size else 1,
+            cp_rank if cp_rank is not None else 0,
+            nblk_max,
+            page_k,
+            block_table_real.shape[1],
+            sfa_block_table.shape[1],
+            shared,
+            raw_rows_max,
+            dummy_kv,
+            dummy_idx,
+            block_table_real=block_table_real,
+            sfa_block_table=sfa_block_table,
+        )
+
+        # ---- host attributes + zero-copy per-request views ----------------
+        self.state_slots = state_slots
+        self.seq_lens_list = seqs
+        self.lens_list = lens
+        self.reqs_list = reqs
+        self.dense = dense
+        self.has_ghost = has_ghost
+        self.compress_max_q = max(lens) if lens else 1
+        self.compress_starts = start_c
+        self.compress_lengths = [cu[i + 1] - cu[i] for i in range(bs)]
+        self.compress_real_tokens = sum(lens) if lens else -1
+        self.real_pages = [
+            self.req_pages_flat[page_off[i] : page_off[i] + page_cnt[i]] for i in real_idx
+        ]
+        self.real_counts = [nblk_hist[i] for i in real_idx]
+        self.real_lens = [sfa_lens_host[i] for i in real_idx]
+        self.total_real = self.sfa_total_real = total_real
+        self.sfa_slab_request_rows = (
+            None if nreal == bs else geo[GEO_REALIDX_ROW, :nreal]
+        )
+        self.sfa_slab_rows = raw_rows_max
+        self.cp_local_lens = sfa_lens_host if cp_local else None
+        self.cp_local_lens_t = local_lens_t[:bs] if cp_local else None
+        self.req_nblk = nblk_hist
+        # Ghost requests stay ``None`` exactly like ``update_prefill_eager``;
+        # downstream skips them, but the shared metadata is compared field by
+        # field with the reference.
+        def _ghost(i):
+            return lens[i] == 0 or seqs[i] == 0
+
+        self.req_comp_slots = [
+            None
+            if _ghost(i)
+            else self.req_comp_slots_flat[nblk_off[i] : nblk_off[i] + nblk_hist[i]]
+            for i in range(bs)
+        ]
+        self.req_block_ids = [
+            None
+            if _ghost(i)
+            else self.req_block_ids_flat[nblk_off[i] : nblk_off[i] + nblk_hist[i]]
+            for i in range(bs)
+        ]
+        self.req_pages = [
+            None
+            if _ghost(i)
+            else self.req_pages_flat[page_off[i] : page_off[i] + page_cnt[i]]
+            for i in range(bs)
+        ]
+        raw_prefill = [None] * bs
+        for i in range(bs):
+            if lens[i] == 0 or seqs[i] == 0:
+                continue
+            off = sfa_cu[i]
+            raw_prefill[i] = _RawWindowIndex(
+                raw_idx=sfa_local[off : off + sfa_lens_host[i]]
+            )
+        self.raw_prefill = raw_prefill
+        self.block_table_real = block_table_real
+        self.sfa_block_table = sfa_block_table
+        self.indexer_buckets = None
+        self.sfa_bufs = {}
+
+        # ``indexer_page_table(..., check_align=True)`` runs a one-shot page
+        # alignment guard on the first table build.  The fused kernel derives
+        # the same pages without that host check, so replay it once here (the
+        # eager builder does exactly this on the first real request).
+        if (
+            getattr(pool, "_indexer_align_checked", True) is False
+            and hasattr(pool, "indexer_page_table")
+        ):
+            for i in real_idx:
+                slots = self.req_comp_slots[i]
+                if slots is not None and slots.numel():
+                    pool.indexer_page_table(
+                        slots,
+                        check_align=True,
+                        block_ids=self.req_block_ids[i],
+                    )
+                    break
+
+        self.track_forward_batch = forward_batch
+        self.track_src_rows = None
+        self.track_dst_rows = None
+        track = getattr(forward_batch, "mamba_track_indices", None)
+        mask = getattr(forward_batch, "mamba_track_mask", None)
+        if (
+            track is not None
+            and mask is not None
+            and track.numel() > 0
+            and mask.numel() > 0
+        ):
+            rows = forward_batch.req_pool_indices
+            n = min(
+                int(rows.shape[0]), int(track.shape[0]), int(mask.shape[0])
+            )
+            if n:
+                m = mask[:n].to(torch.bool)
+                dst_raw = track[:n].to(torch.int64)
+                valid = m & (dst_raw > 0)
+                src = _csa_state_slots(rows[:n]).to(torch.int64)
+                dst = torch.where(valid, dst_raw, src)
+                ring = pool.csa_ring_size
+                off = torch.arange(ring, device=device)
+                self.track_src_rows = (
+                    src.reshape(-1, 1) * ring + off[None, :]
+                ).reshape(-1)
+                self.track_dst_rows = (
+                    dst.reshape(-1, 1) * ring + off[None, :]
+                ).reshape(-1)
+        forward_batch._csa_track_rows = (
+            pool, self.track_src_rows, self.track_dst_rows
+        )
+
+    def update_prefill_eager(
+        self,
+        forward_batch,
+        positions: torch.Tensor,
+        pool: "GlmCsaTokenToKVPool",
+        ratio: int,
+    ) -> None:
+        """Reference op-by-op prefill refresh (the oracle for
+        ``test/manual/test_glm_csa_prefill_meta.py``; selected with
+        ``SGLANG_GLM_CSA_PREFILL_META_IMPL=eager``).
 
         Reuses every ``[B]`` buffer the graph path already has
         (``seq_lens`` / ``reqs`` / ``lens`` / ``cu_seqlens`` / ``start_pos`` /
@@ -1065,8 +1536,12 @@ class GlmCsaMetadata:
         # Ghost-cleaned compressor inputs (same as the graph update).
         ghost = self.start_pos < 0
         self.seqused_clean = torch.where(ghost, torch.zeros_like(self.lens), self.lens)
-
-        self.start_pos_clean = torch.where(ghost, torch.zeros_like(self.start_pos), self.start_pos)
+        self.start_pos_clean = torch.where(
+            ghost, torch.zeros_like(self.start_pos), self.start_pos
+        )
+        # Same value the fused kernel writes; kept so both builders expose the
+        # identical attribute set.
+        self.clean_start_t = self.start_pos_clean
         # Prefill rebuilds ``cu_seqlens`` from the per-request ``lens``, so the
         # compressor's ``batchSize`` is the request count: one bank id per
         # request. The buffer is sized for the fixed-dn graph path, so only the
@@ -2705,12 +3180,11 @@ class GlmCsaAttnBackend:
         # identical; ``cls`` is the concrete ``GlmCsaAttnBackend``.  Build
         # through a throwaway instance so the class the static helpers read
         # from is the one the layers consult.
-        # inst = cls.__new__(cls)
-        # object.__setattr__(inst, "_runner", None)
-        # object.__setattr__(inst, "_inner", None)
-        # inst._prepare_prefill_metadata(forward_batch, positions)
-        meta = GlmCsaAttnBackend._prefill_metadata
-        forward_batch.glm_csa_metadata = meta
+        inst = cls.__new__(cls)
+        object.__setattr__(inst, "_runner", None)
+        object.__setattr__(inst, "_inner", None)
+        inst._prepare_prefill_metadata(forward_batch, positions)
+        forward_batch.glm_csa_metadata = GlmCsaAttnBackend._prefill_metadata
 
     # ------------------------------------------------------------------
     # raw-window gathers (eager path)
@@ -3161,8 +3635,39 @@ class GlmCsaAttnBackend:
         # Both are layer independent and already resolved once per forward in
         # ``GlmCsaMetadata`` (``update`` / ``update_prefill``), so the ~40 CSA
         # layers of a forward reuse one pair instead of rebuilding them each.
-        block_ids_2d = comp_meta.comp_block_ids
-        comp_offsets_int = comp_meta.comp_offsets_i32
+        if comp_meta is not None:
+            block_ids_2d = comp_meta.comp_block_ids
+            comp_offsets_int = comp_meta.comp_offsets_i32
+        else:
+            # Eager call without matching metadata (e.g. CP / MTP draft whose
+            # ``T`` or pool differs from the cached prefill metadata): derive
+            # the closed-block grid inline, exactly like ``_row_to_slot``.
+            ratio = layer.compress_ratio
+            device = x.device
+            bs = int(start_pos_clean.numel())
+            nblk = (start_pos_clean + seqused_clean) // ratio - start_pos_clean // ratio
+            max_new = 0
+            if nblk.numel():
+                if _is_npu_stream_capturing():
+                    max_new = max_new_blocks
+                else:
+                    max_new = min(int(nblk.max()), max_new_blocks)
+            i_new = torch.arange(max_new, device=device)
+            b_start = start_pos_clean // ratio
+            block_end = (b_start[:, None] + i_new[None, :] + 1) * ratio - 1
+            closed = (
+                i_new[None, :] < nblk[:, None]
+            ) & (block_end <= start_pos_clean[:, None] + seqused_clean[:, None] - 1)
+            slots_2d = req_to_token[
+                rp[:, None].expand(bs, max_new),
+                block_end.clamp(min=0, max=req_to_token.shape[1] - 1),
+            ]
+            slots_2d = torch.where(
+                closed, slots_2d, torch.full_like(slots_2d, -1)
+            )
+            valid = i_new[None, :] < nblk[:, None]
+            block_ids_2d = (slots_2d // ratio).to(torch.int32)
+            comp_offsets_int = valid.to(torch.int32).sum(dim=1).to(torch.int32)
 
         # The decode kernel reserves two history rows. The TileLang wrapper
         # checks the installed kernel's fixed-width limit for both instances.

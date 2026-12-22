@@ -151,16 +151,25 @@ class MHCState:
         )
 
     @staticmethod
-    def facts() -> LayerResidualOps:
+    def facts(*, defer_ffn_post: bool = False) -> LayerResidualOps:
         """What residual_ops() declares (see facts_of): the class constants
         of its reads and updates, the same for every layer whatever
         parameters it holds, so the stages of a layer that is not built
         declare them too."""
+        ffn_update = UpdateFacts.of(_FfnUpdate)
+        if defer_ffn_post:
+            ffn_update = UpdateFacts(
+                is_plain_add=ffn_update.is_plain_add,
+                applied_at_exit=False,
+                outlives_layer=True,
+                writes_stream=ffn_update.writes_stream,
+                quantized_sum=ffn_update.quantized_sum,
+            )
         return LayerResidualOps(
             attn_readout=ReadFacts.of(_AttnReadout),
             attn_update=UpdateFacts.of(_AttnUpdate),
             ffn_readout=ReadFacts.of(_FfnReadout),
-            ffn_update=UpdateFacts.of(_FfnUpdate),
+            ffn_update=ffn_update,
         )
 
 
