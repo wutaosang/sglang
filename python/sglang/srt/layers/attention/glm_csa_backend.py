@@ -61,6 +61,7 @@ from sglang.kernels.ops.attention.csa.glm_csa_dcp_remap import (
 )
 from sglang.kernels.ops.attention.csa.glm_csa_sfa import (
     dcp_merge_sfa,
+    graph_decode_available,
     localize_dcp_comp_indices,
     require_sfa_dcp,
     run_sfa,
@@ -4405,7 +4406,7 @@ class GlmCsaAttnBackend:
                 q_group_evt=q_group_evt,
             )
         else:
-            op = sfa_decode_op()
+            op = sfa_decode_op(int(q.shape[1]))
             if op is None:
                 raise RuntimeError(
                     "SFA decode op unavailable on the graph path "
@@ -6451,7 +6452,7 @@ class GlmCsaAttnBackend:
             )
         # Fixed-width tensor kernels also serve the first eager verify and
         # eager teacher/proposal steps. Capture still requires a fused writer.
-        if (sfa_available() or dcp_decode) and (
+        if (graph_decode_available(int(q.shape[1])) or dcp_decode) and (
             _compressor_is_graph_safe() or not get_is_capture_mode()
         ):
             if (

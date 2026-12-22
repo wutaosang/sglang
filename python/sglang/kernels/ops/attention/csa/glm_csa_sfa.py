@@ -257,6 +257,21 @@ def _tilelang_decode_dispatch(
     op = _load_tilelang_decode()
     if op is None:
         raise RuntimeError(f"TileLang decode SFA unavailable: {_TILELANG_DECODE_REASON}")
+    # The operator is Pure-H128. A TP-sharded decode rank (attn_tp=2 under
+    # layer-split PD leaves 64 q heads per card) is served by zero-padding the
+    # query heads and sink to 128 and slicing the real heads back out: every
+    # head attends independently against the same KV, so the padded heads
+    # cannot change the real heads' answers.
+    heads = int(q.shape[1])
+    pad_heads = 128 - heads
+    if pad_heads > 0:
+        q = torch.cat(
+            [q, q.new_zeros((q.shape[0], pad_heads, q.shape[2]))], dim=1
+        )
+        if attn_sink is not None:
+            sink = attn_sink.reshape(-1)
+            if sink.numel() == heads:
+                attn_sink = torch.cat([sink, sink.new_zeros(pad_heads)])
     if raw_idx.ndim == 2 and raw_idx.shape[1] < 3:
         pad = torch.full(
             (raw_idx.shape[0], 3 - raw_idx.shape[1]),
@@ -273,7 +288,7 @@ def _tilelang_decode_dispatch(
             device=comp_idx.device,
         )
         comp_idx = torch.cat([comp_idx, pad], dim=1)
-    return op(
+    result = op(
         q,
         cu_seqlens,
         req_indices,
@@ -286,6 +301,12 @@ def _tilelang_decode_dispatch(
         attn_sink,
         return_lse=return_lse,
     )
+    if pad_heads > 0:
+        if return_lse:
+            out, lse = result
+            return out[:, :heads], lse[:, :heads]
+        return result[:, :heads]
+    return result
 
 
 def sfa_available() -> bool:
@@ -791,16 +812,33 @@ __all__ = [
 ]
 
 
-def sfa_decode_op():
+def graph_decode_available(heads: int) -> bool:
+    """Whether a graph-safe decode SFA op can serve ``heads`` local q heads.
+
+    ``tilelang``/``native`` are covered by :func:`sfa_available`. The host
+    ``eager`` fallback can still graph-decode a TP-sharded rank (heads < 128)
+    because :func:`_tilelang_decode_dispatch` pads the query to the H=128
+    kernel; 128-head eager stays graph-breaking.
+    """
+    if sfa_available():
+        return True
+    return heads < 128 and _tilelang_decode_available()
+
+
+def sfa_decode_op(heads: int = 128):
     """The raw decode operator callable, or ``None``.
 
     The graph-safe decode path calls this directly with pre-assembled batched
     tensors, bypassing :func:`run_sfa`'s per-request python padding loop.
     Returns ``_tilelang_decode_dispatch`` by default (``sfa_decode_tilelang``),
-    or ``_native_dispatch`` under ``SGLANG_GLM_CSA_SFA_IMPL=native``.
+    or ``_native_dispatch`` under ``SGLANG_GLM_CSA_SFA_IMPL=native``. An
+    ``eager`` selection hands back the padded TileLang op only when ``heads``
+    is a TP-sharded value (< 128).
     """
     impl = _sfa_impl()
     if impl == "eager":
+        if heads < 128 and _tilelang_decode_available():
+            return _tilelang_decode_dispatch
         return None
     if impl == "native":
         return _native_dispatch if (_NATIVE_BF16 is not None or _NATIVE_MXFP8 is not None) else None
