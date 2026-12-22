@@ -2722,6 +2722,19 @@ class ProfileReq(BaseReq, kw_only=True):
     profile_stages: Optional[List[str]] = None
     # Add iteration-level annotations (KV / request aggregates) for roofline-style analysis
     detailed_annotations: bool = False
+    # Only profile these global ranks (pp_rank * tp_size + tp_rank); others
+    # keep running but write no trace. Useful to cut the export cost of a
+    # large PP x TP grid down to one card.
+    only_ranks: Optional[List[int]] = None
+    # Shorthand for ``only_ranks=[pp_rank * tp_size + tp_rank for pp_rank == 0]``:
+    # profile the first PP stage's ranks only.
+    only_rank_0: bool = False
+    # Ascend profiler level: "Level0" / "Level1" / "Level2" (torch_npu
+    # ProfilerLevel). Level0 is the cheapest and drops the AIC pipe counters.
+    profiler_level: Optional[str] = None
+    # Ascend AIC metrics: "PipeUtilization" / "ArithmeticUtilization" /
+    # "Memory" / ... / "AiCoreNone". Fewer metrics means a smaller trace.
+    aic_metrics: Optional[str] = None
 
 
 class ProfileReqOutput(BaseReq, kw_only=True):

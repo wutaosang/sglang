@@ -304,7 +304,20 @@ def _bf16_weight(linear) -> torch.Tensor:
     return w.detach().to(torch.bfloat16).contiguous()
 
 
+def refresh_norm_weight(comp):
+    """Refresh the small BF16 gamma without changing the captured address."""
+    weight = comp.norm.weight.detach()
+    cached = getattr(comp, "_csa_norm_bf16", None)
+    if cached is None or cached.device != weight.device or cached.shape != weight.shape:
+        cached = torch.empty(weight.shape, device=weight.device, dtype=torch.bfloat16)
+        comp._csa_norm_bf16 = cached
+    cached.copy_(weight)
+
+
 def _norm_weight(comp) -> torch.Tensor:
+    cached = getattr(comp, "_csa_norm_bf16", None)
+    if cached is not None and cached.device == comp.norm.weight.device:
+        return cached
     return comp.norm.weight.detach().to(torch.bfloat16).contiguous()
 
 
@@ -399,7 +412,11 @@ class _Geometry:
             )
             return
         self._graph = False
-        self._start_pos_t = None
+        # ``start_pos_t`` is the ghost-cleaned device copy ``GlmCsaMetadata``
+        # already built once per forward.  Keeping it here avoids rebuilding it
+        # from the host ``starts`` list on every compressor launch (two pageable
+        # H2D copies sat between q_prolog and the compressor kernels).
+        self._start_pos_t = start_pos_t
         if starts is not None and lengths is not None:
             # Prebuilt once per forward by ``GlmCsaMetadata``: the three
             # ``tolist()`` below are synchronising D2H, and every CSA layer used
@@ -423,7 +440,7 @@ class _Geometry:
         self.starts = [0 if s < 0 else s for s in raw_start]
 
     def start_pos_t(self) -> torch.Tensor:
-        if self._graph:
+        if self._start_pos_t is not None:
             return self._start_pos_t
         return torch.as_tensor(self.starts, dtype=torch.int32, device=self._device)
 
@@ -522,6 +539,7 @@ def _run_instance(
     device,
     want_raw: bool = False,
     weight_mxfp8: Optional[bool] = None,
+    head_args=None,
 ):
     """Run one instance through the delivered kernels.
 
@@ -583,8 +601,9 @@ def _run_instance(
             weight_dtype=weight_dtype,
             quant_mode=quant_mode,
             want_raw=want_raw,
+            fuse_weights=head_args is not None,
         )
-        raw_args = {}
+        raw_args = head_args or {}
         kv_raw = None
         if is_main:
             # D=512 (wide) always carries the persistent raw ring plus the
@@ -725,6 +744,30 @@ def _resolve_main_weights(layer):
 # ---------------------------------------------------------------------------
 # public entry point used by the backend
 # ---------------------------------------------------------------------------
+def prepare_indexer_heads(indexer, x, pool):
+    """Optional graph-local output, produced only by the packed D128 path."""
+    from sglang.srt.layers.linear import ReplicatedLinear
+    from .glm_csa_graph_ops import is_nd
+
+    proj = indexer.weights_proj
+    if (
+        _select_path(pool.csa_ring_size >= 8, 6) != "decode"
+        or x.shape != (96, 7168)
+        or x.dtype != torch.bfloat16
+        or x.device.type != "npu"
+        or indexer.head_dim != 128
+        or indexer.n_heads != 64
+        or type(proj) is not ReplicatedLinear
+        or proj.bias is not None
+        or proj.weight.dtype != torch.bfloat16
+        or proj.weight.shape != (64, 7168)
+        or not proj.weight.is_contiguous()
+        or not is_nd(x, proj.weight)
+    ):
+        return None
+    return dict(head_weight=proj.weight, head_out=x.new_empty((96, 64)))
+
+
 def run(
     *,
     layer,
@@ -743,6 +786,7 @@ def run(
     starts=None,
     lengths=None,
     start_pos_t=None,
+    head_args=None,
 ) -> Optional[torch.Tensor]:
     """Run the main (BF16 / opt-in MXFP8) and indexer (BF16) compressors.
 
@@ -810,6 +854,8 @@ def run(
         start_pos_t=start_pos_t,
     )
     path = _select_path(is_decode, max_q)
+    if head_args is not None and path != "decode":
+        raise ValueError("Fused indexer weights require a decode compressor")
 
     # ---- main instance (D=512): MXFP8 weights, online activation quant -----
     comp = layer.compressor
@@ -892,7 +938,7 @@ def run(
         path=path, comp=comp_i, dim=layer.indexer.head_dim,
         state_view=pool.get_csa_idx_state_view(layer.layer_id),
         comp_cache=pool.csa_idx_comp_kv[i],
-        x_in=x.to(torch.bfloat16).contiguous(), x_scale=None,
+        x_in=x_main.contiguous(), x_scale=None,
         wkv=_bf16_weight(comp_i.wkv), wgate=_bf16_weight(comp_i.wgate),
         wkv_scale=None, wgate_scale=None,
         quant_mode=indexer_quant,
@@ -901,5 +947,6 @@ def run(
         max_q=max_q, device=device,
         want_raw=False,
         weight_mxfp8=False,
+        head_args=head_args,
     )
     return main_raw

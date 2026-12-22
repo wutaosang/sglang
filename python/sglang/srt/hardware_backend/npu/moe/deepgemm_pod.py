@@ -12,7 +12,7 @@ from sglang.srt.layers.dp_attention import get_uniform_dp_token_rows
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-PodBackend = Literal["v0", "v5"]
+PodBackend = Literal["v0", "v5", "stage4"]
 logger = logging.getLogger(__name__)
 
 
@@ -43,11 +43,14 @@ def select_decode_pod_route(
     forward_mode: "ForwardMode",
     ep_size: int,
     *,
+    draft: bool = False,
     staged_route: DecodePodRoute | None = None,
 ) -> DecodePodRoute | None:
     route = routes.get(rows)
     if route is None or not (
-        forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+        forward_mode.is_decode_or_idle()
+        or (draft and forward_mode.is_draft_extend_v2())
+        or (not draft and forward_mode.is_target_verify())
     ):
         return None
     # A Decode graph publishes the padded bucket on every rank. Eager steps
@@ -102,6 +105,116 @@ def _pod_supported_on_all_ranks(group, device):
     return bool(supported.item())
 
 
+def _pod_layer_key(moe, parallel, ep_size):
+    """Match the target's registered layout, including both token budgets."""
+    if getattr(moe, "mega_shared_l1_weights", None) is None:
+        return None
+
+    from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+        deep_gemm_moe_tcap,
+        deep_gemm_unified_enabled,
+    )
+    from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
+
+    experts = moe.experts
+    dispatcher = experts.dispatcher
+    if (
+        not isinstance(dispatcher, AscendOpsDispatcher)
+        or dispatcher.moe_ascend_ops_config.decode not in ("deepgemm", "fused_op")
+        or not dispatcher._deep_gemm_layer_enabled()
+        or parallel.attn_dp_size != ep_size
+        or dispatcher.ep_size != ep_size
+        or parallel.attn_tp_size != 1
+        or parallel.attn_cp_size != 1
+        or parallel.attn_dp_rank != dispatcher.ep_rank
+    ):
+        return None
+
+    config = experts.moe_runner_config
+    group = dispatcher.ep_group
+    geometry = (
+        config.num_experts,
+        config.top_k,
+        config.hidden_size,
+        config.intermediate_size_per_partition,
+    )
+    decode_capacity = getattr(dispatcher, "_fused_decode_capacity", None) or (
+        dispatcher._deep_gemm_decode_capacity
+    )
+    # Decode-only keeps the Decode budget; the unified path also runs
+    # Prefill through this workspace, so it must cover T_cap.
+    capacity = max(
+        getattr(dispatcher, "_fused_buffer_capacity", None) or 0,
+        decode_capacity or 0,
+        deep_gemm_moe_tcap() if deep_gemm_unified_enabled() else 0,
+    )
+    logical_experts = moe.config.n_routed_experts
+    return (group, logical_experts, geometry, capacity, decode_capacity)
+
+
+def _bind_layer(moe, base, routes):
+    from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+        buf_id_for_handle,
+    )
+
+    experts = moe.experts
+    experts.dispatcher._mega_moe_symm_buffer = base
+    experts.dispatcher._deepgemm_pod_routes = routes
+    # Unlisted buckets and mixed prefill still use the target's MTE base.
+    experts._dg_mega_buf_id = buf_id_for_handle(base)
+
+
+def bind_draft_pod(model, moe_class, parallel, workspaces):
+    """Attach compatible target routes once, before either NEXTN graph captures."""
+    from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+        is_deep_gemm_mega_moe_experts_ready,
+    )
+
+    ep = parallel.moe_ep_group
+    if ep is None:
+        return
+
+    bindings = []
+    plan = []
+    for moe in model.modules():
+        if not isinstance(moe, moe_class) or not moe.is_nextn:
+            continue
+        key = _pod_layer_key(moe, parallel, ep.world_size)
+        if (
+            key is None
+            or key[0] is not ep.device_group
+            or key not in workspaces
+            or moe.n_shared_experts != 1
+            or moe.num_fused_shared_experts
+            or getattr(moe, "mega_shared_l2_weights", None) is None
+            or not is_deep_gemm_mega_moe_experts_ready(moe.experts)
+        ):
+            plan.clear()
+            break
+        base, routes = workspaces[key]
+        bindings.append((moe, base, routes))
+        buckets = tuple(sorted((rows, r.backend) for rows, r in routes.items()))
+        plan.append((key[1:], buckets))
+
+    # An EP rank must never choose MTE while a peer enters URMA. Compare
+    # portable shapes and policies on the CPU group, outside the hot path.
+    peers = ep.all_gather_object(plan)
+    if not plan or any(peer != plan for peer in peers):
+        if ep.rank_in_group == 0:
+            logger.info(
+                "DeepGEMM POD NEXTN unavailable or inconsistent across EP ranks"
+            )
+        return
+    for moe, base, routes in bindings:
+        _bind_layer(moe, base, routes)
+    if ep.rank_in_group == 0:
+        logger.info(
+            "DeepGEMM POD NEXTN reusing target EP%d workspaces, buckets=%s",
+            ep.world_size,
+            plan[0][1],
+        )
+
+
 def prepare_decode_pod(model, device, topology) -> bool:
     """Allocate in model order, before graph warmup or the first writer.
 
@@ -109,9 +222,9 @@ def prepare_decode_pod(model, device, topology) -> bool:
     must still allocate the shared MTE buffer.
     """
     from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
+        _POD_WORKSPACES,
         prepare_deepgemm_pod_workspace,
     )
-    from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
@@ -156,54 +269,13 @@ def prepare_decode_pod(model, device, topology) -> bool:
 
     prepared = {}
     pod_by_group = {}
-    pod_owns = False
     for moe in model.modules():
-        # Only the layer shape the POD workspace was measured for: a fused
-        # in-kernel shared expert (num_shared_experts=1) and DeepGEMM weights.
-        if getattr(moe, "mega_shared_l1_weights", None) is None:
+        key = _pod_layer_key(moe, parallel, ep_size)
+        if key is None:
             continue
-        experts = moe.experts
-        dispatcher = experts.dispatcher
-        if (
-            not isinstance(dispatcher, AscendOpsDispatcher)
-            or dispatcher.moe_ascend_ops_config.decode not in ("deepgemm", "fused_op")
-            or not dispatcher._deep_gemm_layer_enabled()
-            or parallel.attn_dp_size != ep_size
-            or dispatcher.ep_size != ep_size
-            or parallel.attn_tp_size != 1
-            or parallel.attn_cp_size != 1
-            or parallel.attn_dp_rank != dispatcher.ep_rank
-        ):
-            continue
-
-        config = experts.moe_runner_config
-        group = dispatcher.ep_group
-        geometry = (
-            config.num_experts,
-            config.top_k,
-            config.hidden_size,
-            config.intermediate_size_per_partition,
-        )
-        # The unified path runs Prefill through the same workspace, so the
-        # allocation must cover the larger of the two phases; the POD rows are
-        # Decode-only and stay bounded by the Decode budget.
-        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
-            deep_gemm_moe_tcap,
-            deep_gemm_unified_enabled,
-        )
-
-        decode_capacity = getattr(dispatcher, "_fused_decode_capacity", None) or (
-            dispatcher._deep_gemm_decode_capacity
-        )
-        # Decode-only keeps the Decode budget; the unified path also runs
-        # Prefill through this workspace, so it must cover T_cap.
-        capacity = max(
-            getattr(dispatcher, "_fused_buffer_capacity", None) or 0,
-            decode_capacity or 0,
-            deep_gemm_moe_tcap() if deep_gemm_unified_enabled() else 0,
-        )
-        logical_experts = moe.config.n_routed_experts
-        key = (group, logical_experts, geometry, capacity, decode_capacity)
+        group, logical_experts, _, capacity, decode_capacity = key
+        dispatcher = moe.experts.dispatcher
+        config = moe.experts.moe_runner_config
         if key not in prepared:
             policies = _routes_for_layer(
                 ep_size,
@@ -247,27 +319,9 @@ def prepare_decode_pod(model, device, topology) -> bool:
                 )
         base, routes = prepared[key]
         if routes:
-            dispatcher._mega_moe_symm_buffer = base
-            dispatcher._deepgemm_pod_routes = routes
-            # The MTE fallback rows must use the same workspace, not allocate
-            # a second SymmBuffer on the group.
-            from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
-                buf_id_for_handle,
-            )
-
-            if base is not None:
-                base_id = buf_id_for_handle(base)
-                if base_id is not None:
-                    experts._dg_mega_buf_id = base_id
-        if routes:
-            pod_owns = True
-    if pod_owns:
-        from sglang.srt.hardware_backend.npu.moe.deep_gemm_mega_moe import (
-            mark_pod_owns_buffers,
-        )
-
-        mark_pod_owns_buffers()
-    return pod_owns
+            _bind_layer(moe, base, routes)
+            _POD_WORKSPACES[key] = (base, routes)
+    return any(routes for _, routes in prepared.values())
 
 
 def _routes_for_layer(ep_size, logical_experts, config, explicit_routes, max_rows):

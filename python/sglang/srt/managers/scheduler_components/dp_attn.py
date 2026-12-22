@@ -70,6 +70,7 @@ def exchange_sync_rows(
     global_flat: torch.Tensor,
     local_row: torch.Tensor,
     group: torch.distributed.ProcessGroup,
+    during_sync: Optional[Callable[[], None]] = None,
 ) -> None:
     """Fill ``global_flat`` with every rank's ``local_row`` in group-rank order,
     like ``all_gather_single``. On gloo the all-gather is a ring of world_size - 1
@@ -79,16 +80,29 @@ def exchange_sync_rows(
     # An elastic group can count fewer ranks than the buffer has slots after a fault.
     narrowed = global_flat.numel() != world_size * local_row.numel()
     if local_row.device.type != "cpu" or world_size <= 2 or narrowed:
+        if during_sync is not None:
+            during_sync()
         all_gather_single(global_flat, local_row, group=group)
         return
     root = torch.distributed.get_global_rank(group, 0)
     rows = global_flat.view(world_size, local_row.numel())
-    if torch.distributed.get_rank(group) == 0:
+    gather_list = (
+        list(rows.unbind(0)) if torch.distributed.get_rank(group) == 0 else None
+    )
+    if during_sync is None:
         torch.distributed.gather(
-            local_row, gather_list=list(rows.unbind(0)), dst=root, group=group
+            local_row, gather_list=gather_list, dst=root, group=group
         )
     else:
-        torch.distributed.gather(local_row, dst=root, group=group)
+        # Same gather/broadcast order on every rank, including synchronous
+        # idle peers. No KV writes may depend on the global KDA bucket here.
+        work = torch.distributed.gather(
+            local_row, gather_list=gather_list, dst=root, group=group, async_op=True
+        )
+        try:
+            during_sync()
+        finally:
+            work.wait()
     torch.distributed.broadcast(global_flat, src=root, group=group)
 
 
@@ -177,7 +191,8 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
-    kda_pending: Optional[bool] = None
+    # KDA command and completion bits share one column across all DP ranks.
+    kda_pending: int | None = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -262,6 +277,7 @@ class MLPSyncBatchInfo:
         device,
         group: torch.distributed.ProcessGroup,
         use_all_reduce: bool = False,
+        during_sync: Optional[Callable[[], None]] = None,
     ):
         from sglang.srt.elastic_ep.elastic_ep import departure_observe
 
@@ -279,6 +295,8 @@ class MLPSyncBatchInfo:
         )
 
         if use_all_reduce:
+            if during_sync is not None:
+                during_sync()
             # Admission can expose different WORLD sizes; use fixed global slots.
             global_info_tensor.zero_()
             flat_info = global_info_tensor.view(-1, info_width)
@@ -299,6 +317,7 @@ class MLPSyncBatchInfo:
                 global_info_tensor.flatten(),
                 local_info_tensor,
                 group=group,
+                during_sync=during_sync,
             )
 
         tp_info = global_info_tensor.view(
@@ -634,6 +653,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    during_sync: Optional[Callable[[], None]] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -738,11 +758,15 @@ def prepare_mlp_sync_batch_raw(
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
     control = None
+    kda_pending = None
     if getattr(parallel, "kda_tp_size", 1) > 1:
         control = model_runner.req_to_token_pool.kda_control
+        if control is not None:
+            device_module = torch.get_device_module(model_runner.device)
+            kda_pending = control.poll(device_module, model_runner.forward_stream)
 
     mlp_sync_info = MLPSyncBatchInfo(
-        kda_pending=control.pending if control is not None else None,
+        kda_pending=kda_pending,
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
         cp_size=parallel.attn_cp_size,
@@ -763,6 +787,11 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
     )
 
+    if during_sync is not None and (
+        num_dp_ranks == 1 or skip_all_gather
+    ):
+        during_sync()
+        during_sync = None
     if num_dp_ranks == 1:
         mlp_sync_info.finalize_local()
     elif not skip_all_gather:
@@ -772,6 +801,7 @@ def prepare_mlp_sync_batch_raw(
             device=device,
             group=group,
             use_all_reduce=use_world_group,
+            during_sync=during_sync,
         )
 
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
@@ -794,7 +824,7 @@ def prepare_mlp_sync_batch_raw(
         plan_kda_batch(mlp_sync_info.global_num_tokens)
         control.advance(
             mlp_sync_info.tp0_info_cpu[:, -2].tolist(),
-            torch.get_device_module(model_runner.device),
+            device_module,
             model_runner.forward_stream,
         )
 
@@ -900,7 +930,12 @@ class SchedulerDPAttnAdapter:
         """The iteration produced no batch, so its gather waits have no step to land on."""
         self.sync_wait_carry.seconds = 0.0
 
-    def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
+    def prepare_mlp_sync_batch(
+        self,
+        local_batch: ScheduleBatch,
+        *,
+        during_sync: Optional[Callable[[], None]] = None,
+    ):
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
             draft_moe_a2a_backend = get_spec().speculative_moe_a2a_backend
@@ -924,6 +959,7 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            during_sync=during_sync,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)

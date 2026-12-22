@@ -127,18 +127,21 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             }
     elif arch in _GLM_MODELS:
         if cfg.disaggregation_mode != "null":
+            pd_backends = ("mooncake",)
+            if arch == "GlmCsaForConditionalGeneration" and get_platform().is_npu:
+                # Ascend uses the same PD rank routing and CSA state transfer
+                # through its own device transfer engine.
+                pd_backends = ("mooncake", "ascend")
+            if cfg.disaggregation_transfer_backend not in pd_backends:
+                raise ValueError(
+                    "GLM CP-TP group sharing with PD requires "
+                    f"--disaggregation-transfer-backend {' or '.join(pd_backends)}."
+                )
+
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
             unsupported |= {
                 "disaggregation-mode decode": cfg.disaggregation_mode == "decode",
-                "disaggregation-transfer-backend": (
-                    cfg.disaggregation_transfer_backend != "mooncake"
-                    and not (
-                        cfg.disaggregation_transfer_backend == "ascend"
-                        and arch == "GlmCsaForConditionalGeneration"
-                        and get_platform().is_npu
-                    )
-                ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
                 "ep-size > 1": view.ep_size > 1 and not get_platform().is_npu,

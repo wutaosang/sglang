@@ -128,8 +128,19 @@ def kda_valid_rows(batch, num_tokens):
     if bs <= 0 or num_tokens % bs:
         raise ValueError("GLM-CSA EP requires a fixed token count per owner row")
     width = num_tokens // bs
+    teacher = batch.forward_mode.is_draft_extend_v2()
+    if teacher and width > 0 and batch.req_pool_indices.device.type == "npu":
+        from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+
+        if glm_csa_graph_ops.enabled("FUSE_DRAFT_META"):
+            from sglang.srt.hardware_backend.npu.glm_draft_ops import teacher_rows
+
+            # Teacher acceptance can leave holes inside each owner's chain.
+            mask = teacher_rows(batch, num_tokens, None)
+            if mask is not None:
+                return mask
     valid = (batch.req_pool_indices[:bs] > 0)[:, None].expand(bs, width)
-    if batch.forward_mode.is_draft_extend_v2():
+    if teacher:
         accept = batch.spec_info.num_accept_tokens[:bs]
         valid = valid & (torch.arange(width, device=valid.device) < accept[:, None])
     return valid.reshape(-1)

@@ -316,6 +316,22 @@ class FutureMap:
     """
 
     _relay = None
+    nextn_overlap = False
+    _nextn_lens_cpu = None
+
+    def enable_nextn_overlap(self) -> None:
+        """Use the proposal runner's private seed and publish the CPU mirror early."""
+        from sglang.srt.utils.device import is_pin_memory_available
+
+        self.nextn_overlap = True
+        self.relay_bypass = True
+        if self.needs_cpu_seq_lens and is_pin_memory_available(self.device):
+            self._nextn_lens_cpu = torch.empty(
+                self.req_pool_size,
+                dtype=self.new_seq_lens_buf.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
 
     def __init__(
         self,
@@ -586,6 +602,8 @@ class FutureMap:
             # the worker left topk / hidden / bonus on this very draft input; the
             # gather would return the bonus in the relay buffer's dtype
             self._deferred_relay = None
+            if self.nextn_overlap:
+                draft_input.nextn_relay_unchanged = True
             draft_input.bonus_tokens = draft_input.bonus_tokens.to(
                 self.output_tokens_buf.dtype
             )
@@ -728,6 +746,23 @@ class FutureMap:
                 _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
             return
 
+        if (
+            self._nextn_lens_cpu is not None
+            and self.publish_ready is not None
+            and batch.req_pool_indices_cpu is not None
+            and fi.numel()
+        ):
+            # The event covers verify + its tiny pool snapshot, not the teacher
+            # or the schedule stream. Indexing creates an owned copy even when
+            # the following publish reuses this pinned allocation.
+            if not self.publish_ready.query():
+                self.publish_ready.synchronize()
+            batch.seq_lens_cpu = self._nextn_lens_cpu[batch.req_pool_indices_cpu]
+            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            if _DEBUG_ASSERT:
+                _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+            return
+
         if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
             batch.seq_lens_cpu = batch.seq_lens.cpu()  # bootstrap / non-CUDA
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
@@ -769,6 +804,10 @@ class FutureMap:
         publish_confidence = self.needs_confidence_relay and confidence is not None
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
+        if self._nextn_lens_cpu is not None:
+            # Verify publishes before draft_extend. A later prebuilt admission
+            # publishes again in stream order, including both sets of rows.
+            self._nextn_lens_cpu.copy_(self.new_seq_lens_buf, non_blocking=True)
         # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
         if self.spec_algo.is_some():
             if self.publish_ready is None:
@@ -798,6 +837,17 @@ class FutureMap:
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
         relay = self._relay
+        if (
+            _is_npu
+            and relay is None
+            and self.need_topk
+            and self.need_hidden_states
+            and self.spec_algo.is_eagle()
+        ):
+            from sglang.srt.hardware_backend.npu.glm_nextn_relay import try_stash_nextn
+
+            if try_stash_nextn(self, indices, payload):
+                return
         if relay is not None and payload.bonus_tokens is relay.published_bonus:
             relay.published_bonus = None
         else:

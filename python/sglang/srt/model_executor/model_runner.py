@@ -906,14 +906,19 @@ class ModelRunner:
                 )
 
                 prepare_decode_pod(self.model, self.device, pod_topology)
-        allocate_deep_gemm_mega_moe_buffers(self.model)
+        allocate_deep_gemm_mega_moe_buffers(
+            self.model, is_draft_worker=self.is_draft_worker
+        )
         if _is_npu and not self.is_draft_worker and get_parallel().kda_tp_size > 1:
-            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
-                prepare_kda_tp_weights,
+            from sglang.srt.distributed.parallel_state import get_kda_tp_group
+            from sglang.srt.hardware_backend.npu.attention.megakda_tp import (
+                initialize_kda_tp,
             )
 
-            prepare_kda_tp_weights(
-                self.model, get_spec().speculative_num_draft_tokens or 1
+            initialize_kda_tp(
+                self.model,
+                get_kda_tp_group(),
+                get_spec().speculative_num_draft_tokens or 1,
             )
 
     def init_memory_saver_adapter(self):

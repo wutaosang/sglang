@@ -751,7 +751,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"avail mem={after_mem:.2f} GB.",
             )
 
-    def _csa_draft_window(self, batch, forward_batch, width, accept_lens=None):
+    def _csa_draft_window(
+        self, batch, forward_batch, width, accept_lens=None, *, graph=None
+    ):
+        if getattr(graph, "nextn_round", None) is not None:
+            return contextlib.nullcontext()
         if not self._draft_is_csa_model() or batch.forward_mode.is_idle() or not width:
             return contextlib.nullcontext()
         from sglang.srt.layers.attention.glm_csa_backend import GlmCsaAttnBackend
@@ -814,7 +818,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else contextlib.nullcontext()
         )
 
-        with canary_outside_ctx, self._csa_draft_window(batch, forward_batch, n_inner):
+        with (
+            canary_outside_ctx,
+            self._csa_draft_window(
+                batch,
+                forward_batch,
+                n_inner,
+                graph=self.cuda_graph_runner if can_run_decode_cuda_graph else None,
+            ),
+        ):
             # Run draft
             if can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -951,7 +963,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # permute. The parent and score-index tensors are already fixed.
         is_csa = self._draft_is_csa_model()
         kda_csa = is_csa and get_parallel().kda_tp_size > 1
-        direct_chain = topk1_chain_fits and kda_csa
+        # Non-KDA Ascend CSA also has one proposal per request. Bypass
+        # repeat_interleave, the singleton tree topk and hidden-state gathers.
+        direct_chain = topk1_chain_fits and (kda_csa or (_is_npu and is_csa))
         plan_csa = is_csa and (not kda_csa or get_is_capture_mode())
 
         # A megakernel's top-1 fold, on a greedy chain without logprobs.
@@ -1469,10 +1483,34 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.draft_runtime.note_draft_extend()
         # Cast to int64 before entering plan stream to avoid cross-stream
         # synchronization issues with .to() inside the plan stream context.
-        if batch_result.prepared_draft_extend_inputs is not None:
-            num_correct_drafts, select_index, next_token_ids = (
-                batch_result.prepared_draft_extend_inputs
+        prepared = batch_result.prepared_draft_extend_inputs
+        teacher_hidden = batch_result.logits_output.hidden_states
+        teacher_layout = None
+        csa_teacher = self._draft_is_csa_model() and not batch.forward_mode.is_idle()
+        if (
+            _is_npu
+            and csa_teacher
+            and self.topk == 1
+            and all(mm is None for mm in batch.multimodal_inputs or ())
+        ):
+            from sglang.srt.hardware_backend.npu.glm_nextn_teacher import (
+                prepare_teacher,
             )
+
+            fused = prepare_teacher(
+                batch.seq_lens,
+                batch_result.accept_lens,
+                batch_result.next_token_ids,
+                teacher_hidden,
+                self.speculative_num_draft_tokens,
+                prepared,
+                self.draft_runner.model_config.model_is_mrope,
+            )
+            if fused is not None:
+                prepared, teacher_hidden, teacher_layout = fused
+
+        if prepared is not None:
+            num_correct_drafts, select_index, next_token_ids = prepared
         elif batch_result.accept_lens.is_cuda:
             from sglang.kernels.ops.speculative.eagle import prepare_draft_extend_inputs
 
@@ -1500,8 +1538,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Do not embed an uninitialized or rejected teacher token. Use a
         # separate tensor: the sampling result is still owned by the caller.
-        teacher_hidden = batch_result.logits_output.hidden_states
-        if self._draft_is_csa_model() and not batch.forward_mode.is_idle():
+        if csa_teacher and teacher_layout is None:
             width = self.speculative_num_draft_tokens
             tail = torch.arange(width, device=next_token_ids.device)[None, :]
             rejected = (tail >= batch_result.accept_lens[:, None]).reshape(-1)
@@ -1537,6 +1574,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self.cuda_graph_runner_for_draft_extend,
                 return_hidden_states_before_norm=False,
                 iteration_ids=iteration_ids,
+                teacher_layout=teacher_layout,
             )
 
         if self.plan_stream:
@@ -1575,6 +1613,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 forward_batch,
                 self.speculative_num_draft_tokens,
                 batch_result.accept_lens,
+                graph=self.cuda_graph_runner_for_draft_extend
+                if can_run_decode_cuda_graph
+                else None,
             ),
         ):
             if can_run_decode_cuda_graph:
@@ -1628,6 +1669,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
                 )
+            if self.topk == 1 and can_run_decode_cuda_graph:
+                seed = getattr(draft_logits_output, "nextn_seed", None)
+                if seed is not None and seed[0] is not None:
+                    return None, *seed
             if self.topk == 1 and _is_hip:
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
                     draft_logits_output.next_token_logits

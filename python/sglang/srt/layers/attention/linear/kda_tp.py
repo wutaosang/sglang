@@ -71,10 +71,17 @@ class KdaTPBatch:
     """One static bucket per backend. One compute stream owns it through commit."""
 
     def __init__(
-        self, group: GroupCoordinator, pool: MambaPool, bucket: int, width: int
+        self,
+        group: GroupCoordinator,
+        pool: MambaPool,
+        bucket: int,
+        width: int,
+        *,
+        fused: bool = False,
     ):
         self.group, self.pool = group, pool
         self.bucket, self.width = bucket, width
+        self.fused = fused
         self.capacity = pool.kda_owner_capacity
         n = bucket * group.world_size
         device = pool.kda_generation.device
@@ -99,15 +106,25 @@ class KdaTPBatch:
                 pool.kda_descriptor_detail = self.desc.new_zeros(15)
         self.ready = torch.zeros((), dtype=torch.bool, device=device)
         self.indices = torch.arange(n, device=device)
-        self.src = torch.empty_like(self.indices)
-        self.dst = torch.empty_like(self.indices)
         self.slots = torch.empty(n, dtype=torch.int32, device=device)
-        self.query_start_loc = torch.empty(n + 1, dtype=torch.int32, device=device)
-        self.pad = torch.empty(n, dtype=torch.bool, device=device)
+        self.query_start_loc = None
+        if not fused:
+            self.src = torch.empty_like(self.indices)
+            self.dst = torch.empty_like(self.indices)
+            self.query_start_loc = torch.empty(n + 1, dtype=torch.int32, device=device)
+            self.pad = torch.empty(n, dtype=torch.bool, device=device)
         self.accepted = torch.empty_like(self.slots)
         self.owner_counts = torch.empty_like(self.slots[:bucket])
+        self._wire_counts = None
         self.pending = torch.empty_like(self.slots)
         self.history = torch.empty_like(self.slots)
+        if fused and width == 1:
+            # Direct decode updates the working state in place, without a ring.
+            self.pending.zero_()
+            self.history.fill_(1)
+        # MegaKDA Mode B writes every layer's local output into this one
+        # bucket-private buffer (out=), allocated at the first launch.
+        self.out_local = None
         self._replay_gather = None
 
     @property
@@ -179,6 +196,31 @@ class KdaTPBatch:
             self._record_descriptor(valid & ~ok, descriptors_ok, owner_start, unique)
         KdaCheck.DESCRIPTOR.require(self.pool, descriptors_ok)
         valid = valid & ok
+        self._replay_gather = None
+        if self.fused:
+            # Mode B reads rank-major rows in place. A hole must never
+            # address slot zero, or any slot owned by a previous generation.
+            pad = ~valid
+            self.slots.copy_(slots.masked_fill(pad, -1))
+        else:
+            self._pack_slots(valid, slots)
+            pad = self.pad
+        if self.width == 1:
+            self._advance_prefix(valid.long())
+            return
+        q = self.pool.megakda_lazy_pending.index_select(
+            0, self.slots.long().clamp_min(0)
+        )
+        self.pending.copy_(q.masked_fill(pad, 0))
+        pending_ok = ((self.pending >= 0) & (self.pending <= self.width)).all()
+        KdaCheck.PENDING.require(self.pool, pending_ok)
+        # Keep Conv history indices safe until a failed check reaches the host.
+        self.pending.clamp_(0, self.width)
+        # P writes the three valid Conv4 taps at the right of T+2.
+        self.history.copy_(torch.where(self.pending > 0, self.pending, self.width))
+        self.ready.copy_(descriptors_ok & pending_ok)
+
+    def _pack_slots(self, valid, slots):
         # Stable partition, including a *permutation* of all unused tail rows.
         # Every index passed to scatter is unique even on an empty group.
         prefix = valid.long().cumsum(0)
@@ -188,26 +230,10 @@ class KdaTPBatch:
         self.pad.copy_(self.indices >= count)
         self.slots.copy_(slots.index_select(0, self.src))
         self.slots.masked_fill_(self.pad, -1)
-        self._replay_gather = None
         self.query_start_loc[0].zero_()
         self.query_start_loc[1:].copy_(
             torch.minimum(self.indices + 1, count) * self.width
         )
-        if self.width > 1:
-            q = self.pool.megakda_lazy_pending.index_select(
-                0, self.slots.long().clamp_min(0)
-            )
-            self.pending.copy_(q.masked_fill(self.pad, 0))
-            pending_ok = ((self.pending >= 0) & (self.pending <= self.width)).all()
-            KdaCheck.PENDING.require(self.pool, pending_ok)
-            # Both CCE and the fallback use pending to address Conv history.
-            # Keep indices safe until this result's error reaches the host.
-            self.pending.clamp_(0, self.width)
-            # P writes the three valid Conv4 taps at the right of T+2.
-            self.history.copy_(torch.where(self.pending > 0, self.pending, self.width))
-            self.ready.copy_(descriptors_ok & pending_ok)
-        else:
-            self._advance_prefix(valid.long())
 
     def _record_descriptor(self, bad, descriptors_ok, owner_start, unique):
         # Graph-safe first error latch shared across buckets. A later overlap
@@ -272,6 +298,13 @@ class KdaTPBatch:
         """Publish counts (including root) exactly once in original owner order."""
         if accept_lens.ndim != 1 or accept_lens.numel() > self.bucket or self.width < 2:
             raise ValueError("Invalid KDA accepted-length shape or verify width")
+        if self.desc.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.attention.kda_tp_commit import (
+                try_commit,
+            )
+
+            if try_commit(self, accept_lens):
+                return
         self.owner_counts.zero_()
         self.owner_counts[: accept_lens.numel()].copy_(accept_lens)
         k, gen, _, widths = self.desc.unbind(dim=1)

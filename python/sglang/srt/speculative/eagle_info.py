@@ -44,6 +44,9 @@ class EagleVerifyInput(SpecInput):
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
     # CSA owns a single serialized target ring snapshot per KV pool.
     csa_epoch: Optional[int] = None
+    # Set only by build_chain_tree: retrieve indices are consecutive, with
+    # no skipped nodes or siblings. Tree width alone does not imply this.
+    direct_chain: bool = False
 
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_VERIFY)

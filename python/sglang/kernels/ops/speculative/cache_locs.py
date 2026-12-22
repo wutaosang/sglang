@@ -53,6 +53,8 @@ def assign_draft_cache_locs_contiguous(
     BS=0,
     WRITE_POSITIONS: tl.constexpr = False,
     WRITE_MROPE: tl.constexpr = False,
+    draft_prefix=None,
+    DRAFT_COLS: tl.constexpr = 0,
 ):
     BLOCK_SIZE: tl.constexpr = 128
     pid = tl.program_id(axis=0)
@@ -69,6 +71,12 @@ def assign_draft_cache_locs_contiguous(
         mask = copy_offset < copy_len
         data = tl.load(token_pool + kv_start + copy_offset, mask=mask)
         tl.store(out_cache_ptr + copy_offset, data, mask=mask)
+        if DRAFT_COLS:
+            tl.store(
+                draft_prefix + pid * DRAFT_COLS + copy_offset,
+                data,
+                copy_offset < DRAFT_COLS,
+            )
 
     if WRITE_POSITIONS:
         topk_offset = tl.arange(0, BLOCK_SIZE)
@@ -91,10 +99,12 @@ def assign_draft_cache_locs_contiguous_func(
     num_cols: int,
     positions: Optional[torch.Tensor] = None,  # mutable
     mrope: Optional[torch.Tensor] = None,  # mutable
+    draft_prefix: torch.Tensor | None = None,  # mutable [bs, draft_steps]
 ):
     """Copy each request's ``topk * num_cols`` slots from ``seq_lens`` on, and
-    write the draft positions when ``positions`` is given."""
+    optionally write positions and the compact draft prefix of a chain window."""
     if _is_cpu:
+        assert draft_prefix is None
         assert positions is None and mrope is None, "CPU writes no positions"
         assign_draft_cache_locs_contiguous_cpu(
             req_pool_indices,
@@ -107,6 +117,11 @@ def assign_draft_cache_locs_contiguous_func(
         )
         return
     bs = seq_lens.shape[0]
+    if draft_prefix is not None:
+        assert topk == 1 and draft_prefix.ndim == 2 and draft_prefix.is_contiguous()
+        assert draft_prefix.size(0) == bs and 0 < draft_prefix.size(1) < num_cols
+        assert draft_prefix.device == out_cache_loc.device
+        assert draft_prefix.dtype == out_cache_loc.dtype
     assign_draft_cache_locs_contiguous[(bs,)](
         req_pool_indices,
         req_to_token,
@@ -120,6 +135,8 @@ def assign_draft_cache_locs_contiguous_func(
         BS=bs,
         WRITE_POSITIONS=positions is not None,
         WRITE_MROPE=mrope is not None,
+        draft_prefix=draft_prefix,
+        DRAFT_COLS=draft_prefix.size(1) if draft_prefix is not None else 0,
     )
 
 

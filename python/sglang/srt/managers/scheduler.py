@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     install_model_execution_configs,
+    is_control_broadcast_local,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -131,6 +132,7 @@ from sglang.srt.distributed.communication_op import control_request_all_gather_o
 from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
     close_custom_all_reduce,
+    close_kda_tp_comm,
 )
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs, freeze_env_reads
@@ -379,6 +381,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracke
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -1969,6 +1972,17 @@ class Scheduler(
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
         )
+
+        if (
+            _is_npu
+            and self.spec_algorithm == SpeculativeAlgorithm.EAGLE
+            and not needs_confidence_relay
+            and not self.enable_hisparse
+        ):
+            draft = getattr(self.draft_worker, "draft_worker", None)
+            runner = getattr(draft, "cuda_graph_runner", None)
+            if getattr(runner, "nextn_inputs", None) is not None:
+                self.future_map.enable_nextn_overlap()
 
         self._confidence_budget_prepare = None
         if (
@@ -5538,7 +5552,9 @@ class Scheduler(
             and req.next_output_finishes_by_length()
         ]
 
-    def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
+    def update_running_batch(
+        self, batch: ScheduleBatch, *, defer_decode_prepare: bool = False
+    ) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
         initial_bs = batch.batch_size()
 
@@ -5625,8 +5641,12 @@ class Scheduler(
         if batch.is_empty():
             return batch
 
-        # Update batch tensors
-        batch.prepare_for_decode()
+        if defer_decode_prepare:
+            # DP votes need the final row count and mode, not the speculative
+            # KV reservation. The decode loop issues it during the CPU gather.
+            batch.forward_mode = ForwardMode.DECODE
+        else:
+            batch.prepare_for_decode()
         return batch
 
     def record_batch_in_overlap(self, batch: ScheduleBatch):
@@ -7074,6 +7094,18 @@ class Scheduler(
         assert recv_req.mode in ("in_place", "retract")
         self.pause_state.pause()
 
+        def drain_fake_kda():
+            # A local control broadcast can reach owners in different steps.
+            # Only a coordinated pause can enter a group-wide drain here.
+            queue = getattr(self, "disagg_decode_prealloc_queue", None)
+            if (
+                getattr(queue, "_fake_kda", False) is True
+                and not is_control_broadcast_local()
+            ):
+                queue.transfer_queue.kda_control.drain_for_pause(
+                    self.device_module, self.forward_stream
+                )
+
         if recv_req.mode == "in_place":
             # In-place pause: just set the flag and return immediately.
             # All scheduler state (running_batch, last_batch, chunked_req,
@@ -7083,6 +7115,7 @@ class Scheduler(
             # the standard code paths. This avoids duplicating batch
             # manipulation logic and the accounting bugs that come with it.
             self._start_pause_window()
+            drain_fake_kda()
             return
 
         if get_parallel().pp_size > 1:
@@ -7106,6 +7139,7 @@ class Scheduler(
         # The pause starts once the in-flight result has drained.
         self._start_pause_window()
         self._retract_batches([(self.running_batch, self.last_batch)])
+        drain_fake_kda()
         self.last_batch = None
         self.cur_batch_for_debug = None
         self._publish_paused_state()
@@ -7817,6 +7851,8 @@ def run_scheduler_process(
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
                 scheduler.release_host_resources()
+                if not hit_exception:
+                    close_kda_tp_comm()
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
                 abort_distributed_environment()

@@ -1329,6 +1329,15 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
+    # A page reservation can serve many NEXTN steps. With no growth,
+    # allocate_spec_decode(max(old, target)) is a no-op for every row.
+    if num_new_tokens == 0 and str(batch.device).startswith("npu"):
+        max_allocated = max(allocated_lens, default=0)
+        if max_allocated <= batch.req_to_token_pool.row_width:
+            if batch.seq_lens_cpu is None:
+                batch.max_seq_len_host = max_allocated
+            return
+
     cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
     nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 

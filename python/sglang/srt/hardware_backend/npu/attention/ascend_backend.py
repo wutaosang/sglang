@@ -691,33 +691,34 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
         ):
-            seq_lens_max = forward_batch.seq_lens.max()
+            # Slice width only has to cover the device lengths. Derive it from
+            # the CPU mirror, never from a device reduce: the mirror is
+            # authoritative and never shorter than the device tensor (overlap
+            # scheduling publishes it one step ahead), and FIA masks reads by
+            # the real length, so a slightly wider table is harmless -- the
+            # mirrorless branch below slices the table unbounded anyway. A
+            # 0-dim device tensor used in the slice below would force a
+            # synchronising ``__index__`` (D2H) that stalls the whole stream.
+            seq_lens_max = int(forward_batch.seq_lens_cpu.max())
             if forward_batch.forward_mode.is_target_verify():
                 if (
                     forward_batch.spec_algorithm is not None
-                    and forward_batch.spec_algorithm.is_dflash()
+                    and not forward_batch.spec_algorithm.is_dflash()
                 ):
-                    # dflash_worker_v2 already publishes seq_lens_cpu as prefix +
-                    # one verify block, which already covers the draft block.
-                    seq_lens_max = forward_batch.seq_lens_cpu.max().item()
-                else:
                     # Overlap scheduling can publish the CPU sequence length one
                     # step ahead of the device tensor. FIA consumes seq_lens_cpu
                     # below, so derive the block-table width from the same source.
                     # Otherwise a page-aligned request can expose KV_S=N while
-                    # asking FIA for N+1.
+                    # asking FIA for N+1. (dflash_worker_v2 already publishes
+                    # seq_lens_cpu as prefix + one verify block, so its width
+                    # needs no adjustment.)
                     spec_tokens_per_req = int(forward_batch.spec_info.draft_token_num)
-                    seq_lens_max = (
-                        forward_batch.seq_lens_cpu.max().item() + spec_tokens_per_req
-                    )
+                    seq_lens_max += spec_tokens_per_req
             elif (
                 forward_batch.forward_mode.is_decode_or_idle()
                 and forward_batch.spec_info is not None
             ):
-                seq_lens_max = forward_batch.seq_lens.max()
                 seq_lens_max += self.speculative_step_id + 1
-            else:
-                seq_lens_max = forward_batch.seq_lens.max()
             self.forward_metadata.block_tables = (
                 self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, :seq_lens_max
@@ -929,8 +930,11 @@ class AscendAttnBackend(AttentionBackend):
             and not forward_batch.forward_mode.is_target_verify()
             and sum(forward_batch.extend_prefix_lens_cpu) > 0
         ):
-            self.forward_metadata.prefix_lens = forward_batch.extend_prefix_lens.to(
-                "cpu"
+            # Build the host prefix-length mirror from the scheduler-provided
+            # CPU list. ``extend_prefix_lens`` lives on device; ``.to("cpu")``
+            # on it would be another blocking D2H sync.
+            self.forward_metadata.prefix_lens = torch.tensor(
+                forward_batch.extend_prefix_lens_cpu, dtype=torch.int32
             )
             if self.dense_mla_dcp_target:
                 local_lens, block_tables = self._get_kv_lens_and_block_tables(
@@ -945,22 +949,24 @@ class AscendAttnBackend(AttentionBackend):
                 )
             else:
                 seq_prefix_lens = self.forward_metadata.prefix_lens.tolist()
-                self.forward_metadata.flatten_prefix_block_tables = torch.empty(
-                    0, dtype=torch.int32
-                ).to(self.device)
-                for req_idx, seq_len in zip(
-                    forward_batch.req_pool_indices.tolist(), seq_prefix_lens
-                ):
-                    req_indices = self.req_to_token_pool.req_to_token[req_idx]
-                    req_prefix_block_tables = (
-                        req_indices[:seq_len][:: self.page_size] // self.page_size
-                    )
-                    self.forward_metadata.flatten_prefix_block_tables = torch.cat(
-                        (
-                            self.forward_metadata.flatten_prefix_block_tables,
-                            torch.flatten(req_prefix_block_tables),
-                        )
-                    )
+                # Vectorised rebuild: one batched gather from req_to_token plus
+                # host-side slicing, instead of a per-request loop. The loop
+                # also read ``req_pool_indices.tolist()`` off device -- a
+                # blocking D2H sync per forward.
+                page_size = self.page_size
+                width = max(seq_prefix_lens)
+                rows = (
+                    self.req_to_token_pool.req_to_token[
+                        forward_batch.req_pool_indices, :width
+                    ][:, ::page_size]
+                    // page_size
+                )
+                self.forward_metadata.flatten_prefix_block_tables = torch.cat(
+                    [
+                        row[: (seq_len + page_size - 1) // page_size]
+                        for row, seq_len in zip(rows, seq_prefix_lens)
+                    ]
+                )
             # Indices address the pages stored by this rank. DCP reconstructs
             # the global prefix only after these local page tails are removed.
             if any(length % self.page_size for length in seq_prefix_lens):

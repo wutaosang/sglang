@@ -773,6 +773,9 @@ def fused_rmsnorm_mxfp8(
     eps: float,
     *,
     small_batch: bool = _SMALL_BATCH,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    residual: torch.Tensor | None = None,
+    residual_out: torch.Tensor | None = None,
 ):
     """Return FP8 activations, one E8M0 byte per 32 channels and BF16 RMSNorm."""
     tokens, width = x.shape
@@ -787,8 +790,33 @@ def fused_rmsnorm_mxfp8(
         or not weight.is_contiguous()
     ):
         raise ValueError("Unsupported CSA RMSNorm input or weight layout")
-    qx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    sf = x.new_empty((tokens, width // 32), dtype=torch.uint8)
+    if out is None:
+        qx = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        sf = x.new_empty((tokens, width // 32), dtype=torch.uint8)
+    else:
+        qx, sf = out
+        if (
+            qx.shape != x.shape
+            or qx.dtype != torch.float8_e4m3fn
+            or sf.shape != (tokens, width // 32)
+            or sf.dtype != torch.uint8
+            or qx.device != x.device
+            or sf.device != x.device
+            or not qx.is_contiguous()
+            or not sf.is_contiguous()
+        ):
+            raise ValueError("Invalid CSA MXFP8 output layout")
+    if (residual is None) != (residual_out is None):
+        raise ValueError("Residual input and output must be supplied together")
+    if residual is not None:
+        for tensor in (residual, residual_out):
+            if (
+                tensor.shape != x.shape
+                or tensor.dtype != x.dtype
+                or tensor.device != x.device
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError("Invalid CSA RMSNorm residual layout")
     qr = torch.empty_like(x)
     if tokens:
         props = torch.npu.get_device_properties(x.device.index)
@@ -797,7 +825,7 @@ def fused_rmsnorm_mxfp8(
             hidden=width,
             rms_group_size=width,
             with_weight=True,
-            with_residual=False,
+            with_residual=residual is not None,
             eps=eps,
             out_scale=1.0,
             x_dtype=T.dtype(x.dtype),
@@ -808,5 +836,14 @@ def fused_rmsnorm_mxfp8(
             with_out_bf16=True,
             with_rstd=False,
         )
-        kernel(x[None], qx[None], sf[None], qr[None], weight, None, None, None)
+        kernel(
+            x[None],
+            qx[None],
+            sf[None],
+            qr[None],
+            weight,
+            None,
+            residual[None] if residual is not None else None,
+            residual_out[None] if residual_out is not None else None,
+        )
     return qx, sf, qr

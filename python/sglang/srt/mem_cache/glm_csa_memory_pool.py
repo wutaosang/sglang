@@ -1257,6 +1257,7 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         role: str,
         expected_epoch=None,
         num_padding: Optional[int] = None,
+        fused_snapshot=None,
     ) -> int:
         """The owner serializes windows on the compute stream.
 
@@ -1275,30 +1276,37 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             raise ValueError("CSA batch exceeds raw ring capacity")
         if num_padding is not None and not 0 <= num_padding <= bs:
             raise ValueError("Invalid CSA padding count")
-        valid = rows > 0
-        slot_valid = (slots > 0) & (slots < self.csa_num_request_slots)
         # Only the snapshot knows how many owners can write. A short commit
         # must also restore the owners omitted from its input. Without a host
         # count, cover the complete physical batch, including the reserved slot.
         restore_count = bs - (num_padding or 0)
-        slots_ok = (~valid | slot_valid).all()
-        live_count = valid.sum()
-        if num_padding:
-            slots_ok = slots_ok & (live_count == restore_count)
-        KdaCheck.SLOT.require(self, slots_ok)
-        slots = slots.masked_fill(~(valid & slot_valid), 0).long()
         ring = self.csa_ring_pool
-        self.csa_raw_batch[:, :bs].copy_(ring.raw_state.index_select(1, slots))
-        offsets = torch.arange(width, device=rows.device)
-        cols = (prefix[:, None] + offsets) % self.csa_ring_size
-        loc = slots[:, None] * self.csa_ring_size + cols
-        n = loc.numel()
+        n = bs * width
         storage = getattr(self, "_snapshot_storage", None)
         if storage is None or storage[0].shape[0] < n:
             storage = self._snapshot_storage = tuple(
                 state.new_empty((n, state.shape[0], state.shape[-1]))
                 for state in (ring.state, ring.idx_state)
             )
+        if fused_snapshot is not None:
+            snap = fused_snapshot(storage, restore_count)
+            snap.epoch = self._snapshot_epoch = epoch
+            snap.role = role
+            self._verify_snapshot = snap
+            return epoch
+
+        valid = rows > 0
+        slot_valid = (slots > 0) & (slots < self.csa_num_request_slots)
+        slots_ok = (~valid | slot_valid).all()
+        live_count = valid.sum()
+        if num_padding:
+            slots_ok = slots_ok & (live_count == restore_count)
+        KdaCheck.SLOT.require(self, slots_ok)
+        slots = slots.masked_fill(~(valid & slot_valid), 0).long()
+        self.csa_raw_batch[:, :bs].copy_(ring.raw_state.index_select(1, slots))
+        offsets = torch.arange(width, device=rows.device)
+        cols = (prefix[:, None] + offsets) % self.csa_ring_size
+        loc = slots[:, None] * self.csa_ring_size + cols
         for state, saved in zip((ring.state, ring.idx_state), storage):
             torch.index_select(
                 state.flatten(1, 2),
@@ -1316,7 +1324,6 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             loc=loc,
             width=width,
             offsets=offsets,
-            valid=valid,
             live_count=live_count,
             restore_count=restore_count,
         )
@@ -1333,7 +1340,9 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
         else:
             self._restore_ring_locations(keep)
 
-    def _restore_verify_window(self, *, rows, accept_lens, role: str, epoch: int) -> None:
+    def _restore_verify_window(
+        self, *, rows, accept_lens, role: str, epoch: int, accept_offset: int = 0
+    ) -> None:
         """Keep only accepted writes. The physical pages stay behind the causal cut."""
         snap = self._verify_snapshot
         if (
@@ -1342,18 +1351,28 @@ class GlmCsaTokenToKVPool(HybridLinearKVPool):
             or snap.role != role
         ):
             raise RuntimeError("CSA commit does not match the in-flight ring snapshot")
+        if rows.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.attention.glm_csa_window_commit import (
+                commit_window,
+            )
+
+            if commit_window(self, snap, rows, accept_lens, accept_offset):
+                self.clear_verify_snapshot()
+                return
+        if accept_offset:
+            accept_lens = accept_lens + accept_offset
         n = rows.numel()
         bs = snap.rows.numel()
         # Stable order supports holes in a graph bucket. The replay and eager
         # runners supply the padding count, so ordinary commits only copy live rows.
         batch = torch.arange(bs, device=rows.device)
         if n != bs or snap.restore_count != bs:
-            batch = torch.sort(batch + (~snap.valid).long() * bs).indices[
+            batch = torch.sort(batch + (snap.rows <= 0).long() * bs).indices[
                 : snap.restore_count
             ]
         bad_shape = n != accept_lens.numel() or n > bs
         if bad_shape or n > snap.restore_count:
-            commit_ok = snap.valid.new_zeros(())
+            commit_ok = snap.rows.new_zeros((), dtype=torch.bool)
             accept_lens = torch.zeros_like(batch)
         else:
             submitted = batch if n == snap.restore_count else batch[:n]

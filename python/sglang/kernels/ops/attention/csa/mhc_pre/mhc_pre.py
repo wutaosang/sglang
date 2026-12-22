@@ -3,7 +3,7 @@
 This file contains the GLM adapter and its TileLang kernel. It can also be
 installed as glm_mhc_ops.py to keep the model's existing import path.
 The model checks fused_boundary_enabled() and mhc_post_pre_full_available().
-Set SGLANG_GLM_MHC_FUSED_BOUNDARY=1 to opt in. The adapter defaults to
+Enabled by default; set SGLANG_GLM_MHC_FUSED_BOUNDARY=0 to disable. The adapter defaults to
 16384 tokens, configurable with SGLANG_GLM_MHC_FUSED_MAX_TOKENS.
 
 Use mhc_post_pre_full(**kwargs) for the 14-argument model API. Only the
@@ -21,6 +21,12 @@ same NPU. Four residual streams, T >= 0, H a multiple of 128 in [128, 65536].
     rmsnorm_weight [H] (optional)                     BF16 or FP32
 
 Use pack_fn(fn) once for fixed weights and reuse the result across lengths.
+
+Matching GLM-5.x prefill calls (H = 7168, fp32 fn [24, 4*H], a norm weight,
+and tokens >= SGLANG_GLM_MHC_TL_MIN_TOKENS, default 384) automatically run the
+optimized TileLang v4 kernel in ``mhc_pre_prefill.py``. Decode (small token
+counts), ``initial=True`` stack-entry calls, and every other layer keep the
+general kernel.
 """
 
 import os
@@ -32,6 +38,7 @@ import torch
 __all__ = [
     "fused_boundary_enabled",
     "boundary_max_tokens",
+    "mhc_tl_min_tokens",
     "mhc_post_pre_full_available",
     "mhc_post_pre_full",
     "pack_fn",
@@ -49,9 +56,9 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 def fused_boundary_enabled() -> bool:
-    """Return the model's opt-in flag on NPU. The default is off."""
+    """Return the model's boundary flag on NPU. The default is on."""
     on_npu = hasattr(torch, "npu") and torch.npu.is_available()
-    return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", False)
+    return on_npu and _env_flag("SGLANG_GLM_MHC_FUSED_BOUNDARY", True)
 
 
 def boundary_max_tokens() -> int:
@@ -60,6 +67,17 @@ def boundary_max_tokens() -> int:
         return int(raw)
     except ValueError:
         return 16384
+
+
+@lru_cache(maxsize=1)
+def mhc_tl_min_tokens() -> int:
+    """The token count from which the mhc_tl backend takes a matching layer;
+    below it the general kernel is faster. SGLANG_GLM_MHC_TL_MIN_TOKENS,
+    default 384."""
+    try:
+        return max(int(os.environ.get("SGLANG_GLM_MHC_TL_MIN_TOKENS", "384")), 1)
+    except ValueError:
+        return 384
 
 
 @lru_cache(maxsize=1)
@@ -102,8 +120,8 @@ def _check_common(
 def mhc_post_pre_full(
     *,
     x: torch.Tensor,
-    residual: torch.Tensor,
-    post_mix: torch.Tensor,
+    residual: torch.Tensor | None,
+    post_mix: torch.Tensor | None,
     fn: torch.Tensor,
     hc_scale: torch.Tensor,
     hc_base: torch.Tensor,
@@ -122,7 +140,8 @@ def mhc_post_pre_full(
     is [T, 4] or [T, 4, 1] FP32. Unpack the result as
     (new_residual, _, post, comb, _, y_normed). The model skips pre and
     layer_input stores, so their slots must be ignored. Without RMSNorm
-    weights y_normed is None.
+    weights y_normed is None. Pass both residual and post_mix as None for
+    stack entry, where the four residual streams are copies of x.
     """
     op, reason = _load_full_op()
     if op is None:
@@ -130,10 +149,18 @@ def mhc_post_pre_full(
     if x.ndim != 2:
         raise ValueError("x must have shape [T, H]")
     num_tokens, hidden_size = x.shape
+    # With no previous stage, X is the embedding and every route starts
+    # from X. Keep the same launch ABI, but compile out all R and P reads.
+    initial = residual is None and post_mix is None
+    if initial:
+        residual = x
+        post_mix = x.new_empty((num_tokens, HC_MULT), dtype=torch.float32)
+    elif residual is None or post_mix is None:
+        raise ValueError("residual and post_mix must be supplied together")
     problem = _check_common(x, residual, num_tokens, hidden_size)
     if problem is not None:
         raise ValueError(problem)
-    if residual.dim() == 2:
+    if not initial and residual.dim() == 2:
         if residual.shape != (num_tokens, HC_MULT * hidden_size):
             raise ValueError("flat residual must have shape [T, 4*H]")
         residual = residual.reshape(num_tokens, HC_MULT, hidden_size)
@@ -144,10 +171,19 @@ def mhc_post_pre_full(
 
     # Preserve the six return slots, skipping the two unused output stores.
     clamp = 0.0 if post_soft_clamp_limit is None else float(post_soft_clamp_limit)
+    x, residual, post_mix = x.contiguous(), residual.contiguous(), post_mix.contiguous()
+    if not initial and num_tokens >= mhc_tl_min_tokens():
+        from .mhc_pre_prefill import try_fused
+
+        fused = try_fused(
+            x, residual, post_mix, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_post_mult_value,
+            clamp, sinkhorn_eps, sinkhorn_iters, rmsnorm_weight, rmsnorm_eps)
+        if fused is not None:
+            return fused
     return op(
-        x=x.contiguous(),
-        residual=residual.contiguous(),
-        post_mix=post_mix.contiguous(),
+        x=x,
+        residual=residual,
+        post_mix=post_mix,
         fn=fn,
         hc_scale=hc_scale,
         hc_base=hc_base,
@@ -162,6 +198,7 @@ def mhc_post_pre_full(
         rmsnorm_scale=None,
         write_layer_input=False,
         write_pre=False,
+        initial=initial,
     )
 
 
@@ -271,6 +308,7 @@ def _mhc_post_pre_full_impl(
     rmsnorm_scale: float | None = None,
     write_layer_input: bool = True,
     write_pre: bool = True,
+    initial: bool = False,
 ):
     """Return (new_residual, pre, post, comb, layer_input, y_normed).
 
@@ -289,7 +327,7 @@ def _mhc_post_pre_full_impl(
         raise ValueError("Expected hc_base [>=24]")
     bf, fp = torch.bfloat16, torch.float32
     _check(x, "x", (n, h), (bf,), device)
-    _check(residual, "residual", (n, 4, h), (bf,), device)
+    _check(residual, "residual", (n, h) if initial else (n, 4, h), (bf,), device)
     _check(post_mix, "post_mix", (n, 4, 1) if post_mix.ndim == 3 else (n, 4), (fp,), device)
     fn_shape = (h // b, 24, 4 * b) if packed else (fn.shape[0], 4 * h)
     _check(fn, "fn", fn_shape, (fp,) if packed else (fp, bf), device)
@@ -330,7 +368,7 @@ def _mhc_post_pre_full_impl(
             # Both layouts use symbolic T. Full 16-row groups never need row clamping.
             # Index-limited chunks can share the masked layout with their last chunk.
             full_rows = (span if tail_splits is not None else n) % 16 == 0
-            kernel = compile_kernel(splits, *options, full_rows)
+            kernel = compile_kernel(splits, *options, full_rows, initial)
             workspace = post_mix.new_empty((_scratch_size(padded, splits),))
             weights = fn if packed or (fn.shape[0] == 24 and fn.dtype == fp) else fn[:24].float()
             scale_vec = hc_scale if hc_scale.numel() == 3 else hc_scale[:3]
@@ -345,7 +383,7 @@ def _mhc_post_pre_full_impl(
                 # A whole-wave prefix is a multiple of 512. Keep the original
                 # unsplit reduction order for very large, index-limited chunks.
                 if tail_splits is not None:
-                    tail = compile_kernel(tail_splits, *options, (n - span) % 16 == 0)
+                    tail = compile_kernel(tail_splits, *options, (n - span) % 16 == 0, initial)
                     tail_ws = post_mix.new_empty((_scratch_size(padded - span, tail_splits),))
                 else:
                     tail, tail_ws = kernel, workspace
@@ -524,10 +562,11 @@ def _tilelang_backend():
 
 
     def make_kernel(splits, hf32, gamma_fp32, norm, write_pre, write_layer_input,
-                    rms_eps, hc_pre_eps, mult, clamp, eps, iters, norm_eps, norm_scale, packed, H, full_rows):
+                    rms_eps, hc_pre_eps, mult, clamp, eps, iters, norm_eps, norm_scale, packed, H, full_rows, initial=False):
         # The two vector cores populate the halves of a 16-row cube tile.
         rows, b = 8, _block_h(H)
         tokens = T.dynamic("tokens")
+        residual_rows = tokens if initial else tokens * 4
         n = tokens if full_rows else T.ceildiv(tokens, 16) * 16
         steps = H // b // splits
         width = steps * b
@@ -570,12 +609,14 @@ def _tilelang_backend():
             if pipeline:
                 T.annotate_manual_multi_buffer({cache_r: steps})
             if full_rows:
-                T.copy(P[row, 0], pm)
+                if not initial:
+                    T.copy(P[row, 0], pm)
             else:
                 # Every AIV joins the handshakes, even if its part of the last group is empty.
                 src = T.min(row, (tokens - 1) // rows * rows)
                 count = T.min(rows, tokens - src)
-                T.copy(P[src:src + count, :], pm[:count, :])
+                if not initial:
+                    T.copy(P[src:src + count, :], pm[:count, :])
             T.copy(Sc, scales[:3])
             T.copy(Base, bases[:24])
             T.set_hf32_mode(mode)
@@ -596,10 +637,12 @@ def _tilelang_backend():
                 T.annotate_layout({nz: make_ascend_compact_nz_layout(nz)})
                 col = hbase + k * b
                 if full_rows:
-                    T.copy(R[row * 4, col], r[first:first + rows * 4, :], l2_cache_ctrl=keep)
+                    if not initial:
+                        T.copy(R[row * 4, col], r[first:first + rows * 4, :], l2_cache_ctrl=keep)
                     T.copy(X[row, col], x, l2_cache_ctrl=keep)
                 else:
-                    T.copy(R[src * 4:(src + count) * 4, col:col + b], r[first:first + count * 4, :], l2_cache_ctrl=keep)
+                    if not initial:
+                        T.copy(R[src * 4:(src + count) * 4, col:col + b], r[first:first + count * 4, :], l2_cache_ctrl=keep)
                     T.copy(X[src:src + count, col:col + b], x[:count, :], l2_cache_ctrl=keep)
                 with T.SimdVF():
                     for ii in T.serial(rows):
@@ -613,13 +656,17 @@ def _tilelang_backend():
                         total = T.simd.alloc_var("float32")
                         total = T.simd.vdup(0.0, "float32")
                         mix_regs = T.simd.alloc_local(4, "float32")
-                        for route in T.unroll(4):
-                            mix_regs[route] = _broadcast(pm, (read_i, route))
+                        if not initial:
+                            for route in T.unroll(4):
+                                mix_regs[route] = _broadcast(pm, (read_i, route))
                         for j in T.serial(b // 64):
                             vx = _load_bf16(x, (read_i, j * 64))
                             for route in T.unroll(4):
-                                vr = _load_bf16(r, (first + read_i * 4 + route, j * 64))
-                                zbf = post_value(vx, vr, mix_regs[route], clamp)
+                                if initial:
+                                    zbf = T.simd.vcvt(vx, "bfloat16")
+                                else:
+                                    vr = _load_bf16(r, (first + read_i * 4 + route, j * 64))
+                                    zbf = post_value(vx, vr, mix_regs[route], clamp)
                                 val = T.simd.vcvt(zbf, "float32")
                                 T.simd.vmula(total, val, val)
                                 T.simd.vsts(r[first + i * 4 + route, j * 64], zbf, dist="PK_B32")
@@ -804,7 +851,7 @@ def _tilelang_backend():
         @T.prim_func
         def mhc_pre(
             X: T.Tensor((tokens, H), "bfloat16"),
-            R: T.Tensor((tokens * 4, H), "bfloat16"),
+            R: T.Tensor((residual_rows, H), "bfloat16"),
             P: T.Tensor((tokens, 4), "float32"),
             F: T.Tensor(fn_shape, "float32"),
             Sc: T.Tensor((3,), "float32"),

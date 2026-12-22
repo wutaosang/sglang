@@ -180,6 +180,7 @@ def prepare_for_draft_extend(
     widened_out_cache_loc: Optional[torch.Tensor] = None,
     widened_positions: Optional[torch.Tensor] = None,
     iteration_ids: Optional[IterationIds] = None,
+    teacher_layout=None,
 ):
     """``iteration_ids``: the iteration's plan, whose window the draft extend
     writes again (the verify window); a widened window plans its own."""
@@ -223,15 +224,20 @@ def prepare_for_draft_extend(
     )
     # init_new requires both list or both Tensor;
     # gpu_only emits device tensors to skip H2D.
-    fused_lengths = gpu_only and batch.seq_lens.is_cuda
+    fused_lengths = teacher_layout is not None or (gpu_only and batch.seq_lens.is_cuda)
     extend_position_info = None
-    if fused_lengths and not widen and draft_extend_input.positions is None:
+    if teacher_layout is not None:
+        assert not widen and draft_extend_input.positions is None
+        batch.prefix_lens, batch.extend_lens, post_seq_lens, extend_position_info = (
+            teacher_layout
+        )
+    elif fused_lengths and not widen and draft_extend_input.positions is None:
         batch.prefix_lens, batch.extend_lens, post_seq_lens, extend_position_info = (
             prepare_draft_extend_layout(
                 batch.seq_lens,
                 num_draft_tokens,
                 draft_model_runner.model_config.model_is_mrope
-                and all(x is None for x in batch.multimodal_inputs),
+                and all(x is None for x in batch.multimodal_inputs or ()),
             )
         )
     elif fused_lengths:
@@ -273,6 +279,13 @@ def prepare_for_draft_extend(
         post_seq_lens if fused_lengths else forward_batch.seq_lens + num_draft_tokens
     )
     if not gpu_only:
+        if teacher_layout is not None:
+            # init_new consumed the device tensors directly. Preserve the host
+            # lists that its usual list-to-device path would have populated.
+            batch.prefix_lens = [max(int(x), 0) for x in batch.seq_lens_cpu.tolist()]
+            batch.extend_lens = [num_window_tokens] * bs
+            forward_batch.extend_prefix_lens_cpu = list(batch.prefix_lens)
+            forward_batch.extend_seq_lens_cpu = list(batch.extend_lens)
         forward_batch.seq_lens_cpu = forward_batch.seq_lens_cpu + num_draft_tokens
         forward_batch.seq_lens_sum = int(forward_batch.seq_lens_cpu.sum())
     else:
@@ -333,6 +346,19 @@ def prepare_for_draft(
             and num_draft_tokens > num_steps
             and not _is_cpu
         )
+        boundary = getattr(cuda_graph_runner, "nextn_round", None)
+        if (
+            _is_npu
+            and boundary is not None
+            and plans_window
+            and num_draft_tokens == num_steps + 1
+            and num_steps == cuda_graph_runner.speculative_num_steps
+        ):
+            prepared = boundary.prepare(
+                cuda_graph_runner, batch, draft_input, target_translator
+            )
+            if prepared is not None:
+                return prepared
         # A chain draft's slots lead the iteration's window: gather the whole
         # window in the same launch.
         window_cols = num_draft_tokens if plans_window else num_steps
@@ -342,10 +368,34 @@ def prepare_for_draft(
                 dtype=torch.int64,
                 device=batch.device,
             )
-            if batch.seq_lens.is_cuda and topk == 1:
+            draft_prefix = None
+            fuse_csa = False
+            if (
+                _is_npu
+                and plans_window
+                and num_draft_tokens == num_steps + 1
+                and getattr(cuda_graph_runner, "_kda_tp", False)
+                and getattr(cuda_graph_runner, "_is_csa_model", False)
+            ):
+                from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+                from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+
+                fuse_csa = glm_csa_graph_ops.enabled("FUSE_DRAFT_META")
+                draft_ids = draft_model_runner.runner_ids
+                # A single row is already a view. With static pools, emit the
+                # compact draft slots alongside the full verify window.
+                if (
+                    fuse_csa
+                    and bs > 1
+                    and num_steps > 1
+                    and target_translator.space(IdSpaceKind.FULL).write is None
+                    and draft_ids.space(IdSpaceKind.FULL).write is None
+                ):
+                    draft_prefix = batch.out_cache_loc.new_empty(bs, num_steps)
+            if (batch.seq_lens.is_cuda and topk == 1) or fuse_csa:
                 prepared_positions = torch.empty_like(batch.seq_lens)
                 if draft_model_runner.model_config.model_is_mrope and all(
-                    x is None for x in batch.multimodal_inputs
+                    x is None for x in batch.multimodal_inputs or ()
                 ):
                     prepared_mrope_positions = torch.empty(
                         (3, bs), dtype=torch.int64, device=batch.device
@@ -360,6 +410,7 @@ def prepare_for_draft(
                 window_cols,
                 positions=prepared_positions,
                 mrope=prepared_mrope_positions,
+                draft_prefix=draft_prefix,
             )
             if plans_window:
                 iteration_ids = target_translator.plan(
@@ -369,6 +420,8 @@ def prepare_for_draft(
                     write_virtual=batch.out_cache_loc,
                     read_extent=num_draft_tokens,
                 )
+                if draft_prefix is not None:
+                    iteration_ids.cache_virtual_prefix(draft_prefix)
         else:
             # page_size > 1 + topk > 1: per-branch page-aligned draft pages.
             # Reduce out_cache_loc from the page-aligned tree region down to the
@@ -490,13 +543,14 @@ def build_eagle_verify_input(
 
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
-    if (
+    direct_chain = (
         (batch.seq_lens.is_cuda or (_is_npu and get_parallel().kda_tp_size > 1))
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)
         and mask_mode == TreeMaskMode.QLEN_ONLY
-    ):
+    )
+    if direct_chain:
         tree_outputs = build_chain_tree(
             draft_input.bonus_tokens,
             draft_tokens,
@@ -505,7 +559,7 @@ def build_eagle_verify_input(
             req_pool_indices=batch.req_pool_indices,
             req_to_token=batch.req_to_token_pool.req_to_token,
             with_mrope=target_worker.model_runner.model_config.model_is_mrope
-            and all(x is None for x in batch.multimodal_inputs),
+            and all(x is None for x in batch.multimodal_inputs or ()),
         )
         prepared_out_cache_loc, prepared_mrope_positions = tree_outputs[6:]
         tree_outputs = tree_outputs[:6]
@@ -550,6 +604,7 @@ def build_eagle_verify_input(
         draft_probs=draft_probs,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
+        direct_chain=direct_chain,
     )
 
 
@@ -842,28 +897,66 @@ def run_eagle_verify(
             prepared_draft_extend_inputs=extend,
         )
 
-    accept = accept_draft_tree(
-        batch,
-        logits,
-        sampling_info,
-        watermark=verify.watermark is not None,
-        verify_input=verify_input,
-        logits_output=logits_output,
-        speculative_runtime_hooks=speculative_runtime_hooks,
-        post_verify_graphs=post_verify_graphs,
-        uno_target_max_top_k=uno_target_max_top_k,
-        simulated_acc_len_rng=simulated_acc_len_rng,
-        sparse_bonus_argmax=sparse_bonus_argmax,
-    )
+    # Only the local greedy chain was captured on Ascend. Commit the
+    # result below on every rank just as in the eager path.
+    npu_post = None
+    npu_chain = False
+    if (
+        _is_npu
+        and topk == 1
+        and not clears_c128
+        and getattr(verify_input, "direct_chain", False)
+        and getattr(pool, "csa_ring_pool", None) is not None
+    ):
+        from sglang.kernels.ops.attention.csa.glm_csa_graph_ops import enabled
+
+        npu_chain = enabled("FUSE_DRAFT_META")
+        if npu_chain and can_run_cuda_graph and verify.watermark is None:
+            from sglang.srt.hardware_backend.npu.glm_verify import replay_greedy
+
+            npu_post = replay_greedy(
+                target_worker.model_runner.decode_cuda_graph_runner,
+                batch,
+                verify_input,
+                logits,
+                sampling_info,
+            )
+    if npu_post is not None:
+        predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, steps, extend = (
+            npu_post
+        )
+        accept = TreeAccept(
+            tokens=predict, accept_lens=accept_lens, accept_index=accept_index
+        )
+    else:
+        accept = accept_draft_tree(
+            batch,
+            logits,
+            sampling_info,
+            watermark=verify.watermark is not None,
+            verify_input=verify_input,
+            logits_output=logits_output,
+            speculative_runtime_hooks=speculative_runtime_hooks,
+            post_verify_graphs=post_verify_graphs,
+            uno_target_max_top_k=uno_target_max_top_k,
+            simulated_acc_len_rng=simulated_acc_len_rng,
+            sparse_bonus_argmax=sparse_bonus_argmax,
+        )
     accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (
         accept.tokens,
         accept.accept_lens,
         accept.accept_index,
     )
-    fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
+    # A sampled chain can still prepare its commit and teacher metadata in
+    # one pass, after the sampler has applied any first-row-only cuts.
+    fused_commit_outputs = (
+        predict.is_cuda or npu_chain
+    ) and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None
-    if fused_commit_outputs and topk == 1:
+    if npu_post is not None:
+        prepared_commit_steps, prepared_draft_inputs = steps, extend
+    elif fused_commit_outputs and topk == 1:
         track_interval = (
             mamba_track_grid(batch.tree_cache.page_size)
             if batch.mamba_track_indices is not None

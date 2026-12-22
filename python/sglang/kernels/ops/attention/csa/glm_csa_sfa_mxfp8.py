@@ -142,14 +142,16 @@ def _kernel(device: int, heads: int, binary: str):
 class SfaMxfp8State:
     """Forward-lifetime buffers shared by every CSA layer."""
 
-    __slots__ = ("meta", "scale", "out", "heads", "device")
+    __slots__ = ("meta", "scale", "out", "heads", "device", "_host_inputs")
 
-    def __init__(self, meta, scale, out, heads, device):
+    def __init__(self, meta, scale, out, heads, device, host_inputs):
         self.meta = meta
         self.scale = scale
         self.out = out
         self.heads = heads
         self.device = device
+        # Keep the immutable pinned sources alive with the forward's state.
+        self._host_inputs = host_inputs
 
 
 def _device_of(q: torch.Tensor) -> int:
@@ -219,7 +221,9 @@ def _build_state(q, raw_window, comp_cache, blk_table, raw_idx, comp_idx, softma
     # ``device`` is an int; ``torch.tensor(device=<int>)`` is ambiguous across
     # backends, so build the NPU device explicitly (as the operator does).
     npu = torch.device(f"npu:{device}")
-    meta = torch.tensor(
+    # Constructing tensors directly on NPU synchronizes the prefill stream.
+    # Queue both H2D copies on the same current stream as the SFA launch.
+    host_meta = torch.tensor(
         [
             tokens,
             heads,
@@ -234,11 +238,16 @@ def _build_state(q, raw_window, comp_cache, blk_table, raw_idx, comp_idx, softma
             MX_BLOCK,
         ],
         dtype=torch.int32,
-        device=npu,
+        device="cpu",
+        pin_memory=True,
     )
-    scale = torch.as_tensor(float(softmax_scale), dtype=torch.float32, device=npu).reshape(1)
+    host_scale = torch.tensor(
+        [float(softmax_scale)], dtype=torch.float32, device="cpu", pin_memory=True
+    )
+    meta = host_meta.to(device=npu, non_blocking=True)
+    scale = host_scale.to(device=npu, non_blocking=True)
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    return SfaMxfp8State(meta, scale, out, heads, device)
+    return SfaMxfp8State(meta, scale, out, heads, device, (host_meta, host_scale))
 
 
 def _state_key(q, raw_window, comp_cache, blk_table, raw_idx, comp_idx, device):

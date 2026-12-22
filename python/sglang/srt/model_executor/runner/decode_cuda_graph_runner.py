@@ -1501,6 +1501,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
         for bs in capture_range:
+            # MegaKDA Mode B (v6.6-RC13-S4D): before this bucket's in-kernel
+            # HCCS AllGather/ReduceScatter is captured, every rank must resolve
+            # the same kernel dispatch on the capture stream, or the captured
+            # device-side barrier polls forever. The loop order is identical on
+            # all ranks, so the host collective inside is safe here; it is a
+            # no-op without a KDA-TP comm (draft workers, path disabled).
+            if self._kda_tp:
+                kda_backend = getattr(
+                    self.attn_backend, "linear_attn_backend", self.attn_backend
+                )
+                check_dispatch = getattr(kda_backend, "check_kda_tp_dispatch", None)
+                if check_dispatch is not None:
+                    check_dispatch(bs)
             attention_variants = (
                 self.attention_graph_variants.capture_labels
                 if self._attention_varies_at(bs)

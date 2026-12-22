@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -20,7 +21,7 @@ from sglang.srt.layers.attention.linear.kda_tp import KdaTPBatch, lazy_kda_verif
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,147 @@ def _search_paths() -> list[str]:
     if candidate:
         return [candidate]
     return list(_DEFAULT_SO_CANDIDATES)
+
+
+def _env_switch(name: str, default: bool = True) -> bool:
+    """An on/off switch of the environment; unset keeps ``default``."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "off", "no")
+
+
+# The prefill path's second spared copy, next to the conv writing q, k, v (SGL_KDA_CONV_QKV_OUT,
+# _conv_qkv_out below).  It is bit-exact -- the operator sees the same bytes either way --; "0" in the
+# environment restores the earlier code path.
+#   SGL_KDA_SPARSE_CONV_STATE: what causal_conv1d is handed, built once per forward by its first KDA
+#     layer: the conv state of the batch's requests instead of the whole pool's, before and after the op
+#     (_ConvStateRows), the initial-state flags as int64 (_initial_state_flags).  The forward metadata
+#     carries an int64 query_start_loc once per forward as well (wants_int64_query_start_loc), which the
+#     conv takes as it is.
+_SPARSE_CONV_STATE = _env_switch("SGL_KDA_SPARSE_CONV_STATE")
+
+
+def _arange(aranges: dict, first: int, last: int, device, dtype=torch.int64) -> torch.Tensor:
+    """``torch.arange(first, last)`` in ``dtype`` on ``device``, cached in ``aranges``."""
+    key = ("arange", first, last, dtype, device)
+    value = aranges.get(key)
+    if value is None:
+        value = torch.arange(first, last, dtype=dtype, device=device)
+        aranges[key] = value
+    return value
+
+
+def _scalar(scalars: dict, value: int, dtype, device) -> torch.Tensor:
+    """A 0-dim tensor holding ``value`` on ``device``, cached in ``scalars`` (the dict of _arange)."""
+    key = ("scalar", value, dtype, device)
+    tensor = scalars.get(key)
+    if tensor is None:
+        tensor = torch.tensor(value, dtype=dtype, device=device)
+        scalars[key] = tensor
+    return tensor
+
+
+def _tensor_stamp(tensor: torch.Tensor) -> tuple:
+    """What tells a tensor's contents apart between two forwards.
+
+    Its storage, its shape and its version counter, which every in-place write
+    bumps.  A tensor made under ``torch.inference_mode`` has no counter: None
+    then (the forward metadata is a new object per forward all the same).
+    """
+    try:
+        version = tensor._version
+    except RuntimeError:
+        version = None
+    return (tensor.data_ptr(), tuple(tensor.shape), version)
+
+
+class _ConvStateRows:
+    """Rows of the prefill conv state in the NPU pool, for one forward.
+
+    The AscendC causal_conv1d takes ``conv_states`` as a contiguous
+    ``[slots, kernel_size - 1, dim]`` buffer that it reads and rewrites in
+    place, every slot from its first row.  The pool is
+    ``[slots, window, dim]`` with those rows at the END of the window (the
+    leading rows are the speculative one, memory_pool_npu._init_npu_conv_state),
+    so the pool itself is not that buffer.
+
+    Every KDA layer of a forward works on the same requests, so the first one
+    builds this and the rest reuse it.  ``rows`` names, in the pool seen as
+    ``[slots * window, dim]``, the ``kernel_size - 1`` rows of every request:
+    the layer gathers them into the compact buffer, hands the op
+    ``kernel_rows`` as its cache_indices (row ``i`` of the buffer is request
+    ``i``) and copies the buffer back to the same rows.  The op reads and
+    writes only the slots that cache_indices name, so the requests see and
+    leave the state they would with the whole pool copied out and back -- at
+    ``kernel_size - 1`` rows per request instead of the whole pool.
+    Slot 0 is the padding sink of the state pools (state_pool_io.py): a padded
+    request (-1) is read from slot 0, skipped by the op through its -1 row and
+    written back to slot 0, unchanged.
+    """
+
+    __slots__ = ("rows", "kernel_rows")
+
+    def __init__(
+        self,
+        cache_indices: torch.Tensor,
+        window: int,
+        state_len: int,
+        aranges: dict,
+    ):
+        device = cache_indices.device
+        # In int32: slots * window is far below 2^31, the gather and the scatter
+        # take the rows as they are, and int64 would be a cast more (clamp, addcmul,
+        # cast) that costs more than it saves.
+        window_s = _scalar(aranges, window, torch.int32, device)
+        tail = _arange(aranges, window - state_len, window, device, torch.int32)
+        self.rows = torch.addcmul(
+            tail, cache_indices.to(torch.int32).clamp_min(0)[:, None], window_s
+        ).reshape(-1)
+        # Not in place: the arange is cached and the next forward uses it again.
+        kernel_rows = _arange(aranges, 0, cache_indices.shape[0], device)
+        self.kernel_rows = kernel_rows.masked_fill(cache_indices < 0, -1)
+
+
+_CONV_QKV_OUT_SUPPORTED: Optional[bool] = None
+
+
+def _conv_qkv_out_supported() -> bool:
+    """Whether the causal_conv1d operator loaded here takes y_groups (its torch schema says so)."""
+    global _CONV_QKV_OUT_SUPPORTED
+    if _CONV_QKV_OUT_SUPPORTED is None:
+        try:
+            schema = str(torch.ops.npu.causal_conv1d.default._schema)
+        except (AttributeError, RuntimeError):  # no such overload: an operator package without it
+            schema = ""
+        _CONV_QKV_OUT_SUPPORTED = "y_groups" in schema
+    return _CONV_QKV_OUT_SUPPORTED
+
+
+def _conv_qkv_out(layer: RadixLinearAttention) -> bool:
+    """Whether the prefill conv writes q, k and v one after another (y_groups=3 of causal_conv1d).
+
+    With y_groups 3 the operator's y is [3, T, dim / 3], q, k and v each contiguous, where the default
+    y is [T, dim], which the caller slices and copies three times (the three Slice kernels after the conv).
+    It takes an operator that knows the argument (a sgl_kernel_npu whose causal_conv1d has y_groups in
+    its schema; an older one keeps the default y), q, k and v equal thirds of the conv's channels, and
+    one third a whole number of 32-byte blocks (16 elements).  SGL_KDA_CONV_QKV_OUT overrides the choice:
+    0 (off, no) the default y, 1 (on, yes) the grouped one -- an error where the operator does not know it.
+    """
+    setting = os.environ.get("SGL_KDA_CONV_QKV_OUT", "").strip().lower()
+    if setting in ("0", "false", "off", "no"):
+        return False
+    if setting in ("1", "true", "on", "yes"):
+        if not _conv_qkv_out_supported():
+            raise RuntimeError(
+                "SGL_KDA_CONV_QKV_OUT=1 takes a sgl_kernel_npu whose causal_conv1d has y_groups"
+            )
+        return True
+    return _conv_qkv_out_supported() and (
+        layer.q_dim == layer.k_dim == layer.v_dim
+        and layer.q_dim % 16 == 0
+        and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
+    )
 
 
 def _has_cce_flash_kda() -> bool:
@@ -149,7 +291,9 @@ class _AscendKDAExtendKernel:
     """Ascend KDA prefill kernel backed by CCE FlashKDA (Scheme B) with AscendC fallback."""
 
     uses_state_checkpoints: bool = False
-    wants_int64_query_start_loc: bool = False
+    # causal_conv1d casts query_start_loc to int64 in its torch adapter; with
+    # this on, the forward metadata has that copy once per forward instead.
+    wants_int64_query_start_loc: bool = True
     supports_track_state_snapshot: bool = True
     supports_safe_gate: bool = True
 
@@ -360,9 +504,48 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
 
             self.kda_group = get_kda_tp_group()
+            self.kda_tp_comm = self.kda_group.kda_tp_comm
             self.kda_batches: dict[int, KdaTPBatch] = {}
             self.kda_width = get_spec().speculative_num_draft_tokens or 1
             prepare_kda_tp_modules(model_runner.model, self.state_pool, self.kda_width)
+            # Static inputs of the RC11 dispatch-signature check, read once
+            # from the first KDA layer and the real pool so the signature the
+            # ranks compare is the one the launch resolves.
+            from sglang.srt.hardware_backend.npu.attention.megakda_verify import (
+                _kda_modules,
+                _projection_in_nz,
+            )
+
+            first = _kda_modules(model_runner.model)[0]
+            bundles = getattr(first.attn, "_megakda_weights", None)
+            self.kda_tp_dispatch = {
+                "num_heads": int(first.local_num_heads),
+                "weight_nd": not (
+                    bundles and _projection_in_nz(bundles[0].qkv_weight)
+                ),
+                "has_replayssm": self.kda_width > 1,
+                "rec_state_is_bf16": self.state_pool.mamba_cache.temporal.dtype
+                == torch.bfloat16,
+            }
+
+    def check_kda_tp_dispatch(self, bucket: int):
+        """RC11: agree on the kernel dispatch of a fused bucket before capture.
+
+        Host collective (``all_gather_object`` over the KDA CPU group): only
+        call it from a loop every rank executes identically, i.e. the graph
+        runner's capture order, never from per-rank metadata preparation. A
+        non-fused bucket never launches the in-kernel AllGather, so it is skipped.
+        """
+        comm = getattr(self, "kda_tp_comm", None)
+        if comm is None or bucket * self.kda_width > comm.max_local_tokens:
+            return
+        comm.check_dispatch_consensus(bucket, self.kda_width, **self.kda_tp_dispatch)
+
+        # The per-forward work of the prefill path (its _ConvStateRows, the
+        # initial-state flags), the aranges and the scalars it reuses.
+        self._conv_state_rows_cache = None
+        self._initial_state_cache = None
+        self._aranges = {}
 
     def _prepare_kda_owner(self, batch: ForwardBatch):
         # Neither touch CSA request ids nor infer padding from sequence length:
@@ -374,8 +557,20 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             return
         if bs not in self.kda_batches:
             self.kda_batches[bs] = KdaTPBatch(
-                self.kda_group, self.state_pool, bs, self.kda_width
+                self.kda_group,
+                self.state_pool,
+                bs,
+                self.kda_width,
+                fused=(
+                    self.kda_tp_comm is not None
+                    and bs * self.kda_width <= self.kda_tp_comm.max_local_tokens
+                ),
             )
+        if self.kda_batches[bs].fused:
+            # Mode B resolves slots inside the first KDA layer. Its commit reads
+            # those descriptors, never a potentially stale planning-time view.
+            self.forward_metadata = None
+            return
         requests = batch.req_pool_indices[:bs]
         slots = self.req_to_token_pool.get_mamba_indices(requests)
         self.forward_metadata = ForwardMetadata(
@@ -412,15 +607,92 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             elif not batch.forward_mode.is_decode():
                 raise ValueError("Non-speculative KDA TP requires single-token decode")
             req = batch.req_pool_indices[:bs]
-            rows.refresh(
-                req, self.req_to_token_pool.get_mamba_indices(req), batch.seq_lens[:bs]
-            )
+            positions = batch.seq_lens[:bs]
+            ep_rows = None
+            if req.device.type == "npu":
+                from .kda_tp_refresh import try_refresh
+
+                ep_rows = try_refresh(rows, req, self.req_to_token_pool, positions)
+            if ep_rows is None:
+                from sglang.srt.model_executor.kda_batch import kda_valid_rows
+
+                rows.refresh(
+                    req, self.req_to_token_pool.get_mamba_indices(req), positions
+                )
+                ep_rows = kda_valid_rows(batch, bs * self.kda_width)
+            batch.kda_valid_rows = ep_rows
         return rows
+
+    def forward_megakda_tp(self, layer, rows, hidden_states):
+        from sglang.srt.hardware_backend.npu.attention.megakda_tp import run_megakda_tp
+
+        return run_megakda_tp(
+            self.kda_tp_comm,
+            layer,
+            self.state_layer_cache(layer.layer_id),
+            rows,
+            hidden_states,
+        )
 
     def commit_kda_tp(self, bucket, accept_lens, width):
         if width != self.kda_width or bucket not in self.kda_batches:
             raise RuntimeError("No matching KDA verify bucket for acceptance")
         self.kda_batches[bucket].commit(accept_lens)
+
+    def _conv_state_rows(
+        self, conv_states: torch.Tensor, cache_indices: torch.Tensor, state_len: int
+    ) -> _ConvStateRows:
+        """The forward's _ConvStateRows, built by its first KDA layer.
+
+        Every KDA layer of a forward has the same requests and the same pool
+        window, and the forward metadata is a new object for every forward
+        (init_forward_metadata), so that object tells the layers apart.  The
+        slot ids go in as well: a metadata that hands out the same tensor with
+        other contents, as a graph replay's static buffer would, builds again.
+        """
+        window = conv_states.shape[1]
+        # Compared with ``is``: the metadata's == compares its tensors.
+        ids = _tensor_stamp(cache_indices) + (window, state_len)
+        cached = self._conv_state_rows_cache
+        if (
+            cached is None
+            or cached[0] is not self.forward_metadata
+            or cached[1] != ids
+        ):
+            cached = (
+                self.forward_metadata,
+                ids,
+                _ConvStateRows(cache_indices, window, state_len, self._aranges),
+            )
+            self._conv_state_rows_cache = cached
+        return cached[2]
+
+    def _initial_state_flags(
+        self, prefix_lens: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``prefix_lens > 0`` as bool and as int64, built once per forward.
+
+        Every KDA layer hands the same flags of the same requests to the
+        attention kernel (bool) and to causal_conv1d, whose wrapper casts them
+        to int64 itself -- one comparison and one cast per layer otherwise.
+        Keyed like _conv_state_rows.
+        """
+        ids = _tensor_stamp(prefix_lens)
+        cached = self._initial_state_cache
+        if (
+            cached is None
+            or cached[0] is not self.forward_metadata
+            or cached[1] != ids
+        ):
+            has_initial_state = prefix_lens > 0
+            cached = (
+                self.forward_metadata,
+                ids,
+                has_initial_state,
+                has_initial_state.to(torch.int64),
+            )
+            self._initial_state_cache = cached
+        return cached[2], cached[3]
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -559,7 +831,15 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             raise RuntimeError(
                 "extend_prefix_lens cannot be None in non-TARGET_VERIFY mode."
             )
-        has_initial_state = forward_batch.extend_prefix_lens > 0
+        if _SPARSE_CONV_STATE:
+            # Once per forward, not once per layer.
+            has_initial_state, conv_has_initial_state = self._initial_state_flags(
+                forward_batch.extend_prefix_lens
+            )
+        else:
+            has_initial_state = conv_has_initial_state = (
+                forward_batch.extend_prefix_lens > 0
+            )
 
         if self.forward_metadata.has_mamba_track_mask:
             mixed_qkv_to_track = mixed_qkv[self.forward_metadata.track_conv_indices]
@@ -572,26 +852,63 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         )
 
         kernel_size = layer.conv_weights.shape[-1]
-        with prefill_conv_window(conv_states, cache_indices, kernel_size - 1) as (
-            conv_states_for_prefill,
-            conv_indices,
+        state_len = kernel_size - 1
+        dim = conv_states.shape[-1]
+        state_rows = None
+        if (
+            _SPARSE_CONV_STATE
+            and conv_states.is_contiguous()
+            and 0 < state_len <= conv_states.shape[1]
+            and not get_disagg().kda_direct
         ):
+            # Only the requests' rows of the pool, in and out (_ConvStateRows).  The pool is this
+            # process's own here; with kda_direct the decode side reads other rows of the pool while
+            # the prefill goes on, and prefill_conv_window hands the op a batch of its own instead.
+            state_rows = self._conv_state_rows(conv_states, cache_indices, state_len)
+            pool_rows = conv_states.view(-1, dim)
+            conv_states_for_prefill = pool_rows.index_select(0, state_rows.rows).view(
+                -1, state_len, dim
+            )
+            conv_cache_indices = state_rows.kernel_rows
+            conv_window = nullcontext((conv_states_for_prefill, conv_cache_indices))
+        else:
+            # The op takes a contiguous [slots, state_len, dim] buffer, which the last rows of the
+            # pool's window are not: as the code without this change has it (the whole pool's, out and
+            # back; with kda_direct the requests' rows).
+            conv_window = prefill_conv_window(conv_states, cache_indices, state_len)
+        query_start_loc_i64 = self.forward_metadata.query_start_loc_i64
+        # y_groups 3: the conv writes q, k and v one after another, each contiguous.  An operator package
+        # that does not know the argument gets the call without it and writes [T, dim], as ever.
+        qkv_out = _conv_qkv_out(layer)
+        with conv_window as (conv_states_for_prefill, conv_cache_indices):
             mixed_qkv = causal_conv1d(
                 mixed_qkv.contiguous(),
                 self._get_conv_weights_t(layer, mixed_qkv.dtype),
                 conv_states=conv_states_for_prefill,
                 bias=layer.bias,
-                query_start_loc=query_start_loc,
-                cache_indices=conv_indices,
-                has_initial_state=has_initial_state,
+                query_start_loc=(
+                    query_start_loc if query_start_loc_i64 is None else query_start_loc_i64
+                ),
+                cache_indices=conv_cache_indices,
+                has_initial_state=conv_has_initial_state,
                 activation_mode=1,
                 pad_slot_id=-1,
                 run_mode=0,
+                **({"y_groups": 3} if qkv_out else {}),
             )
-        q, k, v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
-        q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
-        k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
-        v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
+            if state_rows is not None:
+                pool_rows.index_copy_(
+                    0, state_rows.rows, conv_states_for_prefill.view(-1, dim)
+                )
+        if qkv_out:
+            # The conv wrote [3, T, H, D]: q, k, v each contiguous, no slice and copy.
+            qkv = mixed_qkv.view(3, -1, layer.num_v_heads, layer.head_v_dim)
+            q, k, v = (part.unsqueeze(0) for part in qkv.unbind(0))
+        else:
+            q, k, v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+            q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
+            k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
+            v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
         use_cce_fused = self._can_use_cce_fused_extend(layer)
         g, beta, extend_A_log, extend_dt_bias = self._prepare_extend_gate_inputs(
             layer, a, b

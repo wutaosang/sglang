@@ -64,7 +64,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
@@ -495,6 +495,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     corrector_on_wire: bool = False
 
     _defer_publish: bool = False
+    _fake_kda: bool = False
 
     def __init__(
         self,
@@ -593,6 +594,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
         self.kv_manager = self._init_kv_manager()
+        if get_disagg().kda_direct:
+            from sglang.srt.disaggregation.fake.kda import FakeCsaCache
+
+            self._fake_kda = transfer_backend == TransferBackend.FAKE
+            # The scheduler switches streams after initialization. Order the
+            # one-time clear against capture and all subsequent graph replays.
+            device_module = torch.get_device_module(scheduler.device)
+            with device_module.stream(scheduler.forward_stream):
+                transfer_queue.kda_control.fake_csa = FakeCsaCache(
+                    req_to_token_pool,
+                    self.token_to_kv_pool,
+                    draft_token_to_kv_pool,
+                    dedicated=self._fake_kda,
+                )
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
 
@@ -1261,6 +1276,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         req: Req,
         is_rebootstrap: bool = False,
     ) -> DecodeRequest:
+        # A dedicated fake worker never contacts a bootstrap server, even
+        # when a client supplies PD routing fields.
+        if self._fake_kda:
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
         backend = (
             TransferBackend.FAKE if _is_fake_transfer(req) else self.transfer_backend
         )
@@ -1401,6 +1420,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def resume_memory_occupation(self):
         if hasattr(self.kv_manager, "register_buffer_to_engine"):
             self.kv_manager.register_buffer_to_engine()
+        if self._fake_kda:
+            # The KV allocation resumes without its old contents. Rebuild the
+            # synthetic prompt and forget clean-slot ACKs from the old mapping.
+            control = self.transfer_queue.kda_control
+            device_module = torch.get_device_module(self.scheduler.device)
+            with device_module.stream(self.scheduler.forward_stream):
+                control.fake_csa.initialize()
+                if control.pool.megakda_lazy_pending is not None:
+                    control.pool.megakda_lazy_pending.zero_()
 
     def move_resumed(
         self, dst: ReqList, rids_to_check: Optional[List[str]] = None
@@ -2214,11 +2242,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.transfer_queue.enable_staging
                     and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
                     and torch.cuda.is_available()
+                    and not _is_fake_transfer(decode_req.req)
                 )
             )
             and not self.scheduler.enable_hisparse
             and set(state_types) <= {StateType.MAMBA}
-            and not _is_fake_transfer(decode_req.req)
         )
 
         def _mamba_payload():
@@ -3556,8 +3584,38 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else 0
         )
 
-        if _is_fake_transfer(decode_req.req):
-            pass
+        fake = _is_fake_transfer(decode_req.req)
+        if fake:
+            if self.kda_control is not None:
+                # No prefill writer. Seed the private device clones so probes
+                # consume the same handoff as PD without inheriting old data.
+                req = decode_req.req
+                seed = (
+                    req.output_ids[-1]
+                    if decode_req.is_rebootstrap
+                    else _generate_fake_prefill_handoff_output_id(req)
+                )
+                output_id[0] = seed
+                cached_tokens.zero_()
+                output_dsa_topk_indices = None
+                if not self.spec_algorithm.is_none():
+                    output_topk_p.zero_()[0] = 1.0
+                    output_topk_index.fill_(seed)
+                    output_hidden_states.zero_()
+                if req.return_logprob:
+                    # The synthetic distribution has exactly one token.
+                    output_token_logprobs_idx = output_id[:1]
+                    output_top_logprobs_idx = output_token_logprobs_idx
+                    output_top_logprobs_val = output_token_logprobs_val[:1].zero_()
+                if (
+                    req.return_sampling_mask
+                    and output_token_sampling_mask_idx is not None
+                ):
+                    output_token_sampling_mask_len[0] = min(
+                        1, output_token_sampling_mask_idx.numel()
+                    )
+                    output_token_sampling_mask_idx[:1].fill_(seed)
+                    output_token_sampling_logprobs[:1].zero_()
         elif actual_room == 0:
             # Should never happen: _poll_with_metadata_gate already confirmed
             # readiness on all TP ranks. Abort deterministically to avoid
@@ -3605,12 +3663,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if resumes_output:
             assert len(decode_req.req.output_ids) > 0, decode_req.req.rid
         else:
-            if _is_fake_transfer(decode_req.req):
+            if fake and self.kda_control is None:
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
                 )
             else:
                 committed_output_id = output_id[0].item()
+            if not fake:
                 customized_info = self.metadata_buffers.get_customized_info(idx)
                 if customized_info is not None:
                     if decode_req.req.customized_info is None:
@@ -3761,12 +3820,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     prepared = control.prepare(req, probe=probe, slot=owner_slot.item())
                     if prepared is None:
                         continue
+                    from sglang.srt.disaggregation.kda_control import prompt_digest
+
+                    # Keep the per-request CPU work for standalone decode benchmarks.
+                    request_key = prompt_digest(req.origin_input_ids)
                     if not probe:
                         slot, generation = prepared
-                        from sglang.srt.disaggregation.kda_control import prompt_digest
-
                         decode_req.kv_receiver.prepare_kda_direct(
-                            request_key=prompt_digest(req.origin_input_ids),
+                            request_key=request_key,
                             prefix_len=len(req.origin_input_ids),
                             owner_slot=slot,
                             generation=generation,
@@ -4371,14 +4432,29 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
-        # Schedule decode batch
+        # Keep filtering, retraction, and admission ahead of the DP vote.
+        # Only local KV preparation can move behind the gather submission.
+        overlap = _is_npu and getattr(self.future_map, "nextn_overlap", False)
         if running_batch.is_empty():
             ret = None
         else:
-            running_batch = self.update_running_batch(running_batch)
-            ret = running_batch if not running_batch.is_empty() else None
+            updated = (
+                self.update_running_batch(running_batch, defer_decode_prepare=True)
+                if overlap
+                else self.update_running_batch(running_batch)
+            )
+            if updated is not None:
+                running_batch = updated
+            ret = updated if updated is not None and not updated.is_empty() else None
 
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
+        if overlap and ret is not None and self.dp_attn_adapter.get_require_mlp_sync():
+            ret = self.dp_attn_adapter.prepare_mlp_sync_batch(
+                ret, during_sync=ret.prepare_for_decode
+            )
+        else:
+            if overlap and ret is not None:
+                ret.prepare_for_decode()
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
@@ -4420,8 +4496,13 @@ class SchedulerDisaggregationDecodeMixin:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
         return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            (
+                (_is_npu and getattr(self.future_map, "nextn_overlap", False))
+                or (
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+                    and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+                )
+            )
             and get_schedule().launches_before_result
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse

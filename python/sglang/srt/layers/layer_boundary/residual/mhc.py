@@ -54,6 +54,10 @@ class MHCState:
     is_last_layer: bool = False
     h_res: Optional[torch.Tensor] = None
     h_post: Optional[torch.Tensor] = None
+    # Optional terminal write-back that returns the contracted rows directly.
+    hc_post_contract: Optional[Callable] = None
+    # The initial attention read may expand the embedding inside its kernel.
+    initial_hidden_size: int = 0
 
     @staticmethod
     def _resolve_out_norm(out_norm):
@@ -147,16 +151,25 @@ class MHCState:
         )
 
     @staticmethod
-    def facts() -> LayerResidualOps:
+    def facts(*, defer_ffn_post: bool = False) -> LayerResidualOps:
         """What residual_ops() declares (see facts_of): the class constants
         of its reads and updates, the same for every layer whatever
         parameters it holds, so the stages of a layer that is not built
         declare them too."""
+        ffn_update = UpdateFacts.of(_FfnUpdate)
+        if defer_ffn_post:
+            ffn_update = UpdateFacts(
+                is_plain_add=ffn_update.is_plain_add,
+                applied_at_exit=False,
+                outlives_layer=True,
+                writes_stream=ffn_update.writes_stream,
+                quantized_sum=ffn_update.quantized_sum,
+            )
         return LayerResidualOps(
             attn_readout=ReadFacts.of(_AttnReadout),
             attn_update=UpdateFacts.of(_AttnUpdate),
             ffn_readout=ReadFacts.of(_FfnReadout),
-            ffn_update=UpdateFacts.of(_FfnUpdate),
+            ffn_update=ffn_update,
         )
 
 
@@ -177,12 +190,23 @@ class _AttnReadout:
         self.state = state
 
     def init_residual(self, hidden_states):
+        if self.state.initial_hidden_size:
+            return hidden_states
         return hc_expand(hidden_states, self.state.hc_mult)
 
     def read(self, residual, norm, quant_format="", post_residual_addition=None):
         if quant_format:
             raise NotImplementedError(f"an MHC attention input in {quant_format=}")
-        return self.state.read_attn_input(residual, out_norm=norm)
+        state = self.state
+        if state.initial_hidden_size and residual.shape[-1] == state.initial_hidden_size:
+            fused = state.hc_attn_post_pre(
+                hidden_states=residual, residual=None, h_post=None, out_norm=norm
+            )
+            if fused is not None:
+                layer_input, expanded, state.h_res, state.h_post = fused
+                return layer_input, expanded
+            residual = hc_expand(residual, state.hc_mult)
+        return state.read_attn_input(residual, out_norm=norm)
 
     def update_and_read(self, update, hidden_states, residual, norm, **kwargs):
         # The previous FFN deferred its write-back so this read can fuse it
@@ -191,6 +215,7 @@ class _AttnReadout:
         if (
             self.state.hc_attn_post_pre is not None
             and isinstance(update, _FfnUpdate)
+            and update.state.h_res is None  # the fused post assumes an identity residual
             and update.state.h_post is not None
             and hidden_states.shape[0] != 0
             and not kwargs.get("quant_format")
@@ -291,6 +316,13 @@ class _FfnUpdate:
         self.outlives_layer = state.defer_ffn_post
 
     def update(self, hidden_states, residual):
+        if self.state.is_last_layer and self.state.hc_post_contract is not None:
+            out = self.state.hc_post_contract(
+                hidden_states, residual, self.state.h_res, self.state.h_post
+            )
+            if out is not None:
+                self.state.clear_coefficients()
+                return out
         hidden_states = self.state.apply_post(hidden_states, residual)
         self.state.clear_coefficients()
         if self.state.is_last_layer:

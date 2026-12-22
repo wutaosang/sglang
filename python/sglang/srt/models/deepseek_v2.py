@@ -2033,10 +2033,29 @@ class DeepseekV2MoE(nn.Module):
         from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 
         if not should_use_mega_gate(self, hidden_states, forward_batch):
+            if (
+                forward_batch is not None
+                and forward_batch.forward_mode.is_draft_extend_v2()
+                and envs.SGLANG_NPU_ENABLE_MEGA_GATE.get()
+            ):
+                from sglang.srt.utils.log_utils import print_info_once
+
+                print_info_once(
+                    f"DRAFT_EXTEND_V2 MoE route=regular supported={self.mega_gate_supported} "
+                    f"rows={hidden_states.shape[0]} dtype={hidden_states.dtype} "
+                    f"contiguous={hidden_states.is_contiguous()} sp={get_forward().sp_active}"
+                )
             return None
         routing = run_mega_gate(
             self, hidden_states, input_ids_global, buf, forward_batch=forward_batch
         )
+        if forward_batch.forward_mode.is_draft_extend_v2():
+            from sglang.srt.utils.log_utils import print_info_once
+
+            print_info_once(
+                "DRAFT_EXTEND_V2 MoE route="
+                + ("MegaGate" if routing is not None else "regular (dispatch fallback)")
+            )
         if routing is None:
             return None
         # The Ascend MC2 dispatch reads only the ids and weights; the gate logits are

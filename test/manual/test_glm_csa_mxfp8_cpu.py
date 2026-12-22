@@ -1,11 +1,12 @@
 """CPU checks for Ascend weight finalization and CSA allocation accounting."""
 
 import ast
+import os
 import sys
 import unittest
-from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from torch.nn import Parameter
@@ -128,6 +129,39 @@ class TestGlmCsa(unittest.TestCase):
         self.assertEqual(config._offline_expert_prefixes, {"layers.1.mlp"})
         with self.assertRaises(ValueError):
             attach(config, {key, key + "_scale", key.replace("up_proj", "down_proj")})
+
+    def test_shared_page_dispatch(self):
+        direct = Mock(return_value=True)
+        update = method(
+            "layers/attention/glm_csa_backend.py",
+            "GlmCsaMetadata",
+            "update_page_tables",
+            os=os,
+            _try_decode_tables=direct,
+            _graph_ops=SimpleNamespace(enabled=lambda key: key == "COMPACT_TABLES"),
+        )
+        pool = SimpleNamespace(
+            csa_ratio=2,
+            csa_dcp_size=1,
+            sfa_block_size=lambda: 128,
+            indexer_block_size=lambda: 128,
+        )
+        meta = SimpleNamespace(
+            bs=16, dn=6, seq_lens=torch.ones(16), _fused_metadata=True
+        )
+        src = SimpleNamespace(device=SimpleNamespace(type="npu"))
+        staged = torch.arange(16).flip(0)
+        with patch.dict(os.environ, {"SGLANG_GLM_CSA_DIRECT_TABLES": "1"}):
+            update(meta, staged, src, pool)
+        direct.assert_called_once_with(
+            meta, src, 2, 128, reqs=staged, shared_pages=True, request_only=False
+        )
+        pool.csa_indexer_p128 = True
+        with patch.dict(os.environ, {"SGLANG_GLM_CSA_DIRECT_TABLES": "1"}):
+            update(meta, staged, src, pool)
+        direct.assert_called_with(
+            meta, src, 2, 128, reqs=staged, shared_pages=True, request_only=True
+        )
 
     def test_csa_bytes(self):
         pool = ("mem_cache/glm_csa_memory_pool.py", "GlmCsaTokenToKVPool")

@@ -328,6 +328,10 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    # Draft extend only. The graph owns the top-1 ids until the runner
+    # publishes an independent (probabilities, ids) pair on replay.
+    nextn_seed: Optional[Tuple[Optional[torch.Tensor], torch.Tensor]] = None
+
     def own_customized_info(self) -> None:
         """Copy this forward's typed customized_info rows to the host.
 
@@ -429,6 +433,8 @@ class LogitsMetadata:
     # The LM-head TP group path keys on it to know every rank holds the same
     # padded row count.
     orig_dp_padding_mode: Optional[DpPaddingMode] = None
+    # On equal-row graphs the LM input gather directly fixes the output slice.
+    lm_head_row_start: Optional[int] = None
 
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
@@ -577,13 +583,19 @@ class LogitsProcessor(nn.Module):
         self.use_fp32_lm_head_output = getattr(
             config, "enable_lm_head_output_fp32", False
         )
+        npu_glm = _is_npu and getattr(config, "model_type", None) in (
+            "glm5_next_text",
+            "glm_csa_text",
+            "glm5_next",
+            "glm_csa",
+        )
+        self._npu_fixed_lm_gather = False
+        if npu_glm:
+            from sglang.kernels.ops.attention.csa import glm_csa_graph_ops
+
+            self._npu_fixed_lm_gather = glm_csa_graph_ops.enabled("LM_FIXED_GATHER")
         self._npu_bf16_lm_head_gemm = None
-        if (
-            _is_npu
-            and envs.SGLANG_NPU_GLM_BF16_LM_HEAD.get()
-            and getattr(config, "model_type", None)
-            in ("glm5_next_text", "glm_csa_text", "glm5_next", "glm_csa")
-        ):
+        if npu_glm and envs.SGLANG_NPU_GLM_BF16_LM_HEAD.get():
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
             if is_npu_arch35():
@@ -1685,6 +1697,39 @@ class LogitsProcessor(nn.Module):
         group.all_gather_into_tensor(gathered, hidden_states)
         return gathered
 
+    def _fixed_lm_rows(self, metadata, rows):
+        # Only captured decode-family buckets have a rank-independent row
+        # count. An eager rank must never choose a collective from local rows.
+        from sglang.srt.layers.dp_attention import world_dp_gather_enabled
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        p = get_parallel()
+        mode = metadata.forward_mode
+        if (
+            not get_is_capture_mode()
+            or not (
+                mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+            )
+            or p.attn_tp_size != 1
+            or p.attn_cp_size != 1
+            or p.attn_dp_size != p.tp_size
+            or world_dp_gather_enabled()
+            or not rows
+        ):
+            return False
+        cpu = metadata.global_num_tokens_for_logprob_cpu
+        gpu = metadata.global_num_tokens_for_logprob_gpu
+        if gpu is None or gpu.numel() != p.tp_size:
+            return False
+        if cpu is None:
+            return metadata.global_dp_buffer_len == rows * p.tp_size
+        # Draft extend gathers only the last accepted row of each chain.
+        return isinstance(cpu, (tuple, list)) and len(cpu) == p.tp_size and all(
+            count == rows for count in cpu
+        )
+
     def _gather_dp_attn_hidden_states(
         self,
         hidden_states: torch.Tensor,
@@ -1698,6 +1743,20 @@ class LogitsProcessor(nn.Module):
                 local_hidden_states,
             )
         if self.do_tensor_parallel_all_gather_dp_attn:
+            logits_metadata.lm_head_row_start = None
+            if self._npu_fixed_lm_gather and self._fixed_lm_rows(
+                logits_metadata, hidden_states.shape[0]
+            ):
+                # Skip cumsum, zeroing the global buffer and placing the local
+                # block before all-reduce. Preserve the existing TP rank order.
+                parallel = get_parallel()
+                rows, width = hidden_states.shape
+                gathered = hidden_states.new_empty((rows * parallel.tp_size, width))
+                parallel.tp_group.all_gather_into_tensor(
+                    gathered, hidden_states.contiguous()
+                )
+                logits_metadata.lm_head_row_start = rows * parallel.attn_dp_rank
+                return gathered, hidden_states
             _trace_e2e_logits(
                 "dp_metadata_enter",
                 local_shape=tuple(hidden_states.shape),
@@ -1827,6 +1886,10 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
     ) -> torch.Tensor:
         if self.do_tensor_parallel_all_gather_dp_attn:
+            if logits_metadata.lm_head_row_start is not None:
+                return logits.narrow(
+                    0, logits_metadata.lm_head_row_start, local_hidden_states.shape[0]
+                )
             global_logits = logits
             logits = torch.empty(
                 (local_hidden_states.shape[0], global_logits.shape[1]),

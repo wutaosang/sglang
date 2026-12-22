@@ -64,6 +64,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
+        self.glm_verify_graphs = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
@@ -222,8 +223,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         if runner is None or forward_batch.needs_forward_metadata_init():
             return False
         if not runner.model_runner.spec_algorithm.is_dflash():
-            # Preserve the NPU pre-planned path without refreshing metadata
-            # or running the common load_batch preparation.
+            # load_batch already selected the full key when it planned the
+            # metadata. Keep it when restaging inputs: CSA can capture only
+            # csa_all and csa_ranked, with no size-only graph for this bucket.
             runner.buffers.input_ids[: runner.raw_num_token].copy_(
                 forward_batch.input_ids
             )
@@ -353,8 +355,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 is_encoder_decoder=runner.is_encoder_decoder,
             )
             runner.attn_backend.init_forward_metadata_out_graph(fb_view)
-        # Preserve the legacy NPU pre-planned replay key.
-        runner._replay_graph_key = runner._make_graph_key(runner.bs)
+            # DFlash skips pre-planning on NPU and needs a new key for the
+            # bucket computed above.
+            runner._replay_graph_key = runner._make_graph_key(runner.bs)
         return True
 
     @contextmanager
@@ -483,6 +486,23 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+
+        # Capture local sampling separately. Real batches can choose the stock
+        # sampler independently, without changing any TP/EP collective order.
+        runner = self._decode_runner
+        if (
+            getattr(runner, "_kda_tp", False)
+            and not runner.model_runner.is_draft_worker
+            and runner.capture_forward_mode.is_target_verify()
+            and getattr(runner.model_runner.token_to_kv_pool, "csa_ring_pool", None)
+            is not None
+            and not (self._memory_saver_adapter and self._memory_saver_adapter.enabled)
+        ):
+            from sglang.srt.hardware_backend.npu.glm_verify import GreedyVerify
+
+            self.glm_verify_graphs[shape_key] = GreedyVerify.capture(
+                runner, shape_key, out, self._capture_stream
+            )
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -631,6 +651,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self.glm_verify_graphs.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

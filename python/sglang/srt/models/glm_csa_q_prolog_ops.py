@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import os
 from functools import lru_cache
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 
@@ -523,7 +523,8 @@ def _call_q_prolog_kernel(
     weight_transposed: bool = True,
     return_q_lora: bool = True,
     w_qb_block_major: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    index_weight: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, ...]:
     """Direct call to torch.ops.cce.glm_csa_q_prolog with ACLGraph-safe .detach() boundary."""
     global _Q_PROLOG_R_DIM
     op, reason, _ = _load_op()
@@ -547,6 +548,14 @@ def _call_q_prolog_kernel(
         bool(return_q_lora),
         workspace,
     )
+    if index_weight is not None:
+        fused = getattr(torch.ops.cce, "glm_csa_q_prolog_index", None)
+        if fused is not None:
+            return fused(
+                index_weight.detach(), *args[:6], int(num_heads), float(eps_lora),
+                workspace, w_qb_block_major,
+            )
+        print_info_once("CSA Q Prolog library lacks glm_csa_q_prolog_index, keeping separate Project Q")
     if w_qb_block_major:
         return op(*args, True)
     return op(*args)
@@ -556,10 +565,12 @@ def glm_csa_q_prolog(
     attn_module,
     x: torch.Tensor,
     forward_batch=None,
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    *,
+    index_weight: Optional[torch.Tensor] = None,
+) -> Optional[tuple[torch.Tensor, ...]]:
     """Run the fused Q-path prologue for ``attn_module``; ``None`` if it cannot be used.
 
-    Returns the same ``(q, q_lora)`` pair as the eager chain in ``GlmCsaAttention.forward``.
+    Returns (q, q_lora), optionally followed by the indexer MXFP8 Q and E8M0 scales.
     ``None`` means the caller must run the eager chain itself (the kernel is disabled, the
     library is missing, or the shapes are unsupported). The eager chain lives in the model and
     needs the module's weights, which is why the fallback is left to the caller here, unlike
@@ -592,7 +603,7 @@ def glm_csa_q_prolog(
     _head_dim = int(attn_module.head_dim)
     _r_dim = int(attn_module.q_norm.weight.shape[0])
     _w_qb_nz = _packed_wq_b(attn_module, _r_dim, _num_heads, _head_dim)
-    q, q_lora = _call_q_prolog_kernel(
+    result = _call_q_prolog_kernel(
         x=x,
         w_qa=attn_module.wq_a.weight,
         w_qa_scale=attn_module.wq_a.weight_scale_inv,
@@ -607,7 +618,13 @@ def glm_csa_q_prolog(
         weight_transposed=True,
         return_q_lora=True,
         w_qb_block_major=_w_qb_nz is not None,
+        index_weight=index_weight,
     )
+    if len(result) == 4:
+        print_info_once(
+            f"CSA Q Prolog + Indexer Project Q fused CCE mode={getattr(_mode, 'name', _mode)} T={x.shape[0]}"
+        )
+    q, q_lora = result[:2]
     q_prolog_debug_stats("fused.q", q, _layer_id, _mode)
     q_prolog_debug_stats("fused.q_lora", q_lora, _layer_id, _mode)
-    return q, q_lora
+    return result
