@@ -364,6 +364,10 @@ def compressed_block_topk_mxfp8(
     # one Ascend kernel that replaces the batch-mask + sort.  It consumes the
     # fp32 scores directly (deep_select >= 1.1.0 has a native Ascend fp32 top-k,
     # so this stays lossless and copy-free).
+    # The scorer leaves rows with zero visible blocks unwritten. Initialize
+    # the dummy column that the clamped TopK end exposes on those rows.
+    logits[:, 0].masked_fill_(visible < 1, 0.0)
+
     import os
     if int(os.getenv("AVOID_NAN", "0")) == 1:
         logits = torch.where(torch.isnan(logits), 0, logits)
