@@ -527,6 +527,12 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 "rec_state_is_bf16": self.state_pool.mamba_cache.temporal.dtype
                 == torch.bfloat16,
             }
+        # Per-forward caches of the prefill path. Prefill graphs are off in
+        # the launch scripts, so capture -- and with it check_kda_tp_dispatch --
+        # never runs before the first batch and cannot be their only init.
+        self._conv_state_rows_cache = None
+        self._initial_state_cache = None
+        self._aranges = {}
 
     def check_kda_tp_dispatch(self, bucket: int):
         """RC11: agree on the kernel dispatch of a fused bucket before capture.
