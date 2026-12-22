@@ -358,6 +358,17 @@ KIMI_K3_ARCHS = (
 )
 
 
+_KIMI_K32_FLASH_ARCHS = (
+    "KimiK32FlashForConditionalGeneration",
+    "KimiK32FlashForCausalLM",
+)
+
+
+def is_kimi_k32_flash(config) -> bool:
+    """Kimi-K3.2-Flash: Kimi-K3 hybrid stack with MoBA MQA full-attention layers."""
+    return _hf_arch(config) in _KIMI_K32_FLASH_ARCHS
+
+
 def is_kimi_k3(config) -> bool:
     return _hf_arch(config) in KIMI_K3_ARCHS
 
@@ -3252,6 +3263,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "MuseSparkForConditionalGeneration",
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
+    "KimiK32FlashForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
     "HYV4VLForConditionalGeneration",
     "MiniMaxM3SparseForCausalLM",
@@ -3347,6 +3359,7 @@ def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
 _encoderless_language_only_archs = [
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
+    "KimiK32FlashForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     *INKLING2_ARCHS,
 ]

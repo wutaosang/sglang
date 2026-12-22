@@ -16,6 +16,8 @@ _AR_ARCHITECTURES = {
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
     "KimiK3LinearForCausalLM",
+    "KimiK32FlashForConditionalGeneration",
+    "KimiK32FlashForCausalLM",
     "Qwen3ForCausalLM",
     "Qwen3ForSequenceClassification",
     "Qwen3Model",

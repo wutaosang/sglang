@@ -393,6 +393,7 @@ class ServerArgs:
         "HYV4FlashForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
+        "KimiK32FlashForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "Step5ForConditionalGeneration",
     )
@@ -648,7 +649,11 @@ def resolve_encoder_transfer_backend(
         return backend
     if (
         model_arch
-        in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+        in (
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+            "KimiK32FlashForConditionalGeneration",
+        )
         and tp_size > 1
     ):
         return "zmq_to_tokenizer"

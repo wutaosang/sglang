@@ -48,6 +48,10 @@ from sglang.srt.configs.jet_nemotron import JetNemotronConfig
 from sglang.srt.configs.jet_vlm import JetVLMConfig
 from sglang.srt.configs.k2_horizon import K2HorizonConfig, XllmConfig
 from sglang.srt.configs.kimi_k3 import KimiK3Config, KimiK31Config
+from sglang.srt.configs.kimi_k32_flash import (
+    KimiK32FlashConfig,
+    KimiK32FlashTextConfig,
+)
 from sglang.srt.configs.kimi_k25 import KimiK25Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.kimi_vl import KimiVLConfig
@@ -143,6 +147,8 @@ __all__ = [
     "KimiLinearConfig",
     "KimiK3Config",
     "KimiK31Config",
+    "KimiK32FlashConfig",
+    "KimiK32FlashTextConfig",
     "KimiK25Config",
     "LagunaConfig",
     "Qwen3NextConfig",

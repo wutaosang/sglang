@@ -29,6 +29,7 @@ from sglang.srt.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
     KimiK31ForConditionalGeneration,
 )
+from sglang.srt.models.kimi_k32_flash import KimiK32FlashForConditionalGeneration
 from sglang.srt.multimodal import kimi_float_image_preprocess
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash, snapshot_media
 from sglang.srt.multimodal.kimi_k3_image_processing import (
@@ -569,9 +570,16 @@ class KimiK3ImageProcessor(
     MediaArtifactCacheMixin,
     SGLangBaseProcessor,
 ):
-    models = [KimiK3ForConditionalGeneration, KimiK31ForConditionalGeneration]
+    models = [
+        KimiK3ForConditionalGeneration,
+        KimiK31ForConditionalGeneration,
+        KimiK32FlashForConditionalGeneration,
+    ]
     pixel_values_in_model_dtype = True
-    causal_media_prefix_models = (KimiK3ForConditionalGeneration,)
+    causal_media_prefix_models = (
+        KimiK3ForConditionalGeneration,
+        KimiK32FlashForConditionalGeneration,
+    )
     artifact_modality = Modality.IMAGE
     # Preserve alpha for checkpoint-configured compositing after resize.
     artifact_discard_alpha_channel = False

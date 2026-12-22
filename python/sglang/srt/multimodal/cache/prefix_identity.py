@@ -19,6 +19,7 @@ def supports_causal_media_architectures(
     architecture = architectures[0]
     return architecture in (
         "KimiK3ForConditionalGeneration",
+        "KimiK32FlashForConditionalGeneration",
         "PixtralForConditionalGeneration",
         "Qwen2_5_VLForConditionalGeneration",
     ) and (

@@ -53,6 +53,8 @@ def _boundary_parallelism_overrides(cfg, model_type: str, architecture: str) -> 
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
+        "KimiK32FlashForConditionalGeneration",
+        "KimiK32FlashForCausalLM",
     )
     hy4 = architecture in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
     if nemotron and cfg.attn_cp_size > 1:

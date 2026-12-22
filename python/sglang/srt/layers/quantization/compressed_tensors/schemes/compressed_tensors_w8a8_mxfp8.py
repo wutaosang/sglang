@@ -26,6 +26,17 @@ logger = logging.getLogger(__name__)
 MXFP8_GROUP_SIZE = 32
 
 
+def _mxfp8_group_scales_to_float(weight_scale: torch.Tensor) -> torch.Tensor:
+    """Decode the UE8M0 scale bytes into float32.
+
+    A UE8M0 byte already is the IEEE-754 biased exponent of a power-of-two
+    float, so placing it in the float32 exponent field is an exact decode.
+    This avoids the ``e8m0`` dtype view, which Ascend does not map.
+    """
+    exponent_bits = weight_scale.to(torch.int32) << 23
+    return exponent_bits.view(torch.float32)
+
+
 def dequant_mxfp8_weight(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -33,7 +44,7 @@ def dequant_mxfp8_weight(
 ) -> torch.Tensor:
     """Decode the checkpoint's row-major UE8M0 scale for each group of 32."""
     blocks = weight.float().unflatten(-1, (-1, MXFP8_GROUP_SIZE))
-    scales = weight_scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
+    scales = _mxfp8_group_scales_to_float(weight_scale).unsqueeze(-1)
     return (blocks * scales).flatten(-2).to(out_dtype)
 
 
@@ -65,8 +76,21 @@ def _xpu_mxfp8_supported(device_index: int) -> bool:
 
 
 class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
-    def __init__(self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs):
+    def __init__(
+        self,
+        weight_quant: QuantizationArgs,
+        input_quant: QuantizationArgs,
+        force_dequant: bool = False,
+    ):
         self.group_size = MXFP8_GROUP_SIZE
+        if force_dequant:
+            # No block-scaled MXFP8 GEMM on this platform (Ascend, CPU):
+            # dequantize to the compute dtype at load time instead.
+            self.use_native = False
+            logger.info_once(
+                "Using BF16 fallback for compressed-tensors MXFP8 dense linear"
+            )
+            return
         backend = resolve_mxfp8_dense_gemm_backend()
         if not _is_xpu and not (backend.is_xpu_scaled_mm() or backend.is_unsupported()):
             raise NotImplementedError(
@@ -145,6 +169,10 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
                     layer.weight, layer.weight_scale, self.params_dtype
                 ),
             )
+            # The fp8 payload and its scales are dead once decoded; dropping
+            # them saves the memory they would otherwise hold for the run.
+            del layer.weight
+            del layer.weight_scale
 
     def apply_weights(
         self,

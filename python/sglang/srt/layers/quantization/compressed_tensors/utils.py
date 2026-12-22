@@ -21,6 +21,8 @@ def is_activation_quantization_format(format: str) -> bool:
         CompressionFormat.mxfp4_pack_quantized.value,
         CompressionFormat.pack_quantized.value,
         CompressionFormat.mxfp8_quantized.value,
+        # Short spelling used by some exported checkpoints (Kimi-K3.2-Flash).
+        "mxfp8",
     ]
     return format in _ACTIVATION_QUANTIZATION_FORMATS
 

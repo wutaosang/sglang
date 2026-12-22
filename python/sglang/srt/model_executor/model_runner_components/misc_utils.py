@@ -10,6 +10,7 @@ from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
     is_deepseek_dsa,
     is_kimi_k3,
+    is_kimi_k32_flash,
 )
 from sglang.srt.runtime_context import (
     attention_backends,
@@ -91,7 +92,10 @@ def resolve_pp_proxy_residual_num_blocks(
     if (
         parallel.pp_size <= 1
         or parallel.pp_rank == 0
-        or not is_kimi_k3(model_config.hf_config)
+        or not (
+            is_kimi_k3(model_config.hf_config)
+            or is_kimi_k32_flash(model_config.hf_config)
+        )
     ):
         return None
 

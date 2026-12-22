@@ -2561,7 +2561,8 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
     if (
         "KimiK3ForConditionalGeneration" in architectures
         or "KimiK31ForConditionalGeneration" in architectures
-        or model_info.get("model_type") in ("kimi_k3", "kimi_k31")
+        or "KimiK32FlashForConditionalGeneration" in architectures
+        or model_info.get("model_type") in ("kimi_k3", "kimi_k31", "kimi_k32_flash")
     ):
         logger.info(
             "Using a 448x448 image for Kimi K3 VLM startup warmup to exercise "

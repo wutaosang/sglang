@@ -95,7 +95,6 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
-
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
@@ -108,6 +107,10 @@ logger = logging.getLogger(__name__)
 __all__ = ["CompressedTensorsLinearMethod"]
 
 SPARSITY_CONFIG_NAME: Literal["sparsity_config"] = "sparsity_config"
+
+# llm-compressor writes `mxfp8-quantized`; some exported checkpoints (e.g.
+# Kimi-K3.2-Flash) carry the short `mxfp8` spelling in their per-group format.
+_MXFP8_FORMATS = frozenset({CompressionFormat.mxfp8_quantized.value, "mxfp8"})
 QUANTIZATION_SCHEME_MAP_TYPE = Dict[str, Optional[Dict[str, QuantizationArgs]]]
 
 
@@ -626,26 +629,42 @@ class CompressedTensorsConfig(QuantizationConfig):
         quant_format: Optional[str],
     ) -> bool:
         """OCP MXFP8: e4m3 weights and dynamic e4m3 activations, both with
-        UE8M0 (uint8) scales over 32-element groups along K."""
+        UE8M0 (uint8) scales over 32-element groups along K.
+
+        The weights are grouped per 32 elements. Dynamic activations use the
+        same 32-element micro-scaling, which exporters record either as
+        ``group``/32 or as ``token``.
+        """
         if weight_quant is None or input_quant is None:
             return False
         # FLOAT/GROUP/32 alone also describes ordinary grouped FP8, whose scales are
         # floating point; only this format stores UE8M0 exponent bytes.
-        if quant_format != CompressionFormat.mxfp8_quantized.value:
+        if quant_format not in _MXFP8_FORMATS:
             return False
-        args = (weight_quant, input_quant)
-        return (
-            all(a.num_bits == 8 for a in args)
-            and all(a.type == QuantizationType.FLOAT for a in args)
-            and all(a.strategy == QuantizationStrategy.GROUP for a in args)
-            and all(a.group_size == 32 for a in args)
-            and all(a.symmetric for a in args)
+        weight_ok = (
+            weight_quant.num_bits == 8
+            and weight_quant.type == QuantizationType.FLOAT
+            and weight_quant.strategy == QuantizationStrategy.GROUP.value
+            and weight_quant.group_size == 32
+            and weight_quant.symmetric
             # Configs written before scale_dtype existed omit it; the format is
             # then the only record of the UE8M0 encoding.
-            and all(a.scale_dtype in (None, torch.uint8) for a in args)
+            and weight_quant.scale_dtype in (None, torch.uint8)
             and not weight_quant.dynamic
+        )
+        input_strategy_ok = input_quant.strategy == QuantizationStrategy.TOKEN.value or (
+            input_quant.strategy == QuantizationStrategy.GROUP.value
+            and input_quant.group_size == 32
+        )
+        input_ok = (
+            input_quant.num_bits == 8
+            and input_quant.type == QuantizationType.FLOAT
+            and input_strategy_ok
+            and input_quant.symmetric
+            and input_quant.scale_dtype in (None, torch.uint8)
             and input_quant.dynamic is True
         )
+        return weight_ok and input_ok
 
     def _is_fp8_w8a8(
         self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs
@@ -956,6 +975,14 @@ class CompressedTensorsConfig(QuantizationConfig):
                 )
 
             if self._is_mxfp8_w8a8(weight_quant, input_quant, quant_format):
+                if _is_npu:
+                    # Ascend has no block-scaled MXFP8 GEMM in this tree; run the
+                    # scheme's BF16 dequantize-on-load path instead of failing.
+                    return CompressedTensorsW8A8MXFp8(
+                        weight_quant=weight_quant,
+                        input_quant=input_quant,
+                        force_dequant=True,
+                    )
                 _is_mxfp8_w8a8_supported = self._check_scheme_supported(
                     CompressedTensorsW8A8MXFp8.get_min_capability(), error=False
                 )

@@ -219,6 +219,10 @@ class KimiLinearConfig(PretrainedConfig):
             tp_world_size=linear_attn_tp_size(),
             num_heads=self.linear_attn_config["num_heads"],
             head_dim=self.linear_attn_config["head_dim"],
+            # Kimi-K3.2-Flash packs a wider V head into the same state.
+            head_v_dim=self.linear_attn_config.get(
+                "head_v_dim", self.linear_attn_config["head_dim"]
+            ),
             conv_kernel_size=self.linear_attn_config["short_conv_kernel_size"],
         )
 
