@@ -544,6 +544,37 @@ def apply_glm_csa_nonfused_decode_graph_default(server_args: Any):
     )
 
 
+def apply_csa_layer_split_decode_graph_default(server_args: Any):
+    """Layer split decodes through the eager batch layout, so graphs are off.
+
+    The split decode runs ``GlmCsaAttnBackend.forward_eager`` with
+    ``attn_dp=1``; ``_eager_batch_layout`` reads ``seq_lens`` back to the host,
+    which the ACL runtime rejects inside a stream capture (aclrtMemcpy 107030).
+    ``apply_glm_csa_nonfused_decode_graph_default`` covers the eager
+    *compressor*; this covers the split decode, which is eager regardless.
+    """
+    cfg = resolving_view(server_args)
+    sfa_impl = os.environ.get("SGLANG_GLM_CSA_SFA_IMPL", "").strip().lower()
+    if not cfg.enable_csa_cache_layer_split and sfa_impl != "eager":
+        return
+    if (
+        cfg.disable_cuda_graph
+        or cfg.disable_decode_cuda_graph
+        or cfg.cuda_graph_backend_decode is not None
+    ):
+        return
+    logger.warning(
+        "GLM-CSA: layer split / eager SFA has no graph-safe decode path; "
+        "disabling decode CUDA graphs (set --cuda-graph-backend-decode "
+        "explicitly to override)."
+    )
+    declare_resolution(
+        server_args,
+        "_apply_csa_layer_split_decode_graph_default",
+        cuda_graph_backend_decode=Backend.DISABLED,
+    )
+
+
 def handle_cuda_graph_config(server_args: Any):
     cfg = resolving_view(server_args)
 
