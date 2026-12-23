@@ -220,7 +220,12 @@ def handle_context_parallelism(server_args: Any):
         )
 
 
-_KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+_KIMI_K3_ARCHS = (
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "KimiK32FlashForConditionalGeneration",
+    "KimiK32FlashForCausalLM",
+)
 _SHARED_EXPERTS_EP_A2A_BACKENDS = (
     "deepep",
     "megamoe",

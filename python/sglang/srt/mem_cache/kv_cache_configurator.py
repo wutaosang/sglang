@@ -3527,6 +3527,22 @@ class KVCacheConfigurator:
             assert not is_float4_e2m1fn_x2(self.kv_cache_dtype), (
                 "FP4 is not supported on NPU yet."
             )
+            from sglang.srt.mem_cache.kimi_k32_kv_pool import (
+                use_kimi_k32_shared_kv_pool,
+            )
+
+            if use_kimi_k32_shared_kv_pool(
+                model_config=self.model_config,
+                kv_cache_dtype=self.kv_cache_dtype,
+                is_draft_worker=self.is_draft_worker,
+                modelslim_cache_layout=self.modelslim_cache_layout,
+                kv_shard_rank=self.kv_shard_rank,
+            ):
+                from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+                    SharedKVNPUMHATokenToKVPool,
+                )
+
+                return SharedKVNPUMHATokenToKVPool
             from sglang.srt.hardware_backend.npu.memory_pool_npu import (
                 NPUMHATokenToKVPool,
             )

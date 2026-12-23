@@ -646,6 +646,70 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         torch.npu.synchronize()
 
 
+class SharedKVNPUMHATokenToKVPool(NPUMHATokenToKVPool):
+    """NPU MHA pool for K == V layers with a single BF16/FP16 allocation.
+
+    K3.2's eight full-attention layers are single-head MQA with K == V.  The
+    regular pool allocates a separate V tensor even though both are identical.
+    Keep the parent layout (contiguous multi-layer allocation, plus FIA
+    per-layer views), allocate only one K tensor, and expose that same tensor
+    as both K and V.  Quantized, ModelSlim, HiCache, PD, HND and speculative
+    paths intentionally keep the regular pool until validated.
+    """
+
+    def _create_buffers(self):
+        if self.is_modelslim_mxfp8:
+            raise ValueError(
+                "Shared K=V KV pool does not support ModelSlim MXFP8 layouts."
+            )
+        if self.head_num != 1:
+            raise ValueError(
+                "Shared K=V KV pool requires a single KV head; "
+                f"got head_num={self.head_num}."
+            )
+        if self.v_head_dim != self.head_dim:
+            raise ValueError(
+                "Shared K=V KV pool requires K and V head dimensions to match; "
+                f"got k={self.head_dim}, v={self.v_head_dim}."
+            )
+        # Allocate only the K storage (same [layer, page, token, head, dim]
+        # layout as the parent).  Do not call the parent implementation: its
+        # temporary duplicate V tensor would make the peak allocation double
+        # the size the cell-size calculation reserved.
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            self._hicache_k_buffer = torch.zeros(
+                (
+                    self.layer_num,
+                    self.size // self.page_size + 1,
+                    self.page_size,
+                    self.head_num,
+                    self.head_dim,
+                ),
+                dtype=self.store_dtype,
+                device=self.device,
+            )
+            self._hicache_v_buffer = self._hicache_k_buffer
+            self.k_buffer_tensor = self._hicache_k_buffer
+            self.v_buffer_tensor = self._hicache_k_buffer
+            self.k_buffer = self._hicache_k_buffer
+            self.v_buffer = self._hicache_k_buffer
+
+            if self.use_fia:
+                # Per-layer views so graph capture does not retain the whole
+                # multi-layer tensor, matching NPUMHATokenToKVPool.
+                self.k_buffer = [
+                    self._hicache_k_buffer[i].view(
+                        -1, 1, self.head_num, self.head_dim
+                    )
+                    for i in range(self.layer_num)
+                ]
+                self.v_buffer = self.k_buffer
+
+    def get_kv_size_bytes(self):
+        # Report one physical allocation, not K + V where V aliases K.
+        return get_tensor_size_bytes(self.k_buffer), 0
+
+
 class NPUMHATokenToKOnlyPool(MHATokenToKOnlyPool):
     """NPU paged K-only cache used by MiniMax sparse index-only layers."""
 

@@ -39,8 +39,6 @@ from collections.abc import Iterable
 from typing import Optional
 
 import torch
-from torch import nn
-
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k32_flash import KimiK32FlashConfig, KimiK32FlashTextConfig
 from sglang.srt.distributed import divide
@@ -67,6 +65,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -78,15 +77,25 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
 from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration
 from sglang.srt.models.kimi_k3_vl import KimiK3MultiModalProjector, KimiK3VisionTower
+from sglang.srt.models.kimi_k32_flash_moba import (
+    MOBA_TOPK,
+    build_moba_page_table,
+    ensure_moba_route_cache,
+    moba_block_sparse_attention,
+    moba_request_slices,
+    reorder_moba_query,
+    select_moba_blocks,
+    update_moba_route_cache,
+)
 from sglang.srt.models.llama import LlamaMLP
 from sglang.srt.models.transformers import maybe_prefix
 from sglang.srt.runtime_context import (
@@ -97,6 +106,15 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import LazyValue
+from torch import nn
+
+_QUANT_TENSOR_SUFFIXES = (
+    ".weight_scale",
+    ".weight_scale_inv",
+    ".input_scale",
+    ".weight_packed",
+    ".weight_zero_point",
+)
 
 __all__ = [
     "KimiK32FlashForCausalLM",
@@ -175,10 +193,50 @@ class KimiK32FlashMoE(nn.Module):
         self.latent_size = latent_size
         self.layer_idx = layer_idx
         self.num_shared_experts = config.num_shared_experts or 0
+        a2a_backend = get_moe_a2a_backend()
+        if not a2a_backend.is_none() and not a2a_backend.is_ep_a2a():
+            raise ValueError(
+                "Kimi-K3.2-Flash supports only the EP all-to-all MoE backends "
+                f"(deepep/mooncake/mori/ascend_ops/ascend_fuseep/megamoe); got "
+                f"{a2a_backend.value}."
+            )
+        self._ep_a2a = a2a_backend.is_ep_a2a()
+        parallel = get_parallel()
+        if self._ep_a2a:
+            # EP all-to-all gives every rank a token shard. The shared experts
+            # therefore run on that shard with replicated weights (the
+            # Kimi-K3.1 default), while the routed experts' combine already
+            # returns the complete latent and must not all-reduce over TP.
+            if parallel.shared_experts_tp_size not in (None, 1):
+                raise ValueError(
+                    "Kimi-K3.2-Flash supports EP all-to-all only with "
+                    "replicated shared experts; leave --shared-experts-tp-size "
+                    "unset or 1."
+                )
+            if parallel.moe_ep_size <= 1 and parallel.tp_size > 1:
+                raise ValueError(
+                    "Kimi-K3.2-Flash requires --ep-size > 1 with an EP "
+                    "all-to-all backend; ep_size=1 would leave the experts "
+                    "TP-sharded while skipping their reduction."
+                )
+            if parallel.moe_tp_size != 1:
+                raise ValueError(
+                    "Kimi-K3.2-Flash EP all-to-all requires moe_tp_size=1 "
+                    "(ep_size * moe_dp_size == tp_size). With expert TP > 1 "
+                    "the A2A combine returns only a partial expert output, "
+                    "but the model must disable the routed-expert TP "
+                    "reduction to avoid double-counting the A2A result."
+                )
+        elif parallel.shared_experts_tp_size is not None:
+            raise ValueError(
+                "Kimi-K3.2-Flash independent shared-expert TP is not wired to "
+                "this model: without EP A2A the shared experts follow the "
+                "standard TP group. Leave --shared-experts-tp-size unset."
+            )
 
         # Router reads the full hidden state and is never quantized. The
-        # reference runs this matmul in fp32; SGLang keeps the model dtype
-        # (bf16), matching the Kimi-K3 non-CUDA router path.
+        # reference runs this matmul in fp32; keep the logits in fp32 even when
+        # the hidden state and the router weight are bf16.
         self.gate = ReplicatedLinear(
             hidden_size,
             config.num_experts,
@@ -217,9 +275,11 @@ class KimiK32FlashMoE(nn.Module):
             activation=config.hidden_act,
             # The per-expert w1/w3 tensors load into contiguous gate/up halves.
             gate_up_interleaved=False,
-            # The routed stack reads a reduced latent through RMSNorm, so the
-            # experts' TP partials must be summed before routed_expert_norm.
-            reduce_results=True,
+            # Without A2A the routed stack reads a reduced latent through
+            # RMSNorm, so the experts' TP partials must be summed before
+            # routed_expert_norm. Under EP A2A the combine already returns the
+            # complete latent, so a second TP reduction would double-count.
+            reduce_results=not self._ep_a2a,
             prefix=add_prefix("experts", prefix),
         )
         assert not config.use_grouped_topk, (
@@ -255,8 +315,11 @@ class KimiK32FlashMoE(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 # Completed inside the MLP: the shared output is summed with the
-                # already-complete routed output.
+                # already-complete routed output. Under EP A2A the rows are a
+                # token shard, so the shared experts use replicated weights and
+                # need no cross-rank reduction.
                 reduce_results=True,
+                parallel_group="replicated" if self._ep_a2a else "tp",
                 prefix=add_prefix("shared_experts", prefix),
             )
         else:
@@ -267,6 +330,24 @@ class KimiK32FlashMoE(nn.Module):
 
         return get_local_expert_weights(self)
 
+    def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Router logits in FP32, matching the K3.2 reference.
+
+        CUDA and NPU support BF16 GEMMs with an FP32 output. If that overload
+        is unavailable, fall back to an explicit FP32 GEMM rather than silently
+        rounding the logits back to BF16 before top-k.
+        """
+        weight = self.gate.weight
+        if hidden_states.dtype == torch.bfloat16 and hidden_states.device.type in (
+            "cuda",
+            "npu",
+        ):
+            try:
+                return torch.mm(hidden_states, weight.t(), out_dtype=torch.float32)
+            except (TypeError, RuntimeError):
+                pass
+        return torch.mm(hidden_states.float(), weight.float().t())
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, hidden_size)
@@ -276,7 +357,7 @@ class KimiK32FlashMoE(nn.Module):
             return hidden_states.view(num_tokens, hidden_size)
 
         # Which experts each token takes is chosen on the full hidden state.
-        router_logits, _ = self.gate(hidden_states)
+        router_logits = self._router_logits(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
 
         routed = self.routed_expert_down_proj(hidden_states)[0]
@@ -587,6 +668,11 @@ class KimiK32FlashMobaAttention(nn.Module):
                 f"{_MOBA_Q_MAIN_DIM + _MOBA_Q_TAIL_DIM}, got {self.head_dim}."
             )
         self.num_kv_heads = config.num_key_value_heads
+        if self.num_kv_heads != 1:
+            raise ValueError(
+                "Kimi-K3.2-Flash MoBA attention shares K=V over a single KV "
+                f"head; got num_key_value_heads={self.num_kv_heads}."
+            )
         self.scaling = self.head_dim**-0.5
         self.moba_block_size = config.moba_block_size
         self.moba_topk = config.moba_topk
@@ -653,8 +739,79 @@ class KimiK32FlashMobaAttention(nn.Module):
             prefix=f"{prefix}.attn",
             is_nope_layer=True,
         )
+        # Per-layer block-mean routing cache, allocated lazily once the KV
+        # pool exists.  It follows physical KV pages because it is indexed by
+        # token_slot // block_size (the SGLang page size is a multiple of the
+        # 4-token block and of the kernel's 128-token paged-KV page).
+        self._moba_route_cache: Optional[torch.Tensor] = None
 
     # -- MoBA ---------------------------------------------------------------
+
+    def _moba_route_enabled(self) -> bool:
+        """Whether routing keys must be maintained for this server."""
+        if self.moba_block_size <= 0 or self.moba_topk <= 0:
+            return False
+        if not is_npu():
+            # The routing cache feeds the NPU fused path only; the other
+            # backends keep the eager reference fallback.
+            return False
+        mode = _moba_sparse_mode()
+        if mode == "dense":
+            return False
+        # The routing cache update is an eager data-dependent scatter.  When
+        # graphs are captured the served context is inside the window and the
+        # dense backend is exact, so no routing keys are needed.
+        if get_is_capture_mode():
+            return False
+        if mode == "sparse":
+            return True
+        return (
+            _configured_context_length(self.config.max_position_embeddings)
+            > self.moba_window_tokens
+        )
+
+    def _get_moba_route_cache(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        pool = forward_batch.token_to_kv_pool
+        k_buffer = pool.get_key_buffer(self.attn.layer_id)
+        if k_buffer.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            raise RuntimeError(
+                "Kimi-K3.2-Flash MoBA routing does not support a quantized KV "
+                f"cache (got {k_buffer.dtype}); use --kv-cache-dtype auto."
+            )
+        self._moba_route_cache = ensure_moba_route_cache(
+            self._moba_route_cache,
+            k_buffer,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            block_size=self.moba_block_size,
+        )
+        return self._moba_route_cache
+
+    def _update_moba_route_cache(
+        self, forward_batch: ForwardBatch, num_tokens: int
+    ) -> None:
+        if not self._moba_route_enabled():
+            return
+        if forward_batch.forward_mode.is_idle() or (
+            forward_batch._original_forward_mode is not None
+            and forward_batch._original_forward_mode.is_idle()
+        ):
+            # Idle DP ranks use dummy token slots; never let them overwrite a
+            # routing key that a cached prefix page may later reuse.
+            return
+        if forward_batch.positions is None or forward_batch.out_cache_loc is None:
+            return
+        pool = forward_batch.token_to_kv_pool
+        k_buffer = pool.get_key_buffer(self.attn.layer_id).reshape(-1, self.head_dim)
+        route_cache = self._get_moba_route_cache(forward_batch)
+        update_moba_route_cache(
+            k_buffer,
+            route_cache,
+            forward_batch.positions,
+            forward_batch.out_cache_loc,
+            block_size=self.moba_block_size,
+            num_tokens=num_tokens,
+        )
 
     def _use_sparse_path(self, forward_batch: ForwardBatch) -> bool:
         """Whether this forward needs block selection at all."""
@@ -700,6 +857,177 @@ class KimiK32FlashMobaAttention(nn.Module):
         return int(seq_lens.max().item()) > self.moba_window_tokens
 
     def _sparse_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """MoBA attention above the dense window.
+
+        On NPU this writes K=V to the paged cache, refreshes the block-mean
+        routing cache, selects logical blocks, and runs the fused generic
+        block-sparse attention kernel.  The other backends keep the eager
+        reference fallback below.
+        """
+        if not is_npu():
+            return self._sparse_attention_fallback(q, k, forward_batch)
+        if self.moba_topk != MOBA_TOPK:
+            raise ValueError(
+                "Kimi-K3.2-Flash MoBA block-sparse attention expects topk="
+                f"{MOBA_TOPK}, got {self.moba_topk}."
+            )
+
+        pool = forward_batch.token_to_kv_pool
+        layer = self.attn
+        k3 = k.view(-1, 1, self.head_dim)
+        real_rows = padded_extend_real_tokens(q.shape[0], forward_batch)
+        num_real = q.shape[0] if real_rows is None else real_rows
+        if real_rows is None:
+            pool.set_kv_buffer(
+                layer, KVWriteLoc.for_layer(forward_batch, layer), k3, k3
+            )
+        else:
+            with real_rows_scope(forward_batch, real_rows):
+                pool.set_kv_buffer(
+                    layer,
+                    KVWriteLoc.for_layer(forward_batch, layer),
+                    k3[:real_rows],
+                    k3[:real_rows],
+                )
+        k_buffer = pool.get_key_buffer(layer.layer_id)
+        if k_buffer.dtype not in (torch.float16, torch.bfloat16):
+            raise RuntimeError(
+                "Kimi-K3.2-Flash MoBA block-sparse attention requires an "
+                f"FP16/BF16 KV cache (got {k_buffer.dtype}); use "
+                "--kv-cache-dtype auto or set "
+                "SGLANG_KIMI_K32_FLASH_MOBA_SPARSE=dense."
+            )
+
+        # Refresh routing keys before selection: a prefill chunk can complete
+        # many blocks, and later queries in the same chunk must see them.
+        self._update_moba_route_cache(forward_batch, num_real)
+        route_cache = self._get_moba_route_cache(forward_batch)
+
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        if seq_lens_cpu is None:
+            seq_lens_cpu = forward_batch.seq_lens.to("cpu")
+        forward_mode = forward_batch.forward_mode
+        if forward_mode.is_extend():
+            if forward_mode.is_target_verify():
+                raise RuntimeError(
+                    "Kimi-K3.2-Flash MoBA block-sparse attention does not support "
+                    "speculative verification (context past the MoBA window); "
+                    "disable speculative decoding or set "
+                    "SGLANG_KIMI_K32_FLASH_MOBA_SPARSE=dense."
+                )
+            extend_seq_lens = forward_batch.extend_seq_lens_cpu
+            if extend_seq_lens is None:
+                extend_seq_lens = forward_batch.extend_seq_lens.to("cpu").tolist()
+            req_rows = [int(n) for n in extend_seq_lens]
+        else:
+            req_rows = [1] * len(seq_lens_cpu)
+
+        # A padded extend carries tail rows after every real request; a DP
+        # batch can also carry zero-length dummy requests.  Keep only rows that
+        # belong to an active request and scatter their outputs back.
+        request_slices = moba_request_slices(
+            seq_lens_cpu.tolist(), req_rows, num_real=num_real
+        )
+        if not request_slices:
+            return torch.zeros_like(q)
+
+        active_rows = torch.cat(
+            [
+                torch.arange(start, end, device=q.device, dtype=torch.long)
+                for _, start, end, _ in request_slices
+            ]
+        )
+        q_active = q.index_select(0, active_rows).contiguous()
+        positions = forward_batch.positions[:num_real]
+        positions_active = positions.index_select(0, active_rows)
+        cu_q_cpu = [0]
+        for _, start, end, _ in request_slices:
+            cu_q_cpu.append(cu_q_cpu[-1] + (end - start))
+        cu_q = torch.tensor(cu_q_cpu, dtype=torch.int64, device=q.device)
+        active_seq_lens = torch.tensor(
+            [seq_len for _, _, _, seq_len in request_slices],
+            dtype=torch.int32,
+            device=q.device,
+        )
+        active_req_indices = torch.tensor(
+            [
+                int(forward_batch.req_pool_indices[req_idx])
+                for req_idx, _, _, _ in request_slices
+            ],
+            dtype=torch.int32,
+            device=q.device,
+        )
+        req_to_token = forward_batch.req_to_token_pool.req_to_token
+        page_size = pool.page_size
+        max_seq_len = int(active_seq_lens.max().item())
+        # The CANN kernel's paged KV view is fixed at 128 tokens per physical
+        # page.  A larger SGLang page is a contiguous group of these kernel
+        # pages, so map each token slot to slot // 128 rather than the SGLang
+        # page id.
+        pages = build_moba_page_table(
+            req_to_token, active_req_indices, max_seq_len
+        )
+
+        q_pooled = q_active.float().sum(dim=1)
+        if self.tp_size > 1:
+            q_pooled = get_parallel().attn_tp_group.all_reduce(q_pooled)
+        q_pooled = q_pooled / self.num_heads
+
+        block_ids = torch.full(
+            (q_active.shape[0], self.moba_topk),
+            -1,
+            dtype=torch.int32,
+            device=q.device,
+        )
+        block_size = self.moba_block_size
+        for req_pos, (req_idx, start, end, _) in enumerate(request_slices):
+            row_start = cu_q_cpu[req_pos]
+            row_stop = cu_q_cpu[req_pos + 1]
+            cur = positions_active[row_start:row_stop] // block_size
+            max_blocks = int(cur.max().item())
+            if max_blocks <= 0:
+                block_ids[row_start:row_stop, 0] = cur.to(torch.int32)
+                continue
+            req_pool_idx = int(forward_batch.req_pool_indices[req_idx])
+            route_ids = (
+                req_to_token[
+                    req_pool_idx,
+                    : max_blocks * block_size : block_size,
+                ].to(torch.int32)
+                // block_size
+            )
+            block_ids[row_start:row_stop] = select_moba_blocks(
+                q_pooled[row_start:row_stop],
+                positions_active[row_start:row_stop],
+                route_ids,
+                route_cache,
+                block_size=block_size,
+                topk=self.moba_topk,
+            )
+
+        active_out = moba_block_sparse_attention(
+            q_active,
+            k_buffer,
+            pages,
+            cu_q,
+            active_seq_lens,
+            block_ids,
+            num_kv_heads=1,
+            page_size=page_size,
+            block_size=block_size,
+            max_seqlen_q=max(end - start for _, start, end, _ in request_slices),
+            softmax_scale=self.scaling,
+        )
+        out = torch.zeros_like(q)
+        out.index_copy_(0, active_rows, active_out.to(out.dtype))
+        return out
+
+    def _sparse_attention_fallback(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
@@ -913,16 +1241,11 @@ class KimiK32FlashMobaAttention(nn.Module):
         # The checkpoint stores the query rows as [all heads' 192-wide main part
         # | all heads' 64-wide tail part]; reorder to [token, head, 256] before
         # slicing this rank's heads.
-        main, tail = q.split(
-            [self.num_heads * _MOBA_Q_MAIN_DIM, self.num_heads * _MOBA_Q_TAIL_DIM],
-            dim=-1,
-        )
-        q = torch.cat(
-            [
-                main.view(num_tokens, self.num_heads, _MOBA_Q_MAIN_DIM),
-                tail.view(num_tokens, self.num_heads, _MOBA_Q_TAIL_DIM),
-            ],
-            dim=-1,
+        q = reorder_moba_query(
+            q,
+            self.num_heads,
+            main_dim=_MOBA_Q_MAIN_DIM,
+            tail_dim=_MOBA_Q_TAIL_DIM,
         )
         q = q[:, self.first_head : self.first_head + self.local_num_heads]
         k = self.key(hidden_states)[0].view(num_tokens, self.head_dim)
@@ -937,6 +1260,15 @@ class KimiK32FlashMobaAttention(nn.Module):
                 k.view(num_tokens, -1),
                 forward_batch,
             ).view(num_tokens, self.local_num_heads, self.head_dim)
+            # While the served context is still inside the window, Dense is
+            # exact and no blocks have been selected.  The routing cache must
+            # nevertheless already hold every block that will later be
+            # historical when the request crosses the window.
+            real_rows = padded_extend_real_tokens(num_tokens, forward_batch)
+            self._update_moba_route_cache(
+                forward_batch,
+                num_tokens if real_rows is None else real_rows,
+            )
 
         # The norm is per head: flatten to rows before handing it to the kernel.
         context = self.output_norm(
@@ -1003,6 +1335,43 @@ class KimiK32FlashDecoderLayer(nn.Module):
     def _forward_moe(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if get_moe_a2a_backend().is_ep_a2a():
+            # EP A2A needs disjoint token shards: every attention-TP rank
+            # already owns all rows of its DP replica, so shard those rows
+            # by attention-TP rank instead of running all rows on every EP
+            # rank. The per-rank expert output is gathered back so the
+            # residual stream and the latent norm still see every row.
+            parallel = get_parallel()
+            tp_size = parallel.attn_tp_size
+            num_tokens = hidden_states.shape[0]
+            if num_tokens == 0:
+                # Even an idle DP rank must enter the EP all-to-all; the MoE
+                # module itself returns early on zero rows, so feed it one
+                # disposable row to keep every EP rank in the collective.
+                if parallel.moe_ep_size > 1:
+                    self.block_sparse_moe(
+                        hidden_states.new_zeros(
+                            (1, *hidden_states.shape[1:])
+                        )
+                    )
+                return hidden_states
+            if tp_size == 1:
+                return self.block_sparse_moe(hidden_states)
+            chunk = (num_tokens + tp_size - 1) // tp_size
+            padded_tokens = chunk * tp_size
+            if padded_tokens != num_tokens:
+                pad = hidden_states.new_zeros(
+                    (padded_tokens - num_tokens, *hidden_states.shape[1:])
+                )
+                hidden_states = torch.cat((hidden_states, pad), dim=0)
+            rank = parallel.attn_tp_rank
+            shard = hidden_states[rank * chunk : (rank + 1) * chunk]
+            shard_out = self.block_sparse_moe(shard)
+            gathered = parallel.attn_tp_group.all_gather(
+                shard_out.contiguous(), dim=0
+            )
+            return gathered[:num_tokens]
+
         # Under DP attention the attention/KDA layers run on this DP replica's
         # rows (replicated across its attention-TP group), while the latent MoE
         # is sharded over the whole TP group and reduces there. Gather every DP
@@ -1357,9 +1726,11 @@ class KimiK32FlashForCausalLM(nn.Module):
             f"model.layers.{num_hidden_layers}." if num_nextn else None
         )
         loaded_params = set()
+        unmatched_quant_tensors = []
 
         for args in weights:
             name, loaded_weight = args[:2]
+            raw_name = name
             kwargs = args[2] if len(args) > 2 else {}
             if skip_prefix is not None and name.startswith(skip_prefix):
                 # Speculative-decoding head: not part of the served stack.
@@ -1386,6 +1757,7 @@ class KimiK32FlashForCausalLM(nn.Module):
                 name = name.replace("weight_packed", "weight")
 
             if ".experts." in name:
+                matched_expert_param = False
                 for (
                     param_name,
                     weight_name,
@@ -1394,9 +1766,12 @@ class KimiK32FlashForCausalLM(nn.Module):
                 ) in expert_params_mapping:
                     if weight_name not in name:
                         continue
+                    matched_expert_param = True
                     mapped = name.replace(weight_name, param_name)
                     param = params_dict.get(mapped)
                     if param is None:
+                        if raw_name.endswith(_QUANT_TENSOR_SUFFIXES):
+                            unmatched_quant_tensors.append(mapped)
                         break
                     param.weight_loader(
                         param,
@@ -1407,6 +1782,10 @@ class KimiK32FlashForCausalLM(nn.Module):
                     )
                     loaded_params.add(mapped)
                     break
+                if not matched_expert_param and raw_name.endswith(
+                    _QUANT_TENSOR_SUFFIXES
+                ):
+                    unmatched_quant_tensors.append(raw_name)
                 continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
@@ -1415,6 +1794,8 @@ class KimiK32FlashForCausalLM(nn.Module):
                 mapped = name.replace(f".{weight_name}.", f".{param_name}.")
                 param = params_dict.get(mapped)
                 if param is None:
+                    if raw_name.endswith(_QUANT_TENSOR_SUFFIXES):
+                        unmatched_quant_tensors.append(mapped)
                     break
                 param.weight_loader(param, loaded_weight, shard_id)
                 loaded_params.add(mapped)
@@ -1424,11 +1805,58 @@ class KimiK32FlashForCausalLM(nn.Module):
                 if param is None:
                     # Norms of modules the checkpoint does not quantize, MTP
                     # heads and other non-served tensors land here by design.
+                    # A quantization scale with no matching module is *not*
+                    # benign: it means the load mapped the dense name while
+                    # the compressed-tensors config left that module bf16,
+                    # silently serving unquantized weights.
+                    if raw_name.endswith(_QUANT_TENSOR_SUFFIXES):
+                        unmatched_quant_tensors.append(raw_name)
                     logger.debug("Skipping unmapped Kimi-K3.2-Flash weight %s", name)
                     continue
                 loader = getattr(param, "weight_loader", default_weight_loader)
                 loader(param, loaded_weight, **kwargs)
                 loaded_params.add(name)
+        if unmatched_quant_tensors:
+            preview = ", ".join(unmatched_quant_tensors[:4])
+            more = (
+                f" (+{len(unmatched_quant_tensors) - 4} more)"
+                if len(unmatched_quant_tensors) > 4
+                else ""
+            )
+            raise ValueError(
+                "Kimi-K3.2-Flash received quantized checkpoint tensors that no "
+                f"module consumed: {preview}{more}. The quantization config "
+                "mapped these layers to an unquantized implementation; fix the "
+                "compressed-tensors scheme or checkpoint target before serving."
+            )
+        required_quant_params = {
+            name
+            for name in params_dict
+            if name.endswith(
+                (
+                    ".weight_scale",
+                    ".weight_scale_inv",
+                    ".weight_packed",
+                    ".weight_zero_point",
+                    ".input_scale",
+                )
+            )
+        }
+        missing_quant_params = sorted(required_quant_params - loaded_params)
+        if missing_quant_params:
+            preview = ", ".join(missing_quant_params[:4])
+            more = (
+                f" (+{len(missing_quant_params) - 4} more)"
+                if len(missing_quant_params) > 4
+                else ""
+            )
+            raise ValueError(
+                "Kimi-K3.2-Flash quantized module parameters were never loaded "
+                f"from the checkpoint: {preview}{more}. The checkpoint omitted "
+                "quantization scales/packed weights for modules the runtime "
+                "instantiated as quantized; align the checkpoint targets and "
+                "compressed-tensors config before serving."
+            )
         return loaded_params
 
 

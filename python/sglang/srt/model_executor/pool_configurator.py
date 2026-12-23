@@ -736,6 +736,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * torch._utils._element_size(kvc.model_dtype)
             )
             return main_bytes + index_bytes
+        elif self._use_kimi_k32_shared_kv_pool(kvc, num_layers):
+            # Mirrors SharedKVNPUMHATokenToKVPool: K and V share one BF16/FP16
+            # tensor for the K3.2 full-attention (MoBA) layers.  The KDA layers
+            # live in the separate mamba/linear state pool and are not part of
+            # this per-token KV cell.
+            from sglang.srt.mem_cache.kimi_k32_kv_pool import (
+                kimi_k32_shared_kv_bytes_per_token,
+            )
+
+            n = model_config.get_num_kv_heads(tp_size, dcp_size)
+            cell_size = kimi_k32_shared_kv_bytes_per_token(
+                num_kv_heads=n,
+                head_dim=model_config.head_dim,
+                num_layers=effective_num_layers,
+                element_size=kv_size,
+            )
         else:
             n = model_config.get_num_kv_heads(tp_size, dcp_size)
             cell_size = (
@@ -793,6 +809,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             hf_config=model_config.hf_config, num_layers=num_layers
         )
         return cell_size
+
+    @staticmethod
+    def _use_kimi_k32_shared_kv_pool(kvc, num_layers: int) -> bool:
+        if num_layers == 0:
+            return False
+        from sglang.srt.mem_cache.kimi_k32_kv_pool import (
+            use_kimi_k32_shared_kv_pool,
+        )
+
+        return use_kimi_k32_shared_kv_pool(
+            model_config=kvc.model_config,
+            kv_cache_dtype=kvc.kv_cache_dtype,
+            is_draft_worker=kvc.is_draft_worker,
+            modelslim_cache_layout=kvc.modelslim_cache_layout,
+            kv_shard_rank=getattr(kvc, "kv_shard_rank", None),
+        )
 
     @staticmethod
     def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
