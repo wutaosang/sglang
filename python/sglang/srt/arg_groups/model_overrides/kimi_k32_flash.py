@@ -56,7 +56,8 @@ def _kimi_k32_flash_overrides(server_args: Any, hf_config: Any) -> dict:
     CUDA/NPU graph would replay whichever branch was traced at capture time.
     Below the window the dense path *is* the selection (every earlier block is
     read), so graphs stay on when the served context cannot exceed it; above
-    it the runner drops graphs and keeps the attention faithful.  An explicit
+    it the early cuda-graph resolution hook disables capture and keeps the
+    attention faithful.  An explicit
     ``SGLANG_KIMI_K32_FLASH_MOBA_SPARSE=sparse`` request also drops graphs
     inside the window, since the runtime must honor the requested sparse path
     instead of capturing the dense fallback.
@@ -217,11 +218,8 @@ def _kimi_k32_flash_overrides(server_args: Any, hf_config: Any) -> dict:
     if context_length and context_length <= window and mode != "sparse":
         return overrides
 
-    logger.warning(
-        "Kimi-K3.2-Flash MoBA block-sparse attention cannot be captured in a "
-        "CUDA/NPU graph: disabling graph capture (lower --context-length to at "
-        "most %d, or set SGLANG_KIMI_K32_FLASH_MOBA_SPARSE=dense, to keep it).",
-        window,
-    )
-    overrides["disable_cuda_graph"] = True
+    # Graph capture is disabled by apply_kimi_k32_moba_cuda_graph_default in
+    # cuda_graph_hook.py before CUDA-graph resolution.  disable_cuda_graph is a
+    # no_cli/non-resolvable legacy field, so declaring it here would be rejected
+    # by validate_declarations after graph resolution had already happened.
     return overrides

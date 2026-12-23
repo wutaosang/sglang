@@ -522,6 +522,67 @@ def apply_unlimited_ocr_v2_cuda_graph_default(server_args: Any):
         )
 
 
+def _kimi_k32_moba_needs_eager(cfg: Any, hf_config: Any) -> bool:
+    """Whether K3.2's MoBA path can execute past the dense window.
+
+    Sparse block selection gathers KV rows with data-dependent indices, so a
+    captured graph would replay the wrong branch.  This mirrors the model
+    override's context/window rule, which runs too late to steer CUDA-graph
+    resolution; keep the two predicates in sync.
+    """
+    mode = (
+        envs.SGLANG_KIMI_K32_FLASH_MOBA_SPARSE.get() or "auto"
+    ).strip().lower()
+    if mode == "dense":
+        return False
+    if mode not in ("auto", "sparse"):
+        # The model override reports the invalid value after graph parsing.
+        return False
+    text_config = getattr(hf_config, "text_config", hf_config)
+    moba_config = getattr(text_config, "moba_config", None) or {}
+    block_size = int(moba_config.get("block_size", 0) or 0)
+    topk = int(moba_config.get("topk", 0) or 0)
+    window = block_size * topk
+    if window <= 0:
+        return False
+    context_length = getattr(cfg, "context_length", None) or int(
+        getattr(text_config, "max_position_embeddings", 0) or 0
+    )
+    return mode == "sparse" or bool(context_length and context_length > window)
+
+
+def apply_kimi_k32_moba_cuda_graph_default(server_args: Any):
+    """Disable both graph phases when K3.2 MoBA must run the sparse path.
+
+    Runs before CUDA graph parsing: declarative model overrides materialize
+    after graph resolution and cannot clear a phase once it has been chosen.
+    The sparse path has no graph-safe routing/top-k yet, so explicit graph
+    requests are overridden for those contexts too.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.disable_cuda_graph or parse_connector_type(cfg.model_path) == (
+        ConnectorType.INSTANCE
+    ):
+        return
+    from sglang.srt.configs.model_config import is_kimi_k32_flash
+
+    hf_config = model_config_of(server_args).hf_config
+    if not is_kimi_k32_flash(hf_config) or not _kimi_k32_moba_needs_eager(
+        cfg, hf_config
+    ):
+        return
+    logger.warning(
+        "Kimi-K3.2-Flash MoBA block-sparse attention cannot be captured in a "
+        "CUDA/NPU graph; disabling graph capture for both phases."
+    )
+    declare_resolution(
+        server_args,
+        "_apply_kimi_k32_moba_cuda_graph_default",
+        cuda_graph_backend_decode=Backend.DISABLED,
+        cuda_graph_backend_prefill=Backend.DISABLED,
+    )
+
+
 def handle_cuda_graph_config(server_args: Any):
     cfg = resolving_view(server_args)
 

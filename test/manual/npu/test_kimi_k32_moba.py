@@ -22,12 +22,15 @@ def _make_k3_override_fixture(**overrides):
     from types import SimpleNamespace
 
     hf_config = SimpleNamespace(
+        architectures=["KimiK32FlashForCausalLM"],
         text_config=SimpleNamespace(
             moba_config={"block_size": 4, "topk": 512},
             max_position_embeddings=10_485_760,
-        )
+        ),
     )
     args = SimpleNamespace(
+        model_path="/tmp/kimi-k32-flash",
+        disable_cuda_graph=False,
         moe_a2a_backend=None,
         shared_experts_tp_size=None,
         ep_size=1,
@@ -63,30 +66,31 @@ def test_kimi_k32_model_override_constraints(monkeypatch):
     args, hf = _make_k3_override_fixture()
     result = _kimi_k32_flash_overrides(args, hf)
     assert result["page_size"] == 128
-    assert result["disable_cuda_graph"] is True
     assert result["decode_state_free_radix_default"] is True
+    # Graph disabling is handled by the early cuda-graph hook, not a model
+    # declaration (disable_cuda_graph is not model-overridable).
+    assert "disable_cuda_graph" not in result
 
-    # Dense mode leaves page size and graph capture untouched.
+    # Dense mode leaves page size untouched.
     monkeypatch.setenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", "dense")
     args, hf = _make_k3_override_fixture()
     result = _kimi_k32_flash_overrides(args, hf)
     assert "page_size" not in result
-    assert "disable_cuda_graph" not in result
     monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
 
-    # A served context inside the window keeps graphs enabled.
+    # A served context inside the window leaves the override unchanged; the
+    # cuda-graph hook separately decides whether graph capture is allowed.
     args, hf = _make_k3_override_fixture(context_length=2048)
     result = _kimi_k32_flash_overrides(args, hf)
     assert "page_size" not in result
-    assert "disable_cuda_graph" not in result
 
-    # Explicitly forcing sparse mode inside the window must disable graphs so
-    # the runtime does not capture and keep replaying the dense fallback.
+    # Explicitly forcing sparse mode inside the window still requests the
+    # sparse page size; graph disabling is likewise handled by the early hook.
     monkeypatch.setenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", "sparse")
     args, hf = _make_k3_override_fixture(context_length=2048)
     result = _kimi_k32_flash_overrides(args, hf)
     assert result["page_size"] == 128
-    assert result["disable_cuda_graph"] is True
+    assert "disable_cuda_graph" not in result
     monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
 
     # Sparse mode requires a 128-token page multiple and rejects EAGLE3.
@@ -140,6 +144,50 @@ def test_kimi_k32_model_override_constraints(monkeypatch):
     args, hf = _make_k3_override_fixture()
     with pytest.raises(ValueError, match="auto, dense or sparse"):
         _kimi_k32_flash_overrides(args, hf)
+    monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
+
+
+def test_kimi_k32_cuda_graph_hook_disables_sparse_phases(monkeypatch):
+    from types import SimpleNamespace
+
+    from sglang.srt.arg_groups import cuda_graph_hook
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    monkeypatch.setattr(cuda_graph_hook, "parse_connector_type", lambda _path: None)
+
+    def run_hook(args, hf_config):
+        monkeypatch.setattr(
+            cuda_graph_hook,
+            "model_config_of",
+            lambda _sa: SimpleNamespace(hf_config=hf_config),
+        )
+        cuda_graph_hook.apply_kimi_k32_moba_cuda_graph_default(args)
+        if not args._resolved_overrides:
+            return {}
+        return dict(args._resolved_overrides[-1][1])
+
+    monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
+    args, hf = _make_k3_override_fixture(context_length=4096)
+    declared = run_hook(args, hf)
+    assert declared["cuda_graph_backend_decode"] == Backend.DISABLED
+    assert declared["cuda_graph_backend_prefill"] == Backend.DISABLED
+
+    # Below the window with auto mode, dense attention is graph-safe.
+    args, hf = _make_k3_override_fixture(context_length=2048)
+    assert run_hook(args, hf) == {}
+
+    # Dense mode keeps graph capture even for a long served context.
+    monkeypatch.setenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", "dense")
+    args, hf = _make_k3_override_fixture(context_length=4096)
+    assert run_hook(args, hf) == {}
+    monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
+
+    # Forced sparse inside the window must not capture the dense fallback.
+    monkeypatch.setenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", "sparse")
+    args, hf = _make_k3_override_fixture(context_length=2048)
+    declared = run_hook(args, hf)
+    assert declared["cuda_graph_backend_decode"] == Backend.DISABLED
+    assert declared["cuda_graph_backend_prefill"] == Backend.DISABLED
     monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
 
 

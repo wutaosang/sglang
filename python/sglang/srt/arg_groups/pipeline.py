@@ -220,6 +220,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # it). Inkling opts into full-graph prefill capture here.
     from sglang.srt.arg_groups.cuda_graph_hook import (
         apply_inkling_prefill_cuda_graph_default,
+        apply_kimi_k32_moba_cuda_graph_default,
         apply_muse_glimmer_prefill_cuda_graph_max_bs_default,
         apply_prefill_cp_cuda_graph_default,
         apply_unlimited_ocr_v2_cuda_graph_default,
@@ -232,6 +233,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_cuda_graph_persistence, server_args)
     run_hook(apply_inkling_prefill_cuda_graph_default, server_args)
+    run_hook(apply_kimi_k32_moba_cuda_graph_default, server_args)
     run_hook(apply_muse_glimmer_prefill_cuda_graph_max_bs_default, server_args)
     run_hook(apply_unlimited_ocr_v2_cuda_graph_default, server_args)
 
