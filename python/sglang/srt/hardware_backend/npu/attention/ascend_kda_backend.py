@@ -9,6 +9,12 @@ from sgl_kernel_npu.operators.attention.kda import (
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.srt.hardware_backend.npu.attention.kda_head_padding import (
+    kda_k_padding_target,
+    pad_kda_state,
+    pad_last_dim,
+    slice_kda_state,
+)
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
@@ -38,6 +44,14 @@ class _AscendKDAExtendKernel:
         **kwargs,
     ):
         chunk_size = 64
+        head_k_dim = q.shape[-1]
+        # Kimi-K3.2-Flash uses asymmetric KDA heads (K=64, V=128).  The
+        # Ascend chunk_kda_fwd compiled fast path is K=V=128; the generic
+        # K=64/V=128 path currently hangs on device.  Run the supported
+        # K=V=128 path with zero-padded K channels and slice the state back
+        # below.  Zero K rows leave the result unchanged as long as the
+        # original 1/sqrt(K) scale is kept.
+        pad_target = kda_k_padding_target(head_k_dim, v.shape[-1])
         q = l2norm_fwd(q.contiguous())
         k = l2norm_fwd(k.contiguous())
         v = v.contiguous()
@@ -59,8 +73,18 @@ class _AscendKDAExtendKernel:
             .to(dtype=torch.float32)
             .contiguous()
         )
-        scale = k.shape[-1] ** -0.5
+        scale = head_k_dim ** -0.5
         query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
+
+        if pad_target is not None:
+            q = pad_last_dim(q, pad_target)
+            k = pad_last_dim(k, pad_target)
+            # Padded channels have no gate decay (exp(0) == 1), so their state
+            # rows stay exactly zero.
+            g = pad_last_dim(g, pad_target)
+            initial_state = pad_kda_state(
+                initial_state, pad_target, state_v_first=True
+            )
 
         outputs = chunk_kda_fwd(
             q,
@@ -80,6 +104,14 @@ class _AscendKDAExtendKernel:
             output_h=return_intermediate_states,
         )
         out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
+        if pad_target is not None:
+            final_state = slice_kda_state(
+                final_state, head_k_dim, state_v_first=True
+            )
+            if return_intermediate_states:
+                chunk_states = slice_kda_state(
+                    chunk_states, head_k_dim, state_v_first=True
+                )
         valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
         ssm_states.index_copy_(
             0,
