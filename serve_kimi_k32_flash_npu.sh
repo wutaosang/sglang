@@ -71,6 +71,8 @@ export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 export STREAMS_PER_DEVICE=32
 export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_BUFFSIZE=200
+# Size the MoE HCCL group for MC2 decode.
+export DEEPEP_HCCL_BUFFSIZE="${DEEPEP_HCCL_BUFFSIZE:-1024}"
 
 unset ASCEND_CUSTOM_OPP_PATH
 unset SGLANG_NPU_FUSED_MOE_MODE
@@ -93,6 +95,9 @@ sglang serve \
     --kv-cache-dtype bf16 \
     --page-size 128 \
     --tp-size "$TP_SIZE" \
+    --ep-size "$TP_SIZE" \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}' \
     --mem-fraction-static 0.75 \
     --max-total-tokens 250000 \
     --max-mamba-cache-size 240 \
