@@ -24,16 +24,18 @@ _KIMI_LINEAR_MODELS: set[str] = {
     "KimiLinearForCausalLM",
     "KimiK3LinearForCausalLM",
     "KimiK3ForConditionalGeneration",
+    "KimiK32FlashForConditionalGeneration",
 }
 _SUPPORTED_MODELS: set[str] = {
     "Glm5NextForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
 } | _KIMI_LINEAR_MODELS
-# Models whose DSA layers run interleave CP; the others use zigzag.
+# Models whose attention layers run interleave CP; the others use zigzag.
 _INTERLEAVE_MODELS: set[str] = {
     "Glm5NextForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
+    "KimiK32FlashForConditionalGeneration",
 }
 
 
@@ -49,6 +51,8 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
         return
     is_kimi_linear = arch in _KIMI_LINEAR_MODELS
+    if arch == "KimiK32FlashForConditionalGeneration" and not get_platform().is_npu:
+        raise ValueError("Kimi-K3.2-Flash prefill CP is supported on Ascend NPU.")
     # Attention DP or attention TP would leave the CP group narrower than TP.
     if view.attn_cp_size != cfg.tp_size:
         raise ValueError(

@@ -86,13 +86,10 @@ def _kimi_k32_flash_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Kimi-K3.2-Flash MoE all-to-all requires --ep-size > 1 when "
                 "TP > 1; ep_size=1 would skip the experts' TP reduction."
             )
-    if cfg.attn_cp_size > 1 or cfg.dcp_size > 1 or cfg.enable_prefill_cp:
-        # The KDA/MoBA layers and their attention-residual stream are written for
-        # token-local forwards; no token sharding across context-parallel ranks
-        # is implemented for this architecture.
+    if cfg.dcp_size > 1 or (cfg.attn_cp_size > 1 and not cfg.enable_prefill_cp):
         raise ValueError(
-            "Kimi-K3.2-Flash does not support context parallelism "
-            "(--enable-prefill-cp, --attn-cp-size > 1 or --dcp-size > 1)."
+            "Kimi-K3.2-Flash context parallelism is supported only in prefill "
+            "(--enable-prefill-cp with --cp-strategy interleave)."
         )
     if getattr(cfg, "enable_layernorm_sp", False):
         raise ValueError(

@@ -48,6 +48,12 @@ from sglang.srt.layers.attention.graph_utils import (
     real_rows_scope,
 )
 from sglang.srt.layers.attn_residual import AttnResidual
+from sglang.srt.layers.cp.utils import (
+    cp_gather_full_sequence_states,
+    cp_shard_hidden_states,
+    get_cp_strategy,
+    is_cp_active,
+)
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -584,6 +590,11 @@ class KimiK32FlashDeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator=None,
     ) -> torch.Tensor:
+        cp_active = is_cp_active(forward_batch)
+        if cp_active:
+            # The KDA recurrence and TP output reduction need identical token
+            # order on every TP rank. Return only this rank's CP rows.
+            hidden_states = cp_gather_full_sequence_states(hidden_states, forward_batch)
         mixed_qkv, beta, forget_gate, norm_gate = self._project(hidden_states)
 
         # Match the Kimi-K3 gate layout: the recurrence kernels read decode
@@ -604,7 +615,10 @@ class KimiK32FlashDeltaAttention(nn.Module):
         norm_gate = norm_gate.unflatten(-1, (-1, self.head_v_dim))
         core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
-        return self.o_proj(core_attn_out)[0]
+        out = self.o_proj(core_attn_out)[0]
+        if cp_active:
+            out = cp_shard_hidden_states(out, forward_batch)
+        return out
 
 
 class _KimiK32FlashOutputGate(nn.Module):
@@ -1094,6 +1108,7 @@ class KimiK32FlashMobaAttention(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         forward_batch: ForwardBatch,
+        cp_query_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Reference MoBA attention over the paged KV cache.
 
@@ -1102,10 +1117,8 @@ class KimiK32FlashMobaAttention(nn.Module):
         write mirrors what the attention backends do on the dense path, so the
         layer's cache stays coherent across steps.
 
-        This is a plain PyTorch fallback, not a fused block-sparse kernel: the
-        dense backend above is exactly MoBA for any context up to
-        ``topk * block_size``, so this path only runs for requests past that
-        window. It runs eagerly (graphs are disabled for those contexts).
+        The reference also handles interleaved PCP queries whose positions
+        cannot be represented by the fused kernel's right-aligned causal mask.
         """
         pool = get_token_to_kv_pool()
         layer = self.attn
@@ -1116,7 +1129,7 @@ class KimiK32FlashMobaAttention(nn.Module):
         # attention metadata does not address; writing their zero cache slots
         # would overwrite the first KV page. Mirror RadixAttention's real-row
         # path by narrowing the write.
-        real_rows = padded_extend_real_tokens(q.shape[0], forward_batch)
+        real_rows = padded_extend_real_tokens(k.shape[0], forward_batch)
         if real_rows is None:
             pool.set_kv_buffer(
                 layer, KVWriteLoc.for_layer(forward_batch, layer), k3, k3
@@ -1129,6 +1142,10 @@ class KimiK32FlashMobaAttention(nn.Module):
                     k3[:real_rows],
                     k3[:real_rows],
                 )
+        if cp_query_rows is not None:
+            self._update_moba_route_cache(
+                forward_batch, k.shape[0] if real_rows is None else real_rows
+            )
         k_buffer = pool.get_key_buffer(layer.layer_id).reshape(-1, self.head_dim)
         if k_buffer.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             # The selection fallback reads raw KV with the compute-dtype GEMM,
@@ -1164,6 +1181,7 @@ class KimiK32FlashMobaAttention(nn.Module):
         out = torch.zeros_like(q)
         block = self.moba_block_size
         hist = self.moba_history_blocks
+        force_dense = cp_query_rows is not None and _moba_sparse_mode() == "dense"
         # The block score pools the query over heads; the heads are sharded
         # over the attention-TP group, so sum the local head means across it
         # to recover the global head mean. Ranks of the group carry the same
@@ -1178,9 +1196,16 @@ class KimiK32FlashMobaAttention(nn.Module):
             num_rows = 1 if extend_seq_lens is None else int(extend_seq_lens[i])
             if num_rows <= 0:
                 continue
-            rows = slice(row_start, row_start + num_rows)
-            row_start += num_rows
-            if seq_len <= 0:
+            row_end = row_start + num_rows
+            if cp_query_rows is None:
+                rows = slice(row_start, row_end)
+                query_positions = row_positions[rows]
+            else:
+                local_rows = (cp_query_rows >= row_start) & (cp_query_rows < row_end)
+                rows = local_rows.nonzero().flatten()
+                query_positions = row_positions[cp_query_rows[rows]]
+            row_start = row_end
+            if seq_len <= 0 or query_positions.numel() == 0:
                 # Padded row of a DP-attention batch: masked downstream.
                 continue
             slots = req_to_token[req_pool_indices[i], :seq_len].clamp(min=0)
@@ -1188,16 +1213,21 @@ class KimiK32FlashMobaAttention(nn.Module):
             # Absolute position of each query row of this request; dummy rows
             # may carry positions past the request's cache, which is harmless
             # once clamped (their output is ignored).
-            positions = row_positions[rows].clamp(min=0, max=seq_len - 1)
+            positions = query_positions.clamp(min=0, max=seq_len - 1)
             out[rows] = self._moba_request(
-                q[rows], q_pooled[rows], keys, positions, block, hist
+                q[rows],
+                q_pooled[rows],
+                keys,
+                positions,
+                block,
+                seq_len // block if force_dense else hist,
             ).to(out.dtype)
         # DP-attention extend batches append zero-length dummy requests whose
         # token rows are padded onto the end of ``positions``. Those rows are
         # not addressed above and stay zero, matching every other masked
         # padding row. A shortfall is therefore expected; only overrunning the
         # query rows is an error.
-        if row_start > q.shape[0]:
+        if cp_query_rows is None and row_start > q.shape[0]:
             raise RuntimeError(
                 "Kimi-K3.2-Flash MoBA sparse attention row count mismatch: "
                 f"{row_start} rows addressed, only {q.shape[0]} present."
@@ -1312,7 +1342,18 @@ class KimiK32FlashMobaAttention(nn.Module):
         q = q[:, self.first_head : self.first_head + self.local_num_heads]
         k = self.key(hidden_states)[0].view(num_tokens, self.head_dim)
 
-        if self._use_sparse_path(forward_batch):
+        if is_cp_active(forward_batch):
+            # Interleaved queries are not a contiguous suffix, so the GBSA
+            # kernel's right-aligned causal mask does not apply. Assemble K
+            # in sequence order, then run the reference on rank-local Q rows.
+            k = cp_gather_full_sequence_states(k, forward_batch)
+            cp_query_rows = get_cp_strategy().local_q_indices(
+                k.shape[0], forward_batch
+            )
+            context = self._sparse_attention_fallback(
+                q, k, forward_batch, cp_query_rows=cp_query_rows
+            )
+        elif self._use_sparse_path(forward_batch):
             context = self._sparse_attention(q, k, forward_batch)
         else:
             # No RoPE (NoPE layer): positions are not consumed here.
@@ -1397,6 +1438,10 @@ class KimiK32FlashDecoderLayer(nn.Module):
     def _forward_moe(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if is_cp_active(forward_batch):
+            gathered = cp_gather_full_sequence_states(hidden_states, forward_batch)
+            output = self.block_sparse_moe(gathered)
+            return cp_shard_hidden_states(output, forward_batch)
         if get_moe_a2a_backend().is_ep_a2a():
             # EP A2A needs disjoint token shards: every attention-TP rank
             # already owns all rows of its DP replica, so shard those rows
