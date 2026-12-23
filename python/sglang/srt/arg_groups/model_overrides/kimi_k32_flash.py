@@ -192,14 +192,6 @@ def _kimi_k32_flash_overrides(server_args: Any, hf_config: Any) -> dict:
                 "only on token writes and is not restored with KV pages. "
                 "Disable hierarchical cache or force dense MoBA mode."
             )
-        if getattr(cfg, "disaggregation_mode", None) not in (None, "null"):
-            raise ValueError(
-                "Kimi-K3.2-Flash MoBA sparse attention cannot use prefill/"
-                "decode disaggregation: its block-mean routing cache is not "
-                "part of the KV transfer, so a decode rank cannot reconstruct "
-                "the prefill prefix routing keys. Disable disaggregation or "
-                "force dense MoBA mode."
-            )
         if getattr(cfg, "enable_unified_memory", False):
             raise ValueError(
                 "Kimi-K3.2-Flash MoBA sparse attention is not wired to the "

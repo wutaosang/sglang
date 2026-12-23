@@ -348,6 +348,22 @@ def update_moba_route_cache_graph_safe(
     route_cache.index_copy_(0, target, torch.where(real[:, None], means, old))
 
 
+def rebuild_moba_route_keys(
+    k_buffer: torch.Tensor,
+    route_cache: torch.Tensor,
+    route_ids: torch.Tensor,
+    *,
+    block_size: int = MOBA_BLOCK_SIZE,
+) -> None:
+    """Restore complete-block means from the receiver's physical KV slots."""
+    k_rows = k_buffer.reshape(-1, k_buffer.shape[-1])
+    offsets = torch.arange(block_size, device=k_rows.device)
+    for block_ids in route_ids.long().split(_ROUTE_CHUNK_BLOCKS):
+        slots = block_ids[:, None] * block_size + offsets
+        means = k_rows[slots].float().mean(dim=1).to(route_cache.dtype)
+        route_cache.index_copy_(0, block_ids, means)
+
+
 def _select_moba_blocks_gathered(
     q_pooled: torch.Tensor,
     cur_blocks: torch.Tensor,

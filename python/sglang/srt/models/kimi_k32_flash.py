@@ -96,6 +96,7 @@ from sglang.srt.models.kimi_k32_flash_moba import (
     ensure_moba_route_cache,
     moba_block_sparse_attention,
     moba_request_slices,
+    rebuild_moba_route_keys,
     reorder_moba_query,
     select_moba_blocks,
     update_moba_route_cache,
@@ -104,6 +105,7 @@ from sglang.srt.models.kimi_k32_flash_moba import (
 from sglang.srt.models.llama import LlamaMLP
 from sglang.srt.models.transformers import maybe_prefix
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -1037,6 +1039,7 @@ class KimiK32FlashMobaAttention(nn.Module):
             device=q.device,
         )
         block_size = self.moba_block_size
+        restore_routes = get_disagg().disaggregation_mode == "decode"
         for req_pos, (req_idx, start, end, _) in enumerate(request_slices):
             row_start = cu_q_cpu[req_pos]
             row_stop = cu_q_cpu[req_pos + 1]
@@ -1053,6 +1056,13 @@ class KimiK32FlashMobaAttention(nn.Module):
                 ].to(torch.int32)
                 // block_size
             )
+            if restore_routes:
+                # PD transfers the KV rows, not the block means. Rebuild from
+                # the live slot map so a reused receiver page cannot supply a
+                # previous request's key.
+                rebuild_moba_route_keys(
+                    k_buffer, route_cache, route_ids, block_size=block_size
+                )
             block_ids[row_start:row_stop] = select_moba_blocks(
                 q_pooled[row_start:row_stop],
                 positions_active[row_start:row_stop],
