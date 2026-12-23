@@ -807,12 +807,24 @@ class KimiK32FlashMobaAttention(nn.Module):
                 "Kimi-K3.2-Flash MoBA routing does not support a quantized KV "
                 f"cache (got {k_buffer.dtype}); use --kv-cache-dtype auto."
             )
+        # Reserve one scratch row per possible decode-graph token so the
+        # graph-safe routing update never submits duplicate write indices.
+        width = 1
+        get_width = getattr(model_runner, "decode_num_tokens_per_req", None)
+        if callable(get_width):
+            try:
+                width = max(1, int(get_width()))
+            except Exception:
+                width = 1
+        max_running = int(getattr(model_runner, "max_running_requests", 0) or 0)
+        scratch_rows = max(1, max_running * width)
         self._moba_route_cache = ensure_moba_route_cache(
             self._moba_route_cache,
             k_buffer,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
             block_size=self.moba_block_size,
+            scratch_rows=scratch_rows,
         )
 
     def _update_moba_route_cache(

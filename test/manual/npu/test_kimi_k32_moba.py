@@ -654,6 +654,46 @@ def test_ensure_moba_route_cache_preserves_rows_on_growth_and_dtype_change():
     torch.testing.assert_close(cast, grown[:5].to(torch.float16))
 
 
+def test_ensure_moba_route_cache_reserves_graph_scratch_rows():
+    head_dim = 8
+    block_size = 4
+    k_buffer = torch.zeros(16, 1, head_dim)
+    cache = ensure_moba_route_cache(
+        None,
+        k_buffer,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        block_size=block_size,
+        scratch_rows=6,
+    )
+    assert cache.shape == (4 + 6, head_dim)
+    cache.copy_(torch.arange(cache.numel()).view(cache.shape))
+
+    # A later call with the default scratch request reuses the larger cache
+    # instead of shrinking it; a larger scratch request grows while preserving
+    # every existing routing-key row.
+    assert (
+        ensure_moba_route_cache(
+            cache,
+            k_buffer,
+            num_kv_heads=1,
+            head_dim=head_dim,
+            block_size=block_size,
+        )
+        is cache
+    )
+    grown = ensure_moba_route_cache(
+        cache,
+        k_buffer,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        block_size=block_size,
+        scratch_rows=12,
+    )
+    assert grown.shape == (4 + 12, head_dim)
+    torch.testing.assert_close(grown[: cache.shape[0]], cache)
+
+
 def test_update_moba_route_cache_ignores_padded_tail_rows():
     block_size, dim = 4, 8
     blocks = 4
@@ -768,6 +808,38 @@ def test_update_moba_route_cache_graph_safe_matches_eager_and_ignores_padding():
         block_size=block_size,
     )
     assert torch.equal(route_cache, torch.full((blocks + 1, dim), 7.0))
+
+
+def test_update_moba_route_cache_graph_safe_with_per_row_scratch_rows():
+    block_size, dim, blocks = 4, 8, 8
+    slots = blocks * block_size
+    k_buffer = torch.randn(slots, dim)
+    positions = torch.tensor([3, 11, 2, 0, 0])
+    out_cache_loc = torch.tensor([3, 11, 2, 0, 0])
+    seq_lens = torch.tensor([4, 12, 3, 0, 0])
+
+    eager = torch.zeros(blocks, dim)
+    update_moba_route_cache(
+        k_buffer,
+        eager,
+        positions[:3],
+        out_cache_loc[:3],
+        block_size=block_size,
+    )
+    # One scratch row per padded/partial row: every graph-safe write target is
+    # unique, without touching any routing-block row it does not own.
+    route_cache = torch.zeros(blocks + 5, dim)
+    route_cache[blocks:] = 7.0
+    update_moba_route_cache_graph_safe(
+        k_buffer,
+        route_cache,
+        positions,
+        out_cache_loc,
+        seq_lens,
+        block_size=block_size,
+    )
+    torch.testing.assert_close(route_cache[:blocks], eager)
+    assert torch.equal(route_cache[blocks:], torch.full((5, dim), 7.0))
 
 
 def test_update_moba_route_cache_reuses_restored_prefix_blocks():

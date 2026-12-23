@@ -59,13 +59,16 @@ def ensure_moba_route_cache(
     num_kv_heads: int,
     head_dim: int,
     block_size: int,
+    scratch_rows: int = 1,
 ) -> torch.Tensor:
-    """Return a ``[route_blocks + 1, head_dim]`` cache matching the KV buffer.
+    """Return a ``[route_blocks + scratch_rows, head_dim]`` cache.
 
-    The trailing row is a scratch target for the graph-safe routing update:
-    padded decode rows write their unchanged scratch value there, so they can
-    never race a real request that targets block 0.  Real routing block ids
-    always stay in the first ``route_blocks`` rows.
+    The trailing rows are scratch targets for the graph-safe routing update:
+    padded decode rows write their unchanged values there, so they can never
+    race a real request that targets block 0.  Real routing block ids always
+    stay in the first ``route_blocks`` rows.  A decode graph reserves one
+    scratch row per padded batch row so every update target is unique; the
+    larger allocation is made by the capture-preparation hook.
 
     A growing or dtype-changing KV pool can be addressed through the same
     physical slot indices as before.  Preserve those populated rows when the
@@ -79,17 +82,18 @@ def ensure_moba_route_cache(
         head_dim=head_dim,
         block_size=block_size,
     )
+    required_rows = num_route_blocks + max(1, int(scratch_rows))
     if (
         route_cache is not None
         and route_cache.ndim == 2
-        and route_cache.shape[0] >= num_route_blocks + 1
+        and route_cache.shape[0] >= required_rows
         and route_cache.shape[1] == head_dim
         and route_cache.dtype == k_buffer.dtype
         and route_cache.device == k_buffer.device
     ):
         return route_cache
     new_cache = torch.empty(
-        (num_route_blocks + 1, head_dim),
+        (required_rows, head_dim),
         dtype=k_buffer.dtype,
         device=k_buffer.device,
     )
@@ -285,7 +289,8 @@ def update_moba_route_cache_graph_safe(
     ``seq_lens`` marks real rows (``> 0``); when omitted, a positive position is
     used instead.  Callers must pass the live device tensors/tables that the
     graph runner refreshes before replay.  ``route_cache`` must have the extra
-    trailing scratch row produced by :func:`ensure_moba_route_cache`.
+    scratch rows produced by :func:`ensure_moba_route_cache`; with one scratch
+    row per padded batch row the update never submits duplicate write indices.
     """
     if num_tokens is None:
         num_tokens = positions.shape[0]
@@ -311,18 +316,34 @@ def update_moba_route_cache_graph_safe(
         )
     if k_rows.shape[0] < block_size:
         return
+    num_route_blocks = (k_rows.shape[0] + block_size - 1) // block_size
+    if route_cache.shape[0] < num_route_blocks + 1:
+        return
     # Padded rows carry dummy cache slots (often zero).  Clamp the gather to a
     # valid block end so the recorded graph never reads outside the buffer;
-    # their computed means are masked out below.
+    # their computed means are masked out below.  Use a flat index_select
+    # rather than advanced indexing: the NPU kernel path handles the 1-D
+    # gather form without relying on multi-dimensional IndexPut support.
     gather_slots = out_cache_loc.clamp(min=block_size - 1, max=k_rows.shape[0] - 1)
-    rows = k_rows[gather_slots[:, None] - (block_size - 1) + offsets[None, :]]
+    starts = gather_slots - (block_size - 1)
+    flat_indices = (starts[:, None] + offsets[None, :]).reshape(-1)
+    rows = k_rows.index_select(0, flat_indices).view(
+        num_tokens, block_size, k_rows.shape[1]
+    )
     means = rows.float().mean(dim=1).to(route_cache.dtype)
-    # The last row is never a real routing block.  Multiple padded rows all
-    # write that row's previous value back, so duplicate indices are harmless.
-    scratch = route_cache.shape[0] - 1
-    target = torch.div(out_cache_loc.clamp_min(0), block_size, rounding_mode="floor")
-    target = torch.where(real, target, torch.full_like(target, scratch))
-    target = target.clamp(max=scratch)
+    # Give every padded row its own scratch row when the capture-preparation
+    # hook reserved enough capacity.  On a legacy one-row cache fall back to
+    # all padded rows writing that row's previous value back (duplicates of
+    # identical data), which keeps the routing blocks correct.
+    scratch_base = num_route_blocks
+    scratch_rows = route_cache.shape[0] - scratch_base
+    row_ids = torch.arange(num_tokens, device=positions.device)
+    pad_target = scratch_base + (row_ids % scratch_rows)
+    block_target = (out_cache_loc.clamp_min(0) // block_size).clamp(
+        max=num_route_blocks - 1
+    )
+    target = torch.where(real, block_target, pad_target)
+    target = target.clamp(max=route_cache.shape[0] - 1)
     old = route_cache.index_select(0, target)
     route_cache.index_copy_(0, target, torch.where(real[:, None], means, old))
 
