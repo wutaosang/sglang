@@ -1119,6 +1119,13 @@ class ChatCompletionRequest(PDRoutingFields):
         "models that expose a maximum-effort tier above 'high'; models that don't "
         "support it treat it the same as 'high'.",
     )
+    reasoning_effort_value: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=100,
+        description="Kimi-K3.2-Flash numeric reasoning effort (1-100). "
+        "Overrides reasoning_effort for that model; ignored elsewhere.",
+    )
     thinking: Optional[Any] = Field(
         default=None,
         description="Thinking config such as {'type': 'adaptive'}. 'type' "

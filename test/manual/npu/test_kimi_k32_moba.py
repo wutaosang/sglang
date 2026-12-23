@@ -148,7 +148,7 @@ def test_kimi_k32_model_override_constraints(monkeypatch):
     monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
 
 
-def test_kimi_k32_chat_encoding_keeps_its_tokenizer_template():
+def test_kimi_k32_chat_encoding_uses_k3_wire():
     from types import SimpleNamespace
 
     from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
@@ -157,15 +157,15 @@ def test_kimi_k32_chat_encoding_keeps_its_tokenizer_template():
         architectures=["KimiK32FlashForConditionalGeneration"],
         model_type="kimi_k32_flash",
     )
-    # The K3 wire adapter sets thinking_effort, which the K3.2 encoder rejects;
-    # K3.2 must stay on its own apply_chat_template path even with K3 parsers.
+    # K3.2 keeps the K3 adapter's media-slot mapping (the startup warmup and
+    # multimodal requests depend on it), while the adapter renders K3.2's own
+    # reasoning_effort fields instead of thinking_effort.
     assert (
         resolve_chat_encoding_spec(
             hf_config=k32, tokenizer=None, tool_call_parser="kimi_k3"
         )
-        is None
+        == "kimi_k3"
     )
-    # Genuine K3 models still use the K3 wire adapter.
     k3 = SimpleNamespace(
         architectures=["KimiK3ForConditionalGeneration"],
         model_type="kimi_k3",
@@ -174,6 +174,52 @@ def test_kimi_k32_chat_encoding_keeps_its_tokenizer_template():
         resolve_chat_encoding_spec(hf_config=k3, tokenizer=None, tool_call_parser=None)
         == "kimi_k3"
     )
+
+
+def test_kimi_k32_adapter_uses_its_own_reasoning_effort():
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    from sglang.srt.entrypoints.openai.serving_kimi_k3 import (
+        _KIMI_K32_LEVEL_BY_TIER,
+        KimiK3ChatEncodingAdapter,
+    )
+
+    adapter = object.__new__(KimiK3ChatEncodingAdapter)
+    adapter._is_kimi_k32_flash = True
+    adapter._level_by_tier = _KIMI_K32_LEVEL_BY_TIER
+
+    def effort_kwargs(effort, value=None):
+        kwargs = {}
+        adapter._apply_kimi_k32_effort_kwargs(
+            kwargs,
+            SimpleNamespace(reasoning_effort=effort, reasoning_effort_value=value),
+        )
+        return kwargs
+
+    assert effort_kwargs("max") == {"reasoning_effort": "max"}
+    assert effort_kwargs("medium") == {"reasoning_effort": "medium"}
+    assert effort_kwargs("minimal") == {"reasoning_effort": "low"}
+    assert effort_kwargs("ultra") == {"reasoning_effort": "max"}
+    assert effort_kwargs("max", 37) == {"reasoning_effort_value": 37}
+    assert effort_kwargs("none") == {"thinking": False}
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "Describe the image."},
+            ],
+        }
+    ]
+    _, image_prompts, _ = adapter._prepare_messages(
+        messages,
+        SimpleNamespace(messages=messages, continue_final_message=False),
+    )
+    # The K3.2 encoder renders image_url parts through image_prompts, so this is
+    # what puts the media_pad token the multimodal processor validates into ids.
+    assert image_prompts == ["<|media_pad|>"]
 
 
 def test_kimi_k32_cuda_graph_hook_disables_sparse_phases(monkeypatch):

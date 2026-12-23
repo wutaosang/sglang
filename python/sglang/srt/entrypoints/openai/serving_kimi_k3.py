@@ -38,6 +38,15 @@ _KIMI_K3_LEVEL_BY_TIER = {
     "max": "max",
 }
 _KIMI_K31_LEVEL_BY_TIER = {**_KIMI_K3_LEVEL_BY_TIER, "medium": "medium"}
+_KIMI_K32_LEVEL_BY_TIER = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "ultra": "max",
+    "max": "max",
+}
 
 
 _KIMI_K3_THINKING_TYPES = (None, "enabled", "disabled", "adaptive")
@@ -117,11 +126,18 @@ class KimiK3ChatEncodingAdapter:
 
     def __init__(self, *, tokenizer: Any, hf_config: Any, chat_hooks: ChatOutputHooks):
         self._tokenizer = tokenizer
-        self._level_by_tier = (
-            _KIMI_K31_LEVEL_BY_TIER
-            if hf_config.model_type == "kimi_k31"
-            else _KIMI_K3_LEVEL_BY_TIER
+        architectures = getattr(hf_config, "architectures", None) or []
+        self._is_kimi_k32_flash = getattr(
+            hf_config, "model_type", None
+        ) == "kimi_k32_flash" or any(
+            "KimiK32Flash" in architecture for architecture in architectures
         )
+        if self._is_kimi_k32_flash:
+            self._level_by_tier = _KIMI_K32_LEVEL_BY_TIER
+        elif hf_config.model_type == "kimi_k31":
+            self._level_by_tier = _KIMI_K31_LEVEL_BY_TIER
+        else:
+            self._level_by_tier = _KIMI_K3_LEVEL_BY_TIER
         self._hooks = chat_hooks
         self.wire = KimiK3ChatWire(tokenizer=tokenizer)
 
@@ -141,6 +157,33 @@ class KimiK3ChatEncodingAdapter:
                 "set, is 'enabled', 'disabled' or 'adaptive'."
             )
         return self.wire.internal_content_error(request)
+
+    def _apply_kimi_k32_effort_kwargs(
+        self,
+        template_kwargs: dict[str, Any],
+        request: ChatCompletionRequest,
+    ) -> None:
+        """K3.2's encoder resolves reasoning_effort, not thinking_effort."""
+        ctk_effort = template_kwargs.get("reasoning_effort")
+        ctk_value = template_kwargs.get("reasoning_effort_value")
+        if ctk_effort is not None:
+            mapped = _map_kimi_k3_effort(ctk_effort, self._level_by_tier)
+            if mapped is None:
+                template_kwargs.pop("reasoning_effort", None)
+                template_kwargs.setdefault("thinking", False)
+            else:
+                template_kwargs["reasoning_effort"] = mapped
+        if ctk_effort is None and ctk_value is None:
+            value = getattr(request, "reasoning_effort_value", None)
+            if value is not None:
+                # The numeric effort overrides reasoning_effort in the encoder.
+                template_kwargs["reasoning_effort_value"] = value
+            elif (effort := _map_kimi_k3_effort(
+                request.reasoning_effort, self._level_by_tier
+            )) is not None:
+                template_kwargs["reasoning_effort"] = effort
+            elif request.reasoning_effort == "none":
+                template_kwargs.setdefault("thinking", False)
 
     def encode_messages(
         self,
@@ -171,19 +214,28 @@ class KimiK3ChatEncodingAdapter:
         if image_prompts:
             template_kwargs["image_prompts"] = image_prompts
 
-        ctk_effort = template_kwargs.get("thinking_effort")
-        if ctk_effort is not None and ctk_effort not in self._level_by_tier.values():
-            raise ValueError(
-                f"chat_template_kwargs.thinking_effort must be one of "
-                f"{_kimi_k3_levels_text(self._level_by_tier)}; got {ctk_effort!r}."
-            )
-        if (
-            "thinking_effort" not in template_kwargs
-            and template_kwargs.get("thinking") is not False
-        ):
-            effort = _map_kimi_k3_effort(request.reasoning_effort, self._level_by_tier)
-            if effort is not None:
-                template_kwargs["thinking_effort"] = effort
+        if self._is_kimi_k32_flash:
+            self._apply_kimi_k32_effort_kwargs(template_kwargs, request)
+        else:
+            ctk_effort = template_kwargs.get("thinking_effort")
+            if (
+                ctk_effort is not None
+                and ctk_effort not in self._level_by_tier.values()
+            ):
+                raise ValueError(
+                    f"chat_template_kwargs.thinking_effort must be one of "
+                    f"{_kimi_k3_levels_text(self._level_by_tier)}; "
+                    f"got {ctk_effort!r}."
+                )
+            if (
+                "thinking_effort" not in template_kwargs
+                and template_kwargs.get("thinking") is not False
+            ):
+                effort = _map_kimi_k3_effort(
+                    request.reasoning_effort, self._level_by_tier
+                )
+                if effort is not None:
+                    template_kwargs["thinking_effort"] = effort
 
         is_named_tool_choice = isinstance(request.tool_choice, ToolChoice)
         effective_tools = self._hooks.effective_tools(request)
