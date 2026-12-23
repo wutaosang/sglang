@@ -127,9 +127,11 @@ def test_kimi_k32_model_override_constraints(monkeypatch):
     with pytest.raises(ValueError, match="hierarchical KV cache"):
         _kimi_k32_flash_overrides(args, hf)
 
-    args, hf = _make_k3_override_fixture(disaggregation_mode="decode")
-    with pytest.raises(ValueError, match="disaggregation"):
-        _kimi_k32_flash_overrides(args, hf)
+    # Sparse MoBA keeps its paged KV layout in both PD roles.
+    for mode in ("prefill", "decode"):
+        args, hf = _make_k3_override_fixture(disaggregation_mode=mode)
+        result = _kimi_k32_flash_overrides(args, hf)
+        assert result["page_size"] == 128
 
     args, hf = _make_k3_override_fixture(enable_unified_memory=True)
     with pytest.raises(ValueError, match="unified-memory"):
