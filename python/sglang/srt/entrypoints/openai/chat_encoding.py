@@ -28,6 +28,17 @@ def resolve_chat_encoding_spec(
     None means the default path (HF chat template); any non-None spec also owns
     reasoning-history rendering (:func:`spec_owns_reasoning_history`).
     """
+    architectures = getattr(hf_config, "architectures", None) or []
+    # K3.2 Flash carries its own Python tokenizer (`KimiK32FlashTokenizer`) and
+    # encoder.  Its architecture starts with "KimiK3" like the K3 family, but
+    # the K3 wire adapter renders `thinking_effort`, which that encoder rejects
+    # in favour of `reasoning_effort` / `reasoning_effort_value`.  Leave K3.2 on
+    # the tokenizer's apply_chat_template path even when K3 output parsers are
+    # selected.
+    if getattr(hf_config, "model_type", None) == "kimi_k32_flash" or any(
+        "KimiK32Flash" in architecture for architecture in architectures
+    ):
+        return None
     if tool_call_parser == "deepseekv41":
         return "dsv41"
     if tool_call_parser == "deepseekv4":

@@ -148,6 +148,34 @@ def test_kimi_k32_model_override_constraints(monkeypatch):
     monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
 
 
+def test_kimi_k32_chat_encoding_keeps_its_tokenizer_template():
+    from types import SimpleNamespace
+
+    from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
+
+    k32 = SimpleNamespace(
+        architectures=["KimiK32FlashForConditionalGeneration"],
+        model_type="kimi_k32_flash",
+    )
+    # The K3 wire adapter sets thinking_effort, which the K3.2 encoder rejects;
+    # K3.2 must stay on its own apply_chat_template path even with K3 parsers.
+    assert (
+        resolve_chat_encoding_spec(
+            hf_config=k32, tokenizer=None, tool_call_parser="kimi_k3"
+        )
+        is None
+    )
+    # Genuine K3 models still use the K3 wire adapter.
+    k3 = SimpleNamespace(
+        architectures=["KimiK3ForConditionalGeneration"],
+        model_type="kimi_k3",
+    )
+    assert (
+        resolve_chat_encoding_spec(hf_config=k3, tokenizer=None, tool_call_parser=None)
+        == "kimi_k3"
+    )
+
+
 def test_kimi_k32_cuda_graph_hook_disables_sparse_phases(monkeypatch):
     from types import SimpleNamespace
 
