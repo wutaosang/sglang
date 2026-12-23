@@ -17,11 +17,11 @@ sysctl -w kernel.sched_migration_cost_ns=50000
 
 # Kimi-K3.2-Flash 检查点为 compressed-tensors 混合精度：
 # linear = MXFP8，experts = MXFP4；不要使用 modelslim。
-MODEL_PATH="${MODEL_PATH:-/home/weights/Kimi-K3.2-Flash}"
+MODEL_PATH="${MODEL_PATH:-/mnt/share/weight/Kimi-K3.2-Flash}"
 
 # 单机启动。默认按 16 卡配置（与原 K3 脚本的单节点设备数一致）；
 # 如单机设备数不同，请通过 TP_SIZE 覆盖。
-TP_SIZE="${TP_SIZE:-16}"
+TP_SIZE="${TP_SIZE:-4}"
 LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/logs}"
 
 unset https_proxy
@@ -54,7 +54,7 @@ export SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM=0
 export SGLANG_KIMI_K32_FLASH_MOBA_SPARSE="${SGLANG_KIMI_K32_FLASH_MOBA_SPARSE:-auto}"
 
 # PYTHONPATH
-CODEPATH="${CODEPATH:-/home/hanwlax/workspace}"
+CODEPATH="${CODEPATH:-/mnt/share/hanwlax/workspace}"
 SGLANG_PATH="${CODEPATH}/sglang/python"
 export PYTHONPATH="${SGLANG_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 export TRITON_CACHE_DIR="/root/.cache/sglang/triton"
