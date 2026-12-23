@@ -3,6 +3,7 @@
 set -o pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}" || exit 1
+mkdir -p logs || exit 1
 
 export PYTHONUNBUFFERED=1
 export SGLANG_DEBUG_NPU_BATCH_TIMING="${SGLANG_DEBUG_NPU_BATCH_TIMING:-1}"
@@ -16,58 +17,12 @@ sysctl -w kernel.sched_migration_cost_ns=50000
 
 # Kimi-K3.2-Flash 检查点为 compressed-tensors 混合精度：
 # linear = MXFP8，experts = MXFP4；不要使用 modelslim。
-MODEL_PATH="${MODEL_PATH:-/mnt/share/weight/s00991162/Kimi-K3.2-Flash}"
+MODEL_PATH="${MODEL_PATH:-/mnt/share/weight/Kimi-K3.2-Flash}"
 
+# 单机启动。默认按 16 卡配置（与原 K3 脚本的单节点设备数一致）；
+# 如单机设备数不同，请通过 TP_SIZE 覆盖。
 TP_SIZE="${TP_SIZE:-4}"
 LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/logs}"
-
-# PCP、PD 均使用 TP MoE。PD 的 P/D 进程各使用一组卡。
-SERVE_MODE="${SERVE_MODE:-standalone}"
-case "$SERVE_MODE" in
-    standalone)
-        MODE_ARGS=(
-            --ep-size "$TP_SIZE"
-            --moe-a2a-backend ascend_ops
-            --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}'
-            --max-total-tokens 250000
-            --max-mamba-cache-size 240
-            --chunked-prefill-size 20480
-            --max-running-requests 64
-            --cuda-graph-backend-decode full
-        )
-        DEFAULT_PORT=30000
-        ;;
-    pcp)
-        MODE_ARGS=(--enable-prefill-cp --attn-cp-size "$TP_SIZE" --cp-strategy interleave)
-        DEFAULT_PORT=30000
-        ;;
-    prefill|decode)
-        export ASCEND_MF_STORE_URL="${ASCEND_MF_STORE_URL:-tcp://127.0.0.1:30106}"
-        MODE_ARGS=(--disaggregation-mode "$SERVE_MODE" --disaggregation-transfer-backend ascend)
-        if [[ "$SERVE_MODE" == prefill ]]; then
-            MODE_ARGS+=(--disaggregation-bootstrap-port "${PD_BOOTSTRAP_PORT:-30103}")
-            DEFAULT_PORT=30101
-        else
-            DEFAULT_PORT=30102
-        fi
-        ;;
-    *)
-        echo "SERVE_MODE must be standalone, pcp, prefill or decode." >&2
-        exit 2
-        ;;
-esac
-
-if [[ "$SERVE_MODE" != standalone ]]; then
-    MODE_ARGS+=(
-        --context-length 4096
-        --max-total-tokens 8192
-        --max-mamba-cache-size 24
-        --chunked-prefill-size 1024
-        --max-running-requests 4
-        --disable-decode-cuda-graph
-        --disable-prefill-cuda-graph
-    )
-fi
 
 unset https_proxy
 unset http_proxy
@@ -101,9 +56,8 @@ export SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM=0
 export SGLANG_KIMI_K32_FLASH_MOBA_SPARSE="${SGLANG_KIMI_K32_FLASH_MOBA_SPARSE:-auto}"
 
 # PYTHONPATH
-# 默认加载本脚本所在的 checkout。CODEPATH 可切换到其他 checkout。
-SGLANG_PATH="${CODEPATH:+${CODEPATH}/sglang/python}"
-SGLANG_PATH="${SGLANG_PATH:-${SCRIPT_DIR}/python}"
+CODEPATH="${CODEPATH:-/mnt/share/hanwlax/workspace}"
+SGLANG_PATH="${CODEPATH}/sglang/python"
 export PYTHONPATH="${SGLANG_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 export TRITON_CACHE_DIR="/root/.cache/sglang/triton"
 
@@ -111,12 +65,7 @@ export TRITON_CACHE_DIR="/root/.cache/sglang/triton"
 export SGLANG_SET_CPU_AFFINITY=1
 export SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1
 export SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE=1
-if [[ "$SERVE_MODE" == prefill || "$SERVE_MODE" == decode ]]; then
-    # MemFabric SDMA must be able to register and export each KV buffer.
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
-else
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-fi
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-lo}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 export STREAMS_PER_DEVICE=32
@@ -129,9 +78,6 @@ unset ASCEND_CUSTOM_OPP_PATH
 unset SGLANG_NPU_FUSED_MOE_MODE
 unset ENABLE_PROFILING
 unset ASCEND_RT_VISIBLE_DEVICES
-if [[ -n "${NPU_VISIBLE_DEVICES:-}" ]]; then
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_VISIBLE_DEVICES"
-fi
 unset ASCEND_LAUNCH_BLOCKING
 
 mkdir -p "${LOG_DIR}" || exit 1
@@ -149,12 +95,18 @@ sglang serve \
     --kv-cache-dtype bf16 \
     --page-size 128 \
     --tp-size "$TP_SIZE" \
+    --ep-size "$TP_SIZE" \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}' \
     --mem-fraction-static 0.75 \
+    --max-total-tokens 250000 \
+    --max-mamba-cache-size 240 \
+    --chunked-prefill-size 20480 \
+    --cuda-graph-backend-decode full \
     --reasoning-parser kimi_k3 \
-    --host "${SERVE_HOST:-0.0.0.0}" \
-    --port "${SERVE_PORT:-$DEFAULT_PORT}" \
-    --watchdog-timeout 9000 \
-    "${MODE_ARGS[@]}" \
-    "$@"  2>&1 | tee "${LOG_DIR}/serve_$(date +%Y-%m-%d_%H-%M-%S).log"
+    --max-running-requests 64 \
+    --host 0.0.0.0 \
+    --port 30000 \
+    --watchdog-timeout 9000  2>&1 | tee "${LOG_DIR}/serve_$(date +%Y-%m-%d_%H-%M-%S).log"
 
 exit "${PIPESTATUS[0]}"

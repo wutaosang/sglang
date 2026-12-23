@@ -12,7 +12,6 @@ from sglang.srt.models.kimi_k32_flash_moba import (
     moba_kv_cache_pages,
     moba_num_route_blocks,
     moba_request_slices,
-    rebuild_moba_route_keys,
     reorder_moba_query,
     select_moba_blocks,
     update_moba_route_cache,
@@ -128,8 +127,8 @@ def test_kimi_k32_model_override_constraints(monkeypatch):
     with pytest.raises(ValueError, match="hierarchical KV cache"):
         _kimi_k32_flash_overrides(args, hf)
 
-    for mode in ("prefill", "decode"):
-        args, hf = _make_k3_override_fixture(disaggregation_mode=mode)
+    args, hf = _make_k3_override_fixture(disaggregation_mode="decode")
+    with pytest.raises(ValueError, match="disaggregation"):
         _kimi_k32_flash_overrides(args, hf)
 
     args, hf = _make_k3_override_fixture(enable_unified_memory=True)
@@ -878,25 +877,6 @@ def test_update_moba_route_cache_reuses_restored_prefix_blocks():
     torch.testing.assert_close(
         route_cache[2], k_buffer[2 * block_size : 3 * block_size].mean(dim=0)
     )
-
-
-def test_rebuild_moba_route_keys_for_received_pages():
-    k_buffer = torch.arange(32 * 8, dtype=torch.float32).view(2, 16, 1, 8)
-    k_buffer = k_buffer.to(torch.bfloat16)
-    route_cache = torch.full((9, 8), -1, dtype=k_buffer.dtype)
-    route_ids = torch.tensor([6, 1, 3], dtype=torch.int32)
-
-    rebuild_moba_route_keys(k_buffer, route_cache, route_ids)
-
-    blocks = k_buffer.reshape(8, 4, 8)
-    expected = blocks[route_ids.long()].float().mean(dim=1).to(k_buffer.dtype)
-    torch.testing.assert_close(route_cache[route_ids.long()], expected)
-    torch.testing.assert_close(route_cache[2], torch.full_like(route_cache[2], -1))
-
-    # Reuse a receiving slot: any previously cached key must be overwritten.
-    blocks[6].fill_(2)
-    rebuild_moba_route_keys(k_buffer, route_cache, route_ids[:1])
-    torch.testing.assert_close(route_cache[6], torch.full_like(route_cache[6], 2))
 
 
 def test_select_moba_blocks_shares_routing_across_heads():
