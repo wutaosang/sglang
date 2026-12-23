@@ -79,6 +79,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_context import (
+    get_req_to_token_pool,
+    get_token_to_kv_pool,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -771,7 +775,7 @@ class KimiK32FlashMobaAttention(nn.Module):
         )
 
     def _get_moba_route_cache(self, forward_batch: ForwardBatch) -> torch.Tensor:
-        pool = forward_batch.token_to_kv_pool
+        pool = get_token_to_kv_pool()
         k_buffer = pool.get_key_buffer(self.attn.layer_id)
         if k_buffer.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             raise RuntimeError(
@@ -801,7 +805,7 @@ class KimiK32FlashMobaAttention(nn.Module):
             return
         if forward_batch.positions is None or forward_batch.out_cache_loc is None:
             return
-        pool = forward_batch.token_to_kv_pool
+        pool = get_token_to_kv_pool()
         k_buffer = pool.get_key_buffer(self.attn.layer_id).reshape(-1, self.head_dim)
         route_cache = self._get_moba_route_cache(forward_batch)
         update_moba_route_cache(
@@ -877,7 +881,7 @@ class KimiK32FlashMobaAttention(nn.Module):
                 f"{MOBA_TOPK}, got {self.moba_topk}."
             )
 
-        pool = forward_batch.token_to_kv_pool
+        pool = get_token_to_kv_pool()
         layer = self.attn
         k3 = k.view(-1, 1, self.head_dim)
         real_rows = padded_extend_real_tokens(q.shape[0], forward_batch)
@@ -962,7 +966,7 @@ class KimiK32FlashMobaAttention(nn.Module):
             dtype=torch.int32,
             device=q.device,
         )
-        req_to_token = forward_batch.req_to_token_pool.req_to_token
+        req_to_token = get_req_to_token_pool().req_to_token
         page_size = pool.page_size
         max_seq_len = int(active_seq_lens.max().item())
         # The CANN kernel's paged KV view is fixed at 128 tokens per physical
@@ -1045,7 +1049,7 @@ class KimiK32FlashMobaAttention(nn.Module):
         ``topk * block_size``, so this path only runs for requests past that
         window. It runs eagerly (graphs are disabled for those contexts).
         """
-        pool = forward_batch.token_to_kv_pool
+        pool = get_token_to_kv_pool()
         layer = self.attn
         # 3-D like the attention backends write: [tokens, 1 KV head, head_dim].
         k3 = k.view(-1, 1, self.head_dim)
@@ -1096,7 +1100,7 @@ class KimiK32FlashMobaAttention(nn.Module):
         else:
             extend_seq_lens = None
 
-        req_to_token = forward_batch.req_to_token_pool.req_to_token
+        req_to_token = get_req_to_token_pool().req_to_token
         row_positions = forward_batch.positions
         req_pool_indices = forward_batch.req_pool_indices
         out = torch.zeros_like(q)
