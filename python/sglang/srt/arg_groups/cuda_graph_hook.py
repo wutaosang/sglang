@@ -552,12 +552,15 @@ def _kimi_k32_moba_needs_eager(cfg: Any, hf_config: Any) -> bool:
 
 
 def apply_kimi_k32_moba_cuda_graph_default(server_args: Any):
-    """Disable both graph phases when K3.2 MoBA must run the sparse path.
+    """Keep graphs off the paths that still do host-side MoBA selection.
 
-    Runs before CUDA graph parsing: declarative model overrides materialize
-    after graph resolution and cannot clear a phase once it has been chosen.
-    The sparse path has no graph-safe routing/top-k yet, so explicit graph
-    requests are overridden for those contexts too.
+    Forced sparse mode always selects blocks, so both phases stay eager.  In
+    auto mode with a served context past the window, a decode graph captures
+    only the exact dense in-window branch (the model hook rejects replay once
+    any request crosses the window) and the graph-safe routing update; prefill
+    graphs are disabled because a prefill batch can already be sparse.  Runs
+    before CUDA graph parsing: declarative model overrides materialize after
+    graph resolution and cannot clear a phase once it has been chosen.
     """
     cfg = resolving_view(server_args)
     if cfg.disable_cuda_graph or parse_connector_type(cfg.model_path) == (
@@ -571,14 +574,30 @@ def apply_kimi_k32_moba_cuda_graph_default(server_args: Any):
         cfg, hf_config
     ):
         return
+    mode = (
+        envs.SGLANG_KIMI_K32_FLASH_MOBA_SPARSE.get() or "auto"
+    ).strip().lower()
+    if mode == "sparse":
+        logger.warning(
+            "Kimi-K3.2-Flash forced MoBA block-sparse attention cannot be "
+            "captured in a CUDA/NPU graph; disabling graph capture for both "
+            "phases."
+        )
+        declare_resolution(
+            server_args,
+            "_apply_kimi_k32_moba_cuda_graph_default",
+            cuda_graph_backend_decode=Backend.DISABLED,
+            cuda_graph_backend_prefill=Backend.DISABLED,
+        )
+        return
     logger.warning(
-        "Kimi-K3.2-Flash MoBA block-sparse attention cannot be captured in a "
-        "CUDA/NPU graph; disabling graph capture for both phases."
+        "Kimi-K3.2-Flash MoBA block-sparse attention is eager past its dense "
+        "window; disabling prefill graph capture (decode graphs capture the "
+        "in-window dense branch and fall back to eager past the window)."
     )
     declare_resolution(
         server_args,
         "_apply_kimi_k32_moba_cuda_graph_default",
-        cuda_graph_backend_decode=Backend.DISABLED,
         cuda_graph_backend_prefill=Backend.DISABLED,
     )
 

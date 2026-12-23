@@ -87,6 +87,35 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
             )
         )
 
+    def test_model_window_rejects_one_replica_decode_graph_vote(self):
+        """One over-window replica makes its own graph vote false."""
+
+        class WindowedModel:
+            def can_run_decode_cuda_graph(self, batch):
+                return int(batch.seq_lens_cpu.max()) <= 2048
+
+        runner = SimpleNamespace(model=WindowedModel())
+        long_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, seq_lens_cpu=torch.tensor([2049])
+        )
+        short_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, seq_lens_cpu=torch.tensor([2048])
+        )
+        self.assertFalse(
+            dp_attn._local_decode_cuda_graph_vote(
+                local_batch=long_batch,
+                disable_cuda_graph=False,
+                model_runner=runner,
+            )
+        )
+        self.assertTrue(
+            dp_attn._local_decode_cuda_graph_vote(
+                local_batch=short_batch,
+                disable_cuda_graph=False,
+                model_runner=runner,
+            )
+        )
+
     def test_skip_all_gather_policy(self):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False):
             self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=1))

@@ -60,7 +60,12 @@ def ensure_moba_route_cache(
     head_dim: int,
     block_size: int,
 ) -> torch.Tensor:
-    """Return a ``[route_blocks, head_dim]`` cache matching the KV buffer.
+    """Return a ``[route_blocks + 1, head_dim]`` cache matching the KV buffer.
+
+    The trailing row is a scratch target for the graph-safe routing update:
+    padded decode rows write their unchanged scratch value there, so they can
+    never race a real request that targets block 0.  Real routing block ids
+    always stay in the first ``route_blocks`` rows.
 
     A growing or dtype-changing KV pool can be addressed through the same
     physical slot indices as before.  Preserve those populated rows when the
@@ -77,14 +82,14 @@ def ensure_moba_route_cache(
     if (
         route_cache is not None
         and route_cache.ndim == 2
-        and route_cache.shape[0] >= num_route_blocks
+        and route_cache.shape[0] >= num_route_blocks + 1
         and route_cache.shape[1] == head_dim
         and route_cache.dtype == k_buffer.dtype
         and route_cache.device == k_buffer.device
     ):
         return route_cache
     new_cache = torch.empty(
-        (num_route_blocks, head_dim),
+        (num_route_blocks + 1, head_dim),
         dtype=k_buffer.dtype,
         device=k_buffer.device,
     )
@@ -255,6 +260,71 @@ def update_moba_route_cache(
     if means.ndim == 3 and means.shape[1] == 1:
         means = means.squeeze(1)
     route_cache[slots // block_size] = means.to(route_cache.dtype)
+
+
+def update_moba_route_cache_graph_safe(
+    k_buffer: torch.Tensor,
+    route_cache: torch.Tensor,
+    positions: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    seq_lens: Optional[torch.Tensor] = None,
+    *,
+    block_size: int = MOBA_BLOCK_SIZE,
+    num_tokens: int | None = None,
+) -> None:
+    """Refresh completed block-mean keys without host control flow.
+
+    This is the decode-graph variant of :func:`update_moba_route_cache`.  A
+    decode step has one token per request, so every row can be handled with
+    fixed-shape tensor operations: a data-dependent mask selects completed real
+    blocks, padded rows target the reserved scratch row, and the existing rows
+    are preserved by an ``index_select``/``torch.where``/``index_copy_``
+    update.  Neither the number of completed blocks nor the padded-row count
+    is read on the host.
+
+    ``seq_lens`` marks real rows (``> 0``); when omitted, a positive position is
+    used instead.  Callers must pass the live device tensors/tables that the
+    graph runner refreshes before replay.  ``route_cache`` must have the extra
+    trailing scratch row produced by :func:`ensure_moba_route_cache`.
+    """
+    if num_tokens is None:
+        num_tokens = positions.shape[0]
+    if num_tokens <= 0 or route_cache is None:
+        return
+    positions = positions[:num_tokens]
+    out_cache_loc = out_cache_loc[:num_tokens].long()
+    if seq_lens is None:
+        real_rows = positions > 0
+    else:
+        real_rows = seq_lens[:num_tokens] > 0
+    complete = positions % block_size == block_size - 1
+    real = real_rows & complete
+    offsets = torch.arange(block_size, device=positions.device)
+    if k_buffer.ndim == 3 and k_buffer.shape[1] == 1:
+        k_rows = k_buffer[:, 0, :]
+    elif k_buffer.ndim == 2:
+        k_rows = k_buffer
+    else:
+        raise ValueError(
+            "Kimi-K3.2-Flash MoBA KV buffer must be [slots, head_dim] or "
+            f"[slots, 1, head_dim], got {tuple(k_buffer.shape)}."
+        )
+    if k_rows.shape[0] < block_size:
+        return
+    # Padded rows carry dummy cache slots (often zero).  Clamp the gather to a
+    # valid block end so the recorded graph never reads outside the buffer;
+    # their computed means are masked out below.
+    gather_slots = out_cache_loc.clamp(min=block_size - 1, max=k_rows.shape[0] - 1)
+    rows = k_rows[gather_slots[:, None] - (block_size - 1) + offsets[None, :]]
+    means = rows.float().mean(dim=1).to(route_cache.dtype)
+    # The last row is never a real routing block.  Multiple padded rows all
+    # write that row's previous value back, so duplicate indices are harmless.
+    scratch = route_cache.shape[0] - 1
+    target = torch.div(out_cache_loc.clamp_min(0), block_size, rounding_mode="floor")
+    target = torch.where(real, target, torch.full_like(target, scratch))
+    target = target.clamp(max=scratch)
+    old = route_cache.index_select(0, target)
+    route_cache.index_copy_(0, target, torch.where(real[:, None], means, old))
 
 
 def _select_moba_blocks_gathered(

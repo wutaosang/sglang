@@ -99,6 +99,7 @@ from sglang.srt.models.kimi_k32_flash_moba import (
     reorder_moba_query,
     select_moba_blocks,
     update_moba_route_cache,
+    update_moba_route_cache_graph_safe,
 )
 from sglang.srt.models.llama import LlamaMLP
 from sglang.srt.models.transformers import maybe_prefix
@@ -762,11 +763,10 @@ class KimiK32FlashMobaAttention(nn.Module):
         mode = _moba_sparse_mode()
         if mode == "dense":
             return False
-        # The routing cache update is an eager data-dependent scatter.  When
-        # graphs are captured the served context is inside the window and the
-        # dense backend is exact, so no routing keys are needed.
-        if get_is_capture_mode():
-            return False
+        # Decode graphs capture the dense in-window branch, but they still must
+        # maintain routing keys for blocks completed before the request crosses
+        # the window.  The capture uses the fixed-shape graph-safe update, so
+        # the cache is also enabled while a graph is being recorded.
         if mode == "sparse":
             return True
         return (
@@ -791,6 +791,30 @@ class KimiK32FlashMobaAttention(nn.Module):
         )
         return self._moba_route_cache
 
+    def prepare_moba_route_cache(self, model_runner) -> None:
+        """Allocate the routing cache outside graph capture.
+
+        The first decode graph records fixed-shape routing updates.  Allocating
+        the cache lazily inside that capture would let the allocator see a new
+        persistent tensor during graph recording, so the model preallocates it
+        via ``prepare_before_cuda_graph_capture`` once the KV pool exists.
+        """
+        if not self._moba_route_enabled():
+            return
+        k_buffer = model_runner.token_to_kv_pool.get_key_buffer(self.attn.layer_id)
+        if k_buffer.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            raise RuntimeError(
+                "Kimi-K3.2-Flash MoBA routing does not support a quantized KV "
+                f"cache (got {k_buffer.dtype}); use --kv-cache-dtype auto."
+            )
+        self._moba_route_cache = ensure_moba_route_cache(
+            self._moba_route_cache,
+            k_buffer,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            block_size=self.moba_block_size,
+        )
+
     def _update_moba_route_cache(
         self, forward_batch: ForwardBatch, num_tokens: int
     ) -> None:
@@ -808,14 +832,28 @@ class KimiK32FlashMobaAttention(nn.Module):
         pool = get_token_to_kv_pool()
         k_buffer = pool.get_key_buffer(self.attn.layer_id).reshape(-1, self.head_dim)
         route_cache = self._get_moba_route_cache(forward_batch)
-        update_moba_route_cache(
-            k_buffer,
-            route_cache,
-            forward_batch.positions,
-            forward_batch.out_cache_loc,
-            block_size=self.moba_block_size,
-            num_tokens=num_tokens,
-        )
+        if get_is_capture_mode():
+            # Decode graphs record this fixed-shape update; the live positions,
+            # cache slots, and seq_lens are refreshed by the graph runner
+            # before replay.  The captured ops always take the dense branch.
+            update_moba_route_cache_graph_safe(
+                k_buffer,
+                route_cache,
+                forward_batch.positions,
+                forward_batch.out_cache_loc,
+                forward_batch.seq_lens,
+                block_size=self.moba_block_size,
+                num_tokens=num_tokens,
+            )
+        else:
+            update_moba_route_cache(
+                k_buffer,
+                route_cache,
+                forward_batch.positions,
+                forward_batch.out_cache_loc,
+                block_size=self.moba_block_size,
+                num_tokens=num_tokens,
+            )
 
     def _use_sparse_path(self, forward_batch: ForwardBatch) -> bool:
         """Whether this forward needs block selection at all."""
@@ -833,19 +871,17 @@ class KimiK32FlashMobaAttention(nn.Module):
             return False
         # "auto": dense attention *is* MoBA while every query stays inside the
         # window (all earlier blocks are read, so no selection is needed).
-        # Graph capture only happens when the resolved context fits the window
-        # (see `arg_groups/model_overrides/kimi_k32_flash.py`), where the dense
-        # branch is exact; guard against an uncapturable selection anyway.
+        # A decode graph always records this exact dense branch; the graph
+        # runner's model hook rejects replay as soon as any request crosses the
+        # window, so those batches fall back to the eager sparse path.  Forced
+        # sparse mode never captures because the hook disables decode graphs
+        # there.
         if get_is_capture_mode():
-            if (
-                _configured_context_length(self.config.max_position_embeddings)
-                > self.moba_window_tokens
-            ):
+            if mode == "sparse":
                 raise RuntimeError(
-                    "Kimi-K3.2-Flash MoBA block-sparse attention cannot run "
-                    "inside a captured CUDA/NPU graph; start the server with "
-                    "--disable-cuda-graph or set "
-                    "SGLANG_KIMI_K32_FLASH_MOBA_SPARSE=dense."
+                    "Kimi-K3.2-Flash forced MoBA block-sparse attention cannot "
+                    "run inside a captured CUDA/NPU graph; use auto/dense mode "
+                    "or leave decode graphs disabled."
                 )
             return False
         if mode == "sparse":
@@ -1492,6 +1528,44 @@ class KimiK32FlashModel(nn.Module):
             self.output_attn_res_norm = PPMissingLayer()
             self.output_attn_res_proj = PPMissingLayer()
 
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        """Preallocate MoBA routing caches before decode graph capture."""
+        for layer in self.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue
+            attn = getattr(layer, "self_attn", None)
+            if isinstance(attn, KimiK32FlashMobaAttention):
+                attn.prepare_moba_route_cache(model_runner)
+
+    def can_run_decode_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        """Keep in-window decode on the dense graph, eager past the window.
+
+        A captured K3.2 decode graph contains the dense attention branch and
+        the graph-safe routing update.  That branch is exact while every live
+        request stays within ``block_size * topk`` tokens; once any request is
+        past the window, MoBA needs block selection and the batch must run the
+        eager sparse path instead.
+        """
+        if not is_npu():
+            return True
+        mode = _moba_sparse_mode()
+        if mode == "dense":
+            return True
+        if mode == "sparse":
+            return False
+        # Read the window from the text config rather than this PP stage's
+        # layers: a stage that owns only KDA layers must make the same graph
+        # decision as the stages holding MoBA layers.
+        window = int(getattr(self.config, "moba_window_tokens", 0) or 0)
+        if window <= 0:
+            return True
+        seq_lens = forward_batch.seq_lens_cpu
+        if seq_lens is None and forward_batch.seq_lens is not None:
+            seq_lens = forward_batch.seq_lens.to("cpu")
+        if seq_lens is None or seq_lens.numel() == 0:
+            return True
+        return int(seq_lens.max().item()) <= window
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1683,6 +1757,12 @@ class KimiK32FlashForCausalLM(nn.Module):
                 attn.attn.A_log = attn.A_log
                 attn.attn.dt_bias = attn.dt_bias
                 attn.attn.refresh_conv_weights(attn.conv1d.weight)
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        self.model.prepare_before_cuda_graph_capture(model_runner)
+
+    def can_run_decode_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        return self.model.can_run_decode_cuda_graph(forward_batch)
 
     @torch.no_grad()
     def forward(
@@ -1934,6 +2014,15 @@ class KimiK32FlashForConditionalGeneration(KimiK3ForConditionalGeneration):
         # K3.2 has no SiTU activation, so no routed MoE layer needs its tactic
         # table tuned at prefill.
         self._situ_routed_moe_layers = []
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if self.language_model is not None:
+            self.language_model.prepare_before_cuda_graph_capture(model_runner)
+
+    def can_run_decode_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        if self.language_model is None:
+            return True
+        return self.language_model.can_run_decode_cuda_graph(forward_batch)
 
 
 EntryClass = [

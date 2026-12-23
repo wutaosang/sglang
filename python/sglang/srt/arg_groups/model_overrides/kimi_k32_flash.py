@@ -53,14 +53,14 @@ def _kimi_k32_flash_overrides(server_args: Any, hf_config: Any) -> dict:
     """Kimi-K3.2-Flash serves MoBA block selection above ``topk * block_size``.
 
     The selection gathers KV rows with data-dependent indices, so a captured
-    CUDA/NPU graph would replay whichever branch was traced at capture time.
+    prefill graph could replay whichever branch was traced at capture time.
     Below the window the dense path *is* the selection (every earlier block is
-    read), so graphs stay on when the served context cannot exceed it; above
-    it the early cuda-graph resolution hook disables capture and keeps the
-    attention faithful.  An explicit
-    ``SGLANG_KIMI_K32_FLASH_MOBA_SPARSE=sparse`` request also drops graphs
-    inside the window, since the runtime must honor the requested sparse path
-    instead of capturing the dense fallback.
+    read).  Decode graphs therefore capture that dense branch together with the
+    graph-safe routing update and reject replay per batch once any request
+    crosses the window; prefill graphs stay disabled.  An explicit
+    ``SGLANG_KIMI_K32_FLASH_MOBA_SPARSE=sparse`` request drops both graph
+    phases even inside the window, since the runtime must honor the requested
+    sparse path instead of capturing the dense fallback.
     """
     overrides: dict[str, Any] = {}
     cfg = resolving_view(server_args)
@@ -218,8 +218,9 @@ def _kimi_k32_flash_overrides(server_args: Any, hf_config: Any) -> dict:
     if context_length and context_length <= window and mode != "sparse":
         return overrides
 
-    # Graph capture is disabled by apply_kimi_k32_moba_cuda_graph_default in
-    # cuda_graph_hook.py before CUDA-graph resolution.  disable_cuda_graph is a
-    # no_cli/non-resolvable legacy field, so declaring it here would be rejected
-    # by validate_declarations after graph resolution had already happened.
+    # Prefill graphs (and both phases in forced sparse mode) are disabled by
+    # apply_kimi_k32_moba_cuda_graph_default in cuda_graph_hook.py before
+    # CUDA-graph resolution.  disable_cuda_graph is a no_cli/non-resolvable
+    # legacy field, so declaring it here would be rejected by
+    # validate_declarations after graph resolution had already happened.
     return overrides

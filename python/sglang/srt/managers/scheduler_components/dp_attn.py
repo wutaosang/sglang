@@ -444,15 +444,27 @@ def _local_decode_cuda_graph_vote(
     *,
     local_batch: Optional[ScheduleBatch],
     disable_cuda_graph: bool,
+    model_runner=None,
 ) -> bool:
     """This rank's vote for the decode graph (min-reduced across dp ranks)."""
     if disable_cuda_graph:
         return False
-    return (
+    if not (
         local_batch is None
         or local_batch.forward_mode.is_decode_or_idle()
         or local_batch.forward_mode.is_prebuilt()
-    )
+    ):
+        return False
+    # A model may only be able to replay a graph for a subset of its decode
+    # batches (for example K3.2 MoBA stays dense only inside its window).  Vote
+    # here so the min-reduction falls every DP rank back to eager together.
+    if local_batch is not None and model_runner is not None:
+        can_run_model = getattr(
+            model_runner.model, "can_run_decode_cuda_graph", None
+        )
+        if can_run_model is not None and not can_run_model(local_batch):
+            return False
+    return True
 
 
 def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
@@ -789,7 +801,9 @@ def prepare_mlp_sync_batch_raw(
         )
 
     can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
-        local_batch=local_batch, disable_cuda_graph=disable_cuda_graph
+        local_batch=local_batch,
+        disable_cuda_graph=disable_cuda_graph,
+        model_runner=model_runner,
     )
     can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(local_batch)
     breakable_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)

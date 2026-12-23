@@ -275,6 +275,15 @@ class BaseRunner(ABC):
         mr._kernel_warmed_up = True
 
         if mr.device != "cuda":
+            if mr.device == "npu":
+                # Model-owned resources that must exist before NPU graph
+                # capture (for example K3.2's MoBA routing cache) use the same
+                # hook as the CUDA capture path.
+                prepare_model_resources = getattr(
+                    mr.model, "prepare_before_cuda_graph_capture", None
+                )
+                if prepare_model_resources is not None:
+                    prepare_model_resources(mr)
             return
 
         # First, so that everything below tunes into the store serving reads.

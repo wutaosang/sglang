@@ -964,6 +964,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
+        # A model with data-dependent branches can reject a replay batch that
+        # its captured graph does not represent, while other batches stay on
+        # the graph. K3.2 MoBA uses this to fall back to eager selection once
+        # any request crosses the dense window.
+        can_run_model = getattr(
+            self.model_runner.model, "can_run_decode_cuda_graph", None
+        )
+        if can_run_model is not None and not can_run_model(forward_batch):
+            return False
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
             return False

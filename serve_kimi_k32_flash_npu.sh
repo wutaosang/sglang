@@ -47,7 +47,9 @@ export SGLANG_NPU_USE_FIAS_V2_BSND=1
 export SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM=0
 
 # K3.2 MoBA: 默认 auto；上下文超过 block_size * topk (2048) 时使用 NPU 融合
-# block-sparse attention，并在上下文超过窗口时自动关闭图捕获。
+# block-sparse attention。decode 图捕获窗口内的精确 dense 分支（并记录
+# graph-safe 路由键更新），任一批次请求超过窗口时自动退回 eager 稀疏路径；
+# prefill 图仍保持关闭。
 # page-size 需为 CANN paged-KV 页(128) 的整数倍，稀疏路径当前使用 BF16 KV；
 # K=V 的 8 个 full-attention 层使用共享单份 BF16/FP16 KV（约减半），
 # 10M 级上下文仍需后续 NVFP4/FP8 量化共享 KV 才能接近参考容量。
@@ -95,7 +97,7 @@ sglang serve \
     --max-total-tokens 250000 \
     --max-mamba-cache-size 240 \
     --chunked-prefill-size 20480 \
-    --cuda-graph-backend-decode disabled \
+    --cuda-graph-backend-decode full \
     --reasoning-parser kimi_k3 \
     --max-running-requests 64 \
     --host 0.0.0.0 \

@@ -15,6 +15,7 @@ from sglang.srt.models.kimi_k32_flash_moba import (
     reorder_moba_query,
     select_moba_blocks,
     update_moba_route_cache,
+    update_moba_route_cache_graph_safe,
 )
 
 
@@ -169,7 +170,9 @@ def test_kimi_k32_cuda_graph_hook_disables_sparse_phases(monkeypatch):
     monkeypatch.delenv("SGLANG_KIMI_K32_FLASH_MOBA_SPARSE", raising=False)
     args, hf = _make_k3_override_fixture(context_length=4096)
     declared = run_hook(args, hf)
-    assert declared["cuda_graph_backend_decode"] == Backend.DISABLED
+    # Auto mode past the window still captures decode graphs for the dense
+    # in-window branch; the model rejects replay once a request crosses it.
+    assert "cuda_graph_backend_decode" not in declared
     assert declared["cuda_graph_backend_prefill"] == Backend.DISABLED
 
     # Below the window with auto mode, dense attention is graph-safe.
@@ -539,8 +542,9 @@ def test_ensure_moba_route_cache_preserves_rows_on_growth_and_dtype_change():
         head_dim=head_dim,
         block_size=4,
     )
-    assert cache.shape == (4, head_dim)
-    cache.copy_(torch.arange(4 * head_dim).view(4, head_dim))
+    # route_blocks + 1: the trailing row is the graph-safe update scratch.
+    assert cache.shape == (5, head_dim)
+    cache.copy_(torch.arange(5 * head_dim).view(5, head_dim))
 
     larger_k = torch.zeros(32, 1, head_dim, dtype=torch.bfloat16)
     grown = ensure_moba_route_cache(
@@ -550,8 +554,8 @@ def test_ensure_moba_route_cache_preserves_rows_on_growth_and_dtype_change():
         head_dim=head_dim,
         block_size=4,
     )
-    assert grown.shape == (8, head_dim)
-    torch.testing.assert_close(grown[:4], cache)
+    assert grown.shape == (9, head_dim)
+    torch.testing.assert_close(grown[:5], cache)
     # A cache already covering the buffer is reused without clearing entries.
     reused = ensure_moba_route_cache(
         grown,
@@ -571,9 +575,9 @@ def test_ensure_moba_route_cache_preserves_rows_on_growth_and_dtype_change():
         head_dim=head_dim,
         block_size=4,
     )
-    assert cast.shape == (4, head_dim)
+    assert cast.shape == (5, head_dim)
     assert cast.dtype == torch.float16
-    torch.testing.assert_close(cast, grown[:4].to(torch.float16))
+    torch.testing.assert_close(cast, grown[:5].to(torch.float16))
 
 
 def test_update_moba_route_cache_ignores_padded_tail_rows():
@@ -643,6 +647,53 @@ def test_update_moba_route_cache_only_complete_blocks():
     for block_id in range(route_cache.shape[0]):
         if block_id != block:
             assert torch.equal(route_cache[block_id], torch.zeros(dim))
+
+
+def test_update_moba_route_cache_graph_safe_matches_eager_and_ignores_padding():
+    block_size, dim, blocks = 4, 8, 8
+    slots = blocks * block_size
+    positions = torch.tensor([3, 11, 2, 0, 0])
+    out_cache_loc = torch.tensor([3, 11, 2, 0, 0])
+    seq_lens = torch.tensor([4, 12, 3, 0, 0])
+    for k_buffer in (
+        torch.randn(slots, 1, dim),
+        torch.randn(slots, dim),
+    ):
+        eager = torch.zeros(blocks, dim)
+        update_moba_route_cache(
+            k_buffer,
+            eager,
+            positions[:3],
+            out_cache_loc[:3],
+            block_size=block_size,
+        )
+        route_cache = torch.zeros(blocks + 1, dim)
+        update_moba_route_cache_graph_safe(
+            k_buffer,
+            route_cache,
+            positions,
+            out_cache_loc,
+            seq_lens,
+            block_size=block_size,
+        )
+        torch.testing.assert_close(route_cache[:blocks], eager)
+        # The trailing scratch row is not a routing block and stays untouched;
+        # padded rows never overwrite real block 0.
+        assert torch.equal(route_cache[blocks], torch.zeros(dim))
+        assert torch.equal(route_cache[2], eager[2])
+
+    # Even when block 0 is a real target, zero-length padded rows target the
+    # scratch row instead of racing block 0.
+    route_cache = torch.full((blocks + 1, dim), 7.0)
+    update_moba_route_cache_graph_safe(
+        torch.randn(slots, dim),
+        route_cache,
+        torch.tensor([0, 0, 0]),
+        torch.tensor([0, 0, 0]),
+        torch.tensor([0, 0, 0]),
+        block_size=block_size,
+    )
+    assert torch.equal(route_cache, torch.full((blocks + 1, dim), 7.0))
 
 
 def test_update_moba_route_cache_reuses_restored_prefix_blocks():
