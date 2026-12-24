@@ -1,0 +1,2 @@
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+exec python3 -m sglang_router.launch_router --pd-disaggregation --policy round_robin --prefill http://192.168.25.209:31920 9288 --decode http://192.168.25.217:31921 --host 0.0.0.0 --port 6898 --prometheus-port 26898 --health-check-endpoint /ready --health-check-timeout-secs 120 --worker-startup-timeout-secs 1800 --health-check-interval-secs 86400 --disable-retries
