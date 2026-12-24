@@ -375,14 +375,14 @@ def dsa_use_prefill_cp(forward_batch, dsa_enable_prefill_cp=None):
         return False
 
 
-def _dsa_split_row_bound(forward_batch: "ForwardBatch") -> Optional[int]:
+def get_prefix_cache_row_bound(forward_batch: "ForwardBatch") -> Optional[int]:
     """Exclusive physical-row bound covering every actual cached prefix row.
 
     Even without radix, the paged allocator can merge/sort its free list and
     allocate a later chunk below earlier prefix rows. New-row starts do not
     prove an upper bound for the prefix.
     """
-    cached = getattr(forward_batch, "_dsa_split_row_bound", None)
+    cached = getattr(forward_batch, "_prefix_cache_row_bound", None)
     if cached is not None:
         return cached
     lens = getattr(forward_batch, "extend_prefix_lens_cpu", None)
@@ -395,7 +395,7 @@ def _dsa_split_row_bound(forward_batch: "ForwardBatch") -> Optional[int]:
         if n > 0
     ]
     bound = int(torch.stack(maxima).amax()) + 1
-    forward_batch._dsa_split_row_bound = bound
+    forward_batch._prefix_cache_row_bound = bound
     return bound
 
 
@@ -429,7 +429,7 @@ def maybe_prefetch_next_full_attention_kv(
         used_bound = (
             None
             if not get_memory().disable_radix_cache
-            else _dsa_split_row_bound(forward_batch)
+            else get_prefix_cache_row_bound(forward_batch)
         )
         pool = get_token_to_kv_pool()
         full_pool = getattr(pool, "full_kv_pool", pool)
@@ -482,7 +482,7 @@ def maybe_prefetch_next_kimi_full_attention_kv(
     used_bound = (
         None
         if not get_memory().disable_radix_cache
-        else _dsa_split_row_bound(forward_batch)
+        else get_prefix_cache_row_bound(forward_batch)
     )
     # Transfer completion uses model layer ids; the child addresses only the
     # densely numbered Full Attention layers. Wait before either broadcast.

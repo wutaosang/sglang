@@ -4833,7 +4833,11 @@ class HybridLinearKVPool(KVCache):
             )
         if isinstance(self.full_kv_pool, MHATokenToKVPool):
             # Only the hybrid root knows the model IDs of its compact child.
-            self.full_kv_pool.model_layer_ids = tuple(full_attention_layer_ids)
+            layer_ids = tuple(full_attention_layer_ids)
+            if getattr(self.full_kv_pool, "layer_shard_enabled", False):
+                start = self.full_kv_pool.start_layer
+                layer_ids = layer_ids[start : start + self.full_kv_pool.layer_num]
+            self.full_kv_pool.model_layer_ids = layer_ids
         self.full_attention_layer_id_mapping = {
             id: i for i, id in enumerate(full_attention_layer_ids)
         }
@@ -4951,6 +4955,8 @@ class HybridLinearKVPool(KVCache):
             # The child numbers compact full-attention layers; transfer peers
             # pair entries by model layer, including owned-only CP shards.
             return [layer_ids[i] for i in self.full_kv_pool.get_kv_layer_ids()]
+        if not self.use_mla and getattr(self.full_kv_pool, "layer_shard_enabled", False):
+            layer_ids = list(self.full_kv_pool.model_layer_ids)
         return layer_ids if self.use_mla else layer_ids * 2
 
     def get_state_buf_infos(self):
@@ -5041,6 +5047,12 @@ class HybridLinearKVPool(KVCache):
         if scale is not None:
             return self.full_kv_pool.get_key_buffer(layer_id, scale)
         return self.full_kv_pool.get_key_buffer(layer_id)
+
+    def gather_layer_split_key_buffer(self, layer_id, prefix_bound, loc, key):
+        self._wait_for_layer(layer_id)
+        return self.full_kv_pool.gather_key_buffer(
+            self._transfer_full_attention_id(layer_id), prefix_bound, loc, key
+        )
 
     def get_value_buffer(self, layer_id: int, scale: Optional[float] = None):
         self._wait_for_layer(layer_id)

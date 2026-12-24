@@ -36,6 +36,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
     is_deepseek_v4,
     is_kimi_k31,
+    is_kimi_k32_flash,
     is_minimax_sparse,
     is_q8_raw_fp8_nope_layout,
     is_unlimited_ocr_v2,
@@ -3531,6 +3532,19 @@ class KVCacheConfigurator:
                 use_kimi_k32_shared_kv_pool,
             )
 
+            if (
+                is_kimi_k32_flash(self.model_config.hf_config)
+                and get_parallel().enable_dsa_cache_layer_split
+            ):
+                from sglang.srt.hardware_backend.npu.kimi_k32_cache_layer_split import (
+                    LayerSplitNPUMoBATokenToKVPool,
+                )
+
+                return partial(
+                    LayerSplitNPUMoBATokenToKVPool,
+                    layer_shard_rank=get_parallel().attn_cp_rank,
+                    layer_shard_size=get_parallel().attn_cp_size,
+                )
             if use_kimi_k32_shared_kv_pool(
                 model_config=self.model_config,
                 kv_cache_dtype=self.kv_cache_dtype,

@@ -43,6 +43,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k32_flash import KimiK32FlashConfig, KimiK32FlashTextConfig
 from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.utils import get_prefix_cache_row_bound
 from sglang.srt.layers.attention.graph_utils import (
     padded_extend_real_tokens,
     real_rows_scope,
@@ -770,7 +771,11 @@ class KimiK32FlashMobaAttention(nn.Module):
 
     def _moba_route_enabled(self) -> bool:
         """Whether routing keys must be maintained for this server."""
-        if self.moba_block_size <= 0 or self.moba_topk <= 0:
+        if (
+            get_parallel().enable_dsa_cache_layer_split
+            or self.moba_block_size <= 0
+            or self.moba_topk <= 0
+        ):
             return False
         if not is_npu():
             # The routing cache feeds the NPU fused path only; the other
@@ -1146,7 +1151,17 @@ class KimiK32FlashMobaAttention(nn.Module):
             self._update_moba_route_cache(
                 forward_batch, k.shape[0] if real_rows is None else real_rows
             )
-        k_buffer = pool.get_key_buffer(layer.layer_id).reshape(-1, self.head_dim)
+        layer_split = get_parallel().enable_dsa_cache_layer_split
+        if layer_split:
+            num_real = k.shape[0] if real_rows is None else real_rows
+            k_buffer = pool.gather_layer_split_key_buffer(
+                layer.layer_id,
+                get_prefix_cache_row_bound(forward_batch),
+                forward_batch.out_cache_loc[:num_real],
+                k3[:num_real],
+            )
+        else:
+            k_buffer = pool.get_key_buffer(layer.layer_id).reshape(-1, self.head_dim)
         if k_buffer.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             # The selection fallback reads raw KV with the compute-dtype GEMM,
             # so it cannot decode a quantized KV cache.
@@ -1181,7 +1196,9 @@ class KimiK32FlashMobaAttention(nn.Module):
         out = torch.zeros_like(q)
         block = self.moba_block_size
         hist = self.moba_history_blocks
-        force_dense = cp_query_rows is not None and _moba_sparse_mode() == "dense"
+        force_dense = (
+            (layer_split or cp_query_rows is not None) and _moba_sparse_mode() == "dense"
+        )
         # The block score pools the query over heads; the heads are sharded
         # over the attention-TP group, so sum the local head means across it
         # to recover the global head mean. Ranks of the group carry the same
@@ -1342,14 +1359,16 @@ class KimiK32FlashMobaAttention(nn.Module):
         q = q[:, self.first_head : self.first_head + self.local_num_heads]
         k = self.key(hidden_states)[0].view(num_tokens, self.head_dim)
 
-        if is_cp_active(forward_batch):
-            # Interleaved queries are not a contiguous suffix, so the GBSA
-            # kernel's right-aligned causal mask does not apply. Assemble K
-            # in sequence order, then run the reference on rank-local Q rows.
-            k = cp_gather_full_sequence_states(k, forward_batch)
-            cp_query_rows = get_cp_strategy().local_q_indices(
-                k.shape[0], forward_batch
-            )
+        cp_active = is_cp_active(forward_batch)
+        if cp_active or get_parallel().enable_dsa_cache_layer_split:
+            # Interleaved Q requires explicit causal positions. Layer split
+            # also uses this path for short batches that cannot shard Q.
+            cp_query_rows = None
+            if cp_active:
+                k = cp_gather_full_sequence_states(k, forward_batch)
+                cp_query_rows = get_cp_strategy().local_q_indices(
+                    k.shape[0], forward_batch
+                )
             context = self._sparse_attention_fallback(
                 q, k, forward_batch, cp_query_rows=cp_query_rows
             )

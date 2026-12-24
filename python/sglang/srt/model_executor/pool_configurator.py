@@ -33,6 +33,7 @@ from sglang.srt.configs.model_config import (
     get_unlimited_ocr_v2_sparse_config,
     is_deepseek_dsa,
     is_deepseek_v4,
+    is_kimi_k32_flash,
     is_minimax_sparse,
     is_unlimited_ocr_v2,
     uses_compressed_kv_attention,
@@ -736,6 +737,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * torch._utils._element_size(kvc.model_dtype)
             )
             return main_bytes + index_bytes
+        elif (
+            is_kimi_k32_flash(model_config.hf_config)
+            and get_parallel().enable_dsa_cache_layer_split
+        ):
+            from sglang.srt.layers.cp.utils import get_layer_shard_range
+
+            # Budget the largest owner's K/V layers and one remote K scratch.
+            _, max_owned = get_layer_shard_range(0, get_parallel().attn_cp_size, num_layers)
+            return (2 * max_owned + 1) * model_config.head_dim * kv_size
         elif self._use_kimi_k32_shared_kv_pool(kvc, num_layers):
             # Mirrors SharedKVNPUMHATokenToKVPool: K and V share one BF16/FP16
             # tensor for the K3.2 full-attention (MoBA) layers.  The KDA layers

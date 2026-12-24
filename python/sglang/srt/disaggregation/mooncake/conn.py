@@ -1151,23 +1151,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
         """
+        if self.mha_layer_split and not (
+            self.kv_args.kv_layer_ids
+            and info.dst_kv_layer_ids
+            and info.dst_kv_item_lens
+        ):
+            return "MHA KV layer split requires layer IDs and page strides from both peers."
         if (
             not self.kv_args.kv_item_lens
             or not info.dst_kv_item_lens
             or info.requires_dcp_relayout
             # `_validate_envelope_kv_layout` checks the unified-memory envelope.
             or get_memory().enable_unified_memory
-            or get_parallel().enable_dsa_cache_layer_split
+            or (get_parallel().enable_dsa_cache_layer_split and not self.mha_layer_split)
             # TP-sliced MHA (`send_kvcache_slice`) has a different stride by design.
             or not (
                 self.is_mla_backend
                 or self.is_hybrid_mla_backend
+                or self.mha_layer_split
                 or self.attn_tp_size == info.dst_attn_tp_size
             )
         ):
             return None
         try:
-            if _uses_flat_entry_layout(
+            if self.mha_layer_split or _uses_flat_entry_layout(
                 mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
                 force_flat=False,
                 has_layer_ids=bool(self.kv_args.kv_layer_ids or info.dst_kv_layer_ids),
@@ -1180,12 +1187,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     num_dst_entries=len(info.dst_kv_ptrs),
                     item_lens=self.kv_args.kv_item_lens,
                     dst_item_lens=info.dst_kv_item_lens,
+                    force_flat=self.mha_layer_split,
                     src_layer_ids=self.kv_args.kv_layer_ids,
                     dst_layer_ids=info.dst_kv_layer_ids,
                 )
             else:
                 mismatch = self._mha_kv_stride_mismatch(info)
         except Exception as e:
+            if self.mha_layer_split:
+                return f"Invalid MHA KV layer split layout: {e}"
             # Same policy as the state check: never kill the bootstrap thread.
             logger.warning(
                 "Could not pre-check the KV layout for session %s: %s",
@@ -3760,6 +3770,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         elif (
                             self.is_mla_backend
                             or self.is_hybrid_mla_backend
+                            or self.mha_layer_split
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                         ):

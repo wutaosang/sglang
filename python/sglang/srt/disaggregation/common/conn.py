@@ -377,6 +377,7 @@ class CommonKVManager(BaseKVManager):
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
     kv_shard_state_peer_only: bool = False
+    mha_layer_split: bool = False
     # Several prefill ranks can send one decode rank a request, but only rank 0
     # observes auxiliary output, so the aux row has one writer (_is_aux_writer).
     # This rank's registered attention TP (size, rank), or None if it never is.
@@ -480,6 +481,12 @@ class CommonKVManager(BaseKVManager):
         # state and linear-attention head shard r. It transfers as TP rank r of
         # a CP-1 prefill (see register_to_bootstrap), not as a CP replica.
         cp_tp_group_sharing = parallel.enable_cp_tp_group_sharing
+        self.mha_layer_split = (
+            cp_tp_group_sharing
+            and get_parallel().enable_dsa_cache_layer_split
+            and not (self.is_mla_backend or self.is_hybrid_mla_backend)
+            and StateType.MAMBA in args.state_types
+        )
         self.enable_all_cp_ranks_for_transfer = not cp_tp_group_sharing and (
             envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
             or cp_sharded_prefill
@@ -487,9 +494,9 @@ class CommonKVManager(BaseKVManager):
             # No sharded rank holds a full page, so every CP rank sends.
             or self.kv_shard_size > 1
         )
-        # QSA state is whole or head-sharded on each rank. DSA indexer pages
-        # instead need every owner, even when CP and TP share a group.
-        self.kv_shard_state_peer_only = (
+        # With CP-TP sharing, every KV owner sends its pages or layers to all
+        # decode peers, while request state goes only to the same head shard.
+        self.kv_shard_state_peer_only = self.mha_layer_split or (
             self.kv_shard_size > 1
             and cp_tp_group_sharing
             and StateType.QSA_COMPRESSED in args.state_types
@@ -738,13 +745,15 @@ class CommonKVManager(BaseKVManager):
         """Why a decode cannot read this prefill's KV pages, if it cannot:
         each prefill rank owns only a subset of them, so every decode
         attention-TP rank must pull from every prefill rank."""
-        if required_dst_info_num == self.kv_shard_size:
+        required_peers = (
+            self.state_tp_size if self.mha_layer_split else self.kv_shard_size
+        )
+        if required_dst_info_num == required_peers:
             return None
         return (
-            "KV cache sharding needs every decode attention-TP rank to pull "
-            f"from every prefill rank, but {required_dst_info_num} of "
-            f"{self.kv_shard_size} decode ranks registered for a request; the "
-            "decode may predate KV-shard fan-in for CP-TP group sharing"
+            "KV cache sharding or layer split needs every decode attention-TP "
+            "rank to pull from every prefill rank, but "
+            f"{required_dst_info_num} of {required_peers} decode ranks registered"
         )
 
     def requires_dcp_relayout(self, dst_dcp_size: int, dst_dcp_rank: int) -> bool:
@@ -2300,11 +2309,18 @@ class CommonKVManager(BaseKVManager):
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
         # TP rank mapping
-        if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
-            # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
-            # group sharing's CP ranks): pull from all (None marks every real sender).
+        mha_layer_split = (
+            getattr(info, "enable_dsa_cache_layer_split", False)
+            and self.transfer_backend == "ascend"
+            and not (self.is_mla_backend or self.is_hybrid_mla_backend)
+            and StateType.MAMBA in self.kv_args.state_types
+        )
+        if info.attn_cp_size == 1 and (info.enable_kv_cache_sharding or mha_layer_split):
+            # CP-TP sharing registers all KV owners as TP ranks. Every decode
+            # rank needs their pages or layers (None marks every real sender).
+            feature = "KV cache layer split" if mha_layer_split else "KV cache sharding"
             assert self.attn_tp_size == info.attn_tp_size, (
-                "KV cache sharding requires equal prefill/decode attn TP "
+                f"{feature} requires equal prefill/decode attn TP "
                 f"sizes, got prefill={info.attn_tp_size} decode={self.attn_tp_size}"
             )
             target_tp_rank = None

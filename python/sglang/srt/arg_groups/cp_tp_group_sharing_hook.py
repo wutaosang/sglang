@@ -51,7 +51,8 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
         return
     is_kimi_linear = arch in _KIMI_LINEAR_MODELS
-    if arch == "KimiK32FlashForConditionalGeneration" and not get_platform().is_npu:
+    is_kimi_k32 = arch == "KimiK32FlashForConditionalGeneration"
+    if is_kimi_k32 and not get_platform().is_npu:
         raise ValueError("Kimi-K3.2-Flash prefill CP is supported on Ascend NPU.")
     # Attention DP or attention TP would leave the CP group narrower than TP.
     if view.attn_cp_size != cfg.tp_size:
@@ -92,7 +93,11 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         and not (
             get_platform().is_npu
             and arch
-            in ("KimiK31ForConditionalGeneration", "Glm5NextForConditionalGeneration")
+            in (
+                "KimiK31ForConditionalGeneration",
+                "KimiK32FlashForConditionalGeneration",
+                "Glm5NextForConditionalGeneration",
+            )
         ),
         "dcp-size > 1": cfg.dcp_size > 1,
         "enable-mixed-chunk": cfg.enable_mixed_chunk,
@@ -115,7 +120,12 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         if is_kimi_linear:
             unsupported |= {
                 "attn-dp-size > 1": view.attn_dp_size > 1,
-                "disaggregation-mode != null": cfg.disaggregation_mode != "null",
+                "disaggregation-mode != null": cfg.disaggregation_mode != "null"
+                and not (
+                    is_kimi_k32
+                    and cfg.disaggregation_mode == "prefill"
+                    and cfg.enable_dsa_cache_layer_split
+                ),
             }
     elif arch == "Glm5NextForConditionalGeneration":
         if cfg.disaggregation_mode != "null":

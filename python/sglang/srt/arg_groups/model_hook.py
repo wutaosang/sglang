@@ -152,6 +152,7 @@ def handle_model_specific_adjustments(server_args: Any):
         is_deepseek_dsa,
         is_deepseek_v4,
         is_kimi_k3,
+        is_kimi_k32_flash,
     )
 
     if cfg.enable_deterministic_inference:
@@ -201,11 +202,37 @@ def handle_model_specific_adjustments(server_args: Any):
             )
 
     if cfg.enable_dsa_cache_layer_split:
-        if not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config)):
+        if is_kimi_k32_flash(hf_config):
+            num_moba_layers = len(model_config.hf_text_config.full_attention_layer_ids)
+            if not (
+                model_arch == "KimiK32FlashForConditionalGeneration"
+                and get_platform().is_npu
+                and cfg.disaggregation_mode == "prefill"
+                and cfg.disaggregation_transfer_backend == "ascend"
+                and cfg.enable_prefill_cp
+                and cfg.cp_strategy == "interleave"
+                and 1 < cfg.attn_cp_size <= num_moba_layers
+            ):
+                raise ValueError(
+                    "Kimi-K3.2-Flash KV layer split requires Ascend PD prefill "
+                    "with interleaved PCP and at least one MoBA layer per CP rank."
+                )
+            if (
+                cfg.enable_kv_cache_sharding
+                or cfg.enable_hierarchical_cache
+                or cfg.enable_unified_memory
+                or cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16", "fp16", "float16")
+                or envs.SGLANG_USE_HND_KVCACHE.get()
+            ):
+                raise ValueError(
+                    "Kimi-K3.2-Flash KV layer split requires ordinary FP16/BF16 "
+                    "paged KV without page sharding, HiCache, or unified memory."
+                )
+        elif not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config)):
             raise ValueError(
                 "--enable-dsa-cache-layer-split is only supported for DSA "
-                "(DeepSeek Sparse Attention) models and the DeepSeek-V4 "
-                "compressed-KV family."
+                "(DeepSeek Sparse Attention) models, the DeepSeek-V4 "
+                "compressed-KV family, and Kimi-K3.2-Flash on Ascend."
             )
         # DSA models run layer split on GPU and NPU alike; the DeepSeek-V4
         # compressed-KV split pool is currently only supported on NPU.
