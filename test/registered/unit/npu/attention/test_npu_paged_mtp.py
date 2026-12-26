@@ -46,6 +46,7 @@ def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
     obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
+    obj.use_cann_flash_attn = False
     obj.use_paged_mtp = True
     obj.paged_mtp_attention_decode = Mock()
     obj.use_flash_mla = obj.use_mla = False
@@ -100,7 +101,14 @@ def batch(lengths=(127, 0)):
     )
 
 
-def test_eager_metadata_uses_valid_device_end_and_preserves_prefix(backend):
+@pytest.mark.parametrize(
+    "competing_path", [None, "quant_flash_attn", "cann_flash_attn"]
+)
+def test_eager_metadata_uses_valid_device_end_and_preserves_prefix(
+    backend, competing_path
+):
+    if competing_path:
+        setattr(backend, f"use_{competing_path}", True)
     fb = batch()
     with (
         patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected D2H")),
@@ -109,6 +117,7 @@ def test_eager_metadata_uses_valid_device_end_and_preserves_prefix(backend):
         ),
     ):
         backend.init_forward_metadata(fb)
+    assert backend.forward_metadata.attention_path is mod._AttentionPath.PAGED_MTP
     assert backend.forward_metadata.seq_lens.tolist() == [134, 0]
     assert backend.forward_metadata.cu_seqlens_q.tolist() == [0, 7, 14]
     assert fb.seq_lens.tolist() == [127, 0]
@@ -116,7 +125,14 @@ def test_eager_metadata_uses_valid_device_end_and_preserves_prefix(backend):
     assert backend.forward_metadata.seq_lens.data_ptr() != fb.seq_lens.data_ptr()
 
 
-def test_graph_refresh_keeps_storage_and_masks_reused_padding_slots(backend):
+@pytest.mark.parametrize(
+    "competing_path", [None, "quant_flash_attn", "cann_flash_attn"]
+)
+def test_graph_refresh_keeps_storage_and_masks_reused_padding_slots(
+    backend, competing_path
+):
+    if competing_path:
+        setattr(backend, f"use_{competing_path}", True)
     fb = batch()
     with (
         patch.object(
@@ -130,11 +146,17 @@ def test_graph_refresh_keeps_storage_and_masks_reused_padding_slots(backend):
         backend.init_forward_metadata_out_graph(fb, in_capture=True)
         metadata = backend.forward_metadata
         pointers = (metadata.seq_lens.data_ptr(), metadata.cu_seqlens_q.data_ptr())
-        fb.seq_lens.copy_(torch.tensor([254, 127], dtype=torch.int64))
-        backend.init_forward_metadata_out_graph(fb)
-        updated = metadata.seq_lens.clone()
-        fb.seq_lens.copy_(torch.tensor([255, 0], dtype=torch.int64))
-        backend.init_forward_metadata_out_graph(fb)
+        with patch.object(
+            backend,
+            "_select_attention_path",
+            side_effect=AssertionError("graph replay must use the captured path"),
+        ):
+            fb.seq_lens.copy_(torch.tensor([254, 127], dtype=torch.int64))
+            backend.init_forward_metadata_out_graph(fb)
+            updated = metadata.seq_lens.clone()
+            fb.seq_lens.copy_(torch.tensor([255, 0], dtype=torch.int64))
+            backend.init_forward_metadata_out_graph(fb)
+    assert metadata.attention_path is mod._AttentionPath.PAGED_MTP
     assert updated.tolist() == [261, 134]
     assert metadata.seq_lens.tolist() == [262, 0]
     assert fb.seq_lens.tolist() == [255, 0]
