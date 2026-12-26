@@ -1134,10 +1134,17 @@ class TestInitCudaGraphState(CustomTestCase):
         self.assertEqual(backend.cuda_graph_swa_out_cache_loc.dtype, torch.int64)
 
 
-class TestPrepareQuantFlashAttnMetadata(CustomTestCase):
+class TestPrepareFlashAttnMetadata(CustomTestCase):
     def _backend(self, **overrides):
         attrs = dict(
             device="cpu",
+            use_quant_flash_attn=True,
+            cann_fa_num_heads=4,
+            cann_fa_num_kv_heads=2,
+            cann_fa_head_dim=128,
+            cann_flash_attn_metadata=MagicMock(
+                return_value=torch.zeros(4, dtype=torch.int32)
+            ),
             fa_num_heads=4,
             modelslim_cache_layout=SimpleNamespace(local_kv_heads=2, key_head_dim=128),
             quant_flash_attn_metadata=MagicMock(
@@ -1153,7 +1160,7 @@ class TestPrepareQuantFlashAttnMetadata(CustomTestCase):
         backend = self._backend()
         metadata = ForwardMetadata(uniform_query_len=None)
         seq_lens = torch.tensor([3, 4], dtype=torch.int32)
-        backend._prepare_quant_flash_attn_metadata(
+        backend._prepare_flash_attn_metadata(
             metadata,
             seq_lens,
             ForwardMode.EXTEND,
@@ -1170,7 +1177,7 @@ class TestPrepareQuantFlashAttnMetadata(CustomTestCase):
         backend = self._backend()
         metadata = ForwardMetadata(uniform_query_len=2)
         seq_lens = torch.tensor([5, 6], dtype=torch.int32)
-        backend._prepare_quant_flash_attn_metadata(
+        backend._prepare_flash_attn_metadata(
             metadata, seq_lens, ForwardMode.TARGET_VERIFY
         )
         self.assertIsNotNone(metadata.seq_lens)
@@ -1184,7 +1191,7 @@ class TestPrepareQuantFlashAttnMetadata(CustomTestCase):
         backend = self._backend(speculative_step_id=2)
         metadata = ForwardMetadata(uniform_query_len=1)
         seq_lens = torch.tensor([4], dtype=torch.int32)
-        backend._prepare_quant_flash_attn_metadata(
+        backend._prepare_flash_attn_metadata(
             metadata,
             seq_lens,
             ForwardMode.DECODE,
@@ -1197,20 +1204,40 @@ class TestPrepareQuantFlashAttnMetadata(CustomTestCase):
         backend = self._backend()
         metadata = ForwardMetadata(uniform_query_len=1)
         empty = torch.empty(0, dtype=torch.int32)
-        backend._prepare_quant_flash_attn_metadata(metadata, empty, ForwardMode.EXTEND)
+        backend._prepare_flash_attn_metadata(metadata, empty, ForwardMode.EXTEND)
         self.assertIsNotNone(metadata.cu_seqlens_q)
         self.assertIsNone(metadata.fa_metadata)
 
     def test_graph_mode_masks_padding(self):
-        backend = self._backend(graph_mode=True)
-        metadata = ForwardMetadata(uniform_query_len=1)
-        seq_lens = torch.tensor([3, 0], dtype=torch.int32)
-        backend._prepare_quant_flash_attn_metadata(
-            metadata, seq_lens, ForwardMode.TARGET_VERIFY
-        )
-        # zero-length rows are re-zeroed after the offset
-        self.assertIsNotNone(metadata.seq_lens)
-        self.assertEqual(metadata.seq_lens.tolist(), [4, 0])
+        for quant in (False, True):
+            with self.subTest(quant=quant):
+                backend = self._backend(graph_mode=True, use_quant_flash_attn=quant)
+                metadata = ForwardMetadata(uniform_query_len=1)
+                seq_lens = torch.tensor([3, 4], dtype=torch.int32)
+                backend._prepare_flash_attn_metadata(
+                    metadata, seq_lens, ForwardMode.TARGET_VERIFY
+                )
+                buffers = (
+                    metadata.seq_lens,
+                    metadata.cu_seqlens_q,
+                    metadata.fa_metadata,
+                )
+                seq_lens.copy_(torch.tensor([6, 0], dtype=torch.int32))
+                backend._prepare_flash_attn_metadata(
+                    metadata, seq_lens, ForwardMode.TARGET_VERIFY
+                )
+
+                self.assertEqual(seq_lens.tolist(), [6, 0])
+                self.assertEqual(metadata.seq_lens.tolist(), [7, 0])
+                self.assertIs(metadata.seq_lens, buffers[0])
+                self.assertIs(metadata.cu_seqlens_q, buffers[1])
+                self.assertIs(metadata.fa_metadata, buffers[2])
+                if quant:
+                    self.assertEqual(backend.quant_flash_attn_metadata.call_count, 2)
+                    backend.cann_flash_attn_metadata.assert_not_called()
+                else:
+                    self.assertEqual(backend.cann_flash_attn_metadata.call_count, 2)
+                    backend.quant_flash_attn_metadata.assert_not_called()
 
 
 class TestA5ZeroRope(CustomTestCase):

@@ -982,28 +982,10 @@ class AscendAttnBackend(AttentionBackend):
                 ]
                 // self.page_size
             )
-        if self.use_quant_flash_attn and not use_paged_mtp:
-            metadata = self.forward_metadata
-            # Match QFA's query extent before DP padding; skip FIA's host metadata.
-            seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
-            metadata.block_tables = metadata.block_tables[: seq_lens.shape[0]]
-            if forward_batch.forward_mode.is_decode_or_idle():
-                metadata.uniform_query_len = 1
-            elif forward_batch.forward_mode.is_target_verify():
-                metadata.uniform_query_len = int(
-                    forward_batch.spec_info.draft_token_num
-                )
-            self.graph_mode = False
-            self._prepare_quant_flash_attn_metadata(
-                metadata,
-                seq_lens,
-                forward_batch.forward_mode,
-                spec_info=forward_batch.spec_info,
-                extend_seq_lens=forward_batch.extend_seq_lens,
-            )
-            return
+        use_quant_flash_attn = self.use_quant_flash_attn and not use_paged_mtp
         if (
-            _is_ngram_verify(forward_batch.spec_info)
+            not use_quant_flash_attn
+            and _is_ngram_verify(forward_batch.spec_info)
             and forward_batch.forward_mode.is_target_verify()
         ):
             from sgl_kernel_npu.operators.attention import (
@@ -1016,8 +998,9 @@ class AscendAttnBackend(AttentionBackend):
                 int(forward_batch.spec_info.draft_token_num),
                 self.forward_metadata.block_tables.shape[1] * self.page_size,
             )
-        if self.use_cann_flash_attn and not use_paged_mtp:
+        if use_quant_flash_attn or (self.use_cann_flash_attn and not use_paged_mtp):
             metadata = self.forward_metadata
+            # Match the query extent before DP padding and skip FIA's host metadata.
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
             metadata.block_tables = metadata.block_tables[: seq_lens.shape[0]]
             if forward_batch.forward_mode.is_decode_or_idle():
@@ -1027,7 +1010,7 @@ class AscendAttnBackend(AttentionBackend):
                     forward_batch.spec_info.draft_token_num
                 )
             self.graph_mode = False
-            self._prepare_cann_flash_attn_metadata(
+            self._prepare_flash_attn_metadata(
                 metadata,
                 seq_lens,
                 forward_batch.forward_mode,
@@ -1279,7 +1262,7 @@ class AscendAttnBackend(AttentionBackend):
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
 
-    def _prepare_quant_flash_attn_metadata(
+    def _prepare_flash_attn_metadata(
         self,
         metadata: ForwardMetadata,
         seq_lens: torch.Tensor,
@@ -1288,16 +1271,19 @@ class AscendAttnBackend(AttentionBackend):
         spec_info: Optional[SpecInput] = None,
         extend_seq_lens: Optional[torch.Tensor] = None,
     ):
-        """Prepare QFA on device outside capture, preserving graph-bound addresses."""
+        """Prepare FlashAttention metadata on device and reuse graph-bound buffers."""
         bs = seq_lens.shape[0]
         if metadata.seq_lens is None:
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
         query_len = metadata.uniform_query_len
         if metadata.cu_seqlens_q is None:
-            groups = self.fa_num_heads // self.modelslim_cache_layout.local_kv_heads
-            metadata.fa_layout_q_descale = (
-                "N2TGD" if query_len is not None and groups * query_len <= 80 else "TND"
-            )
+            if self.use_quant_flash_attn:
+                groups = self.fa_num_heads // self.modelslim_cache_layout.local_kv_heads
+                metadata.fa_layout_q_descale = (
+                    "N2TGD"
+                    if query_len is not None and groups * query_len <= 80
+                    else "TND"
+                )
             if query_len is None:
                 metadata.cu_seqlens_q = torch.zeros(
                     bs + 1, dtype=torch.int32, device=self.device
@@ -1328,84 +1314,33 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 out=metadata.cu_seqlens_q[1:],
             )
-        schedule = self.quant_flash_attn_metadata(
-            self.fa_num_heads,
-            self.modelslim_cache_layout.local_kv_heads,
-            self.modelslim_cache_layout.key_head_dim,
-            1,
+        schedule_args = dict(
             cu_seqlens_q=metadata.cu_seqlens_q,
             seqused_kv=metadata.seq_lens,
             max_seqlen_q=query_len or -1,
             mask_mode=0 if forward_mode.is_decode_or_idle() else 3,
             layout_q="TND",
-            layout_q_descale=metadata.fa_layout_q_descale,
             layout_kv="PA_BBND",
             layout_out="TND",
         )
-        # Like FlashMLA, replay consumes the buffers bound during capture.
-        if metadata.fa_metadata is None:
-            metadata.fa_metadata = torch.empty_like(schedule)
-        metadata.fa_metadata.copy_(schedule)
-
-    def _prepare_cann_flash_attn_metadata(
-        self,
-        metadata: ForwardMetadata,
-        seq_lens: torch.Tensor,
-        forward_mode: ForwardMode,
-        *,
-        spec_info: Optional[SpecInput] = None,
-        extend_seq_lens: Optional[torch.Tensor] = None,
-    ):
-        """Build FlashAttn metadata on device; replay reuses captured buffers."""
-        bs = seq_lens.shape[0]
-        if metadata.seq_lens is None:
-            metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
-        query_len = metadata.uniform_query_len
-        if metadata.cu_seqlens_q is None:
-            if query_len is None:
-                metadata.cu_seqlens_q = torch.zeros(
-                    bs + 1, dtype=torch.int32, device=self.device
-                )
-            else:
-                metadata.cu_seqlens_q = torch.arange(
-                    0,
-                    (bs + 1) * query_len,
-                    query_len,
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-        if bs == 0:
-            return
-        offset = 0
-        if forward_mode.is_target_verify():
-            offset = query_len
-        elif forward_mode.is_decode_or_idle() and spec_info is not None:
-            offset = self.speculative_step_id + 1
-        # Each step owns its lengths; never offset the shared runner inputs.
-        torch.add(seq_lens, offset, out=metadata.seq_lens)
-        if self.graph_mode and offset:
-            metadata.seq_lens.masked_fill_(seq_lens == 0, 0)
-        if query_len is None:
-            torch.cumsum(
-                extend_seq_lens[:bs],
-                dim=0,
-                dtype=torch.int32,
-                out=metadata.cu_seqlens_q[1:],
+        if self.use_quant_flash_attn:
+            schedule = self.quant_flash_attn_metadata(
+                self.fa_num_heads,
+                self.modelslim_cache_layout.local_kv_heads,
+                self.modelslim_cache_layout.key_head_dim,
+                1,
+                layout_q_descale=metadata.fa_layout_q_descale,
+                **schedule_args,
             )
-        schedule = self.cann_flash_attn_metadata(
-            self.cann_fa_num_heads,
-            self.cann_fa_num_kv_heads,
-            self.cann_fa_head_dim,
-            cu_seqlens_q=metadata.cu_seqlens_q,
-            seqused_kv=metadata.seq_lens,
-            max_seqlen_q=query_len or -1,
-            mask_mode=0 if forward_mode.is_decode_or_idle() else 3,
-            win_left=-1,
-            win_right=-1,
-            layout_q="TND",
-            layout_kv="PA_BBND",
-            layout_out="TND",
-        )
+        else:
+            schedule = self.cann_flash_attn_metadata(
+                self.cann_fa_num_heads,
+                self.cann_fa_num_kv_heads,
+                self.cann_fa_head_dim,
+                win_left=-1,
+                win_right=-1,
+                **schedule_args,
+            )
         if metadata.fa_metadata is None:
             metadata.fa_metadata = torch.empty_like(schedule)
         metadata.fa_metadata.copy_(schedule)
@@ -1825,12 +1760,8 @@ class AscendAttnBackend(AttentionBackend):
             self.graph_mode = True
             if use_paged_mtp:
                 self._prepare_paged_mtp_metadata(metadata, seq_lens[:bs])
-            elif self.use_quant_flash_attn:
-                self._prepare_quant_flash_attn_metadata(
-                    metadata, seq_lens[:bs], forward_mode, spec_info=spec_info
-                )
-            elif self.use_cann_flash_attn:
-                self._prepare_cann_flash_attn_metadata(
+            elif self.use_quant_flash_attn or self.use_cann_flash_attn:
+                self._prepare_flash_attn_metadata(
                     metadata, seq_lens[:bs], forward_mode, spec_info=spec_info
                 )
             else:
