@@ -1139,7 +1139,7 @@ class TestSelectAttentionPath(CustomTestCase):
         backend = _bare(
             use_paged_mtp=False,
             use_quant_flash_attn=False,
-            use_cann_flash_attn=True,
+            use_unquantized_flash_attn=True,
             use_flash_mla=False,
             attn_cp_size=2,
         )
@@ -1153,7 +1153,7 @@ class TestSelectAttentionPath(CustomTestCase):
         backend.attn_cp_size = 1
         self.assertIs(
             backend._select_attention_path(ForwardMode.DECODE, graph=True),
-            ab._AttentionPath.CANN_FLASH_ATTN,
+            ab._AttentionPath.UNQUANTIZED_FLASH_ATTN,
         )
 
 
@@ -1161,6 +1161,8 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
     def _backend(self, **overrides):
         attrs = dict(
             device="cpu",
+            flash_attn_swa_windows=(),
+            enable_torch_compile=False,
             cann_fa_num_heads=4,
             cann_fa_num_kv_heads=2,
             cann_fa_head_dim=128,
@@ -1247,7 +1249,7 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
                     attention_path=(
                         ab._AttentionPath.QUANT_FLASH_ATTN
                         if quant
-                        else ab._AttentionPath.CANN_FLASH_ATTN
+                        else ab._AttentionPath.UNQUANTIZED_FLASH_ATTN
                     ),
                 )
                 seq_lens = torch.tensor([3, 4], dtype=torch.int32)
@@ -1275,6 +1277,58 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
                 else:
                     self.assertEqual(backend.cann_flash_attn_metadata.call_count, 2)
                     backend.quant_flash_attn_metadata.assert_not_called()
+
+    def test_graph_sliding_window_schedule_matches_forward(self):
+        backend = self._backend(
+            flash_attn_swa_windows=(127, 255),
+            graph_mode=True,
+            is_hybrid_swa=True,
+            page_size=128,
+            mix_mask=torch.ones((2, 2), dtype=torch.int8),
+            cann_flash_attn=MagicMock(
+                return_value=(torch.zeros((4, 4, 128), dtype=torch.bfloat16), None)
+            ),
+        )
+        metadata = ForwardMetadata(
+            uniform_query_len=1,
+            attention_path=ab._AttentionPath.UNQUANTIZED_FLASH_ATTN,
+            block_tables=torch.ones((4, 2), dtype=torch.int32),
+            block_tables_swa=torch.full((4, 2), 2, dtype=torch.int32),
+        )
+        backend.forward_metadata = metadata
+        seq_lens = torch.tensor([160, 192, 224, 0], dtype=torch.int32)
+        layer = SimpleNamespace(
+            tp_q_head_num=4,
+            tp_k_head_num=2,
+            tp_v_head_num=2,
+            qk_head_dim=128,
+            v_head_dim=128,
+            scaling=0.125,
+            sliding_window_size=127,
+        )
+        backend._prepare_flash_attn_metadata(metadata, seq_lens, ForwardMode.DECODE)
+        plans = metadata.fa_swa_plans.copy()
+        seq_lens[0] += 1
+        backend._prepare_flash_attn_metadata(metadata, seq_lens, ForwardMode.DECODE)
+        for window, (_, schedule) in plans.items():
+            self.assertIs(metadata.fa_swa_plans[window][1], schedule)
+        mask_modes = [
+            (call.kwargs["mask_mode"], call.kwargs["win_left"])
+            for call in backend.cann_flash_attn_metadata.call_args_list
+        ]
+        self.assertEqual(mask_modes, [(0, -1), (4, 127), (4, 255)] * 2)
+
+        q = torch.zeros((4, 4, 128), dtype=torch.bfloat16)
+        kv = torch.zeros((1, 128, 2, 128), dtype=torch.bfloat16)
+        backend._forward_paged_flash_attn(q, kv, kv, layer, attn_mask=None, mask_mode=0)
+        args = backend.cann_flash_attn.call_args.kwargs
+        self.assertIs(args["block_table"], metadata.block_tables_swa)
+        self.assertIs(args["metadata"], plans[127][1])
+        self.assertIs(args["attn_mask"], backend.mix_mask)
+        self.assertEqual(
+            (args["mask_mode"], args["win_left"], args["win_right"]), (4, 127, 0)
+        )
+        self.assertEqual(seq_lens.tolist(), [161, 192, 224, 0])
 
 
 class TestForwardPagedFlashAttn(CustomTestCase):
@@ -1310,12 +1364,13 @@ class TestForwardPagedFlashAttn(CustomTestCase):
                     attention_path=(
                         ab._AttentionPath.QUANT_FLASH_ATTN
                         if quant
-                        else ab._AttentionPath.CANN_FLASH_ATTN
+                        else ab._AttentionPath.UNQUANTIZED_FLASH_ATTN
                     ),
                 )
                 backend = _bare(
                     page_size=4,
                     forward_metadata=metadata,
+                    is_hybrid_swa=False,
                     cann_flash_attn=MagicMock(side_effect=kernel_output),
                     quant_flash_attn=MagicMock(side_effect=kernel_output),
                     token_to_kv_pool=SimpleNamespace(

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, List, Optional
 
@@ -78,7 +78,7 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_chain_spec_lens,
     get_dcp_lens,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -101,7 +101,6 @@ if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
         LIMSelection,
     )
-    from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
@@ -146,7 +145,7 @@ class _AttentionPath(Enum):
     FIA = auto()
     PAGED_MTP = auto()
     QUANT_FLASH_ATTN = auto()
-    CANN_FLASH_ATTN = auto()
+    UNQUANTIZED_FLASH_ATTN = auto()
     FLASH_MLA = auto()
 
 
@@ -191,6 +190,8 @@ class ForwardMetadata:
     uniform_query_len: Optional[int] = None
     # Flash attention scheduling plan.
     fa_metadata: Optional[torch.Tensor] = None
+    # Per sliding layer window size: (CANN left bound, graph-bound schedule).
+    fa_swa_plans: dict[int, tuple[int, torch.Tensor]] = field(default_factory=dict)
     # Q-scale layout shared by the scheduling plan and query quantization.
     fa_layout_q_descale: str = "TND"
 
@@ -222,7 +223,7 @@ class ForwardMetadata:
     def uses_paged_flash_attn(self) -> bool:
         return self.attention_path in (
             _AttentionPath.QUANT_FLASH_ATTN,
-            _AttentionPath.CANN_FLASH_ATTN,
+            _AttentionPath.UNQUANTIZED_FLASH_ATTN,
         )
 
 
@@ -454,16 +455,55 @@ class AscendAttnBackend(AttentionBackend):
                 modelslim_cache_layout,
             )
         # Keep masks and non-causal DFlash draft attention on FIA.
-        self.use_cann_flash_attn = (
+        self.use_unquantized_flash_attn = (
             envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
             and not self.use_mla
             and not self.use_quant_flash_attn
             and not model_runner.spec_algorithm.is_ngram()
             and not model_runner.spec_algorithm.is_dflash_family()
-            and not model_runner.is_hybrid_swa
+            and (
+                not model_runner.is_hybrid_swa or model_runner.spec_algorithm.is_none()
+            )
             and not model_runner.model_config.has_attention_sinks
         )
-        if self.use_cann_flash_attn:
+        self.flash_attn_swa_windows = ()
+        if self.use_unquantized_flash_attn and model_runner.is_hybrid_swa:
+            layers = [
+                layer
+                for layer in model_runner.model.modules()
+                if isinstance(layer, RadixAttention)
+            ]
+            self.flash_attn_swa_windows = tuple(
+                sorted(
+                    {
+                        layer.sliding_window_size
+                        for layer in layers
+                        if layer.sliding_window_size is not None
+                        and layer.sliding_window_size >= 0
+                    }
+                )
+            )
+            # The shared schedule uses the model's GQA head geometry.
+            config = model_runner.model_config
+            tp_size = get_parallel().attn_tp_size
+            num_q_heads = config.get_num_attention_heads(tp_size)
+            num_kv_heads = config.get_num_kv_heads(tp_size)
+            self.use_unquantized_flash_attn = (
+                isinstance(model_runner.token_to_kv_pool, SWAKVPool)
+                and bool(self.flash_attn_swa_windows)
+                and min(self.flash_attn_swa_windows) > 0
+                and config.head_dim in (64, 72, 128, 256)
+                and all(
+                    layer.attn_type == AttentionType.DECODER
+                    and not layer.is_cross_attention
+                    and layer.logit_cap == 0.0
+                    and layer.tp_q_head_num == num_q_heads
+                    and layer.tp_k_head_num == layer.tp_v_head_num == num_kv_heads
+                    and layer.qk_head_dim == layer.v_head_dim == config.head_dim
+                    for layer in layers
+                )
+            )
+        if self.use_unquantized_flash_attn:
             from sgl_kernel_npu.operators.attention import (
                 flash_attn,
                 flash_attn_metadata,
@@ -660,8 +700,9 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 self.needs_cpu_seq_lens = False
         self.attn_cp_size = get_parallel().attn_cp_size
-        if self.use_cann_flash_attn and self.attn_cp_size <= 1:
-            self.needs_cpu_seq_lens = False
+        if self.use_unquantized_flash_attn and self.attn_cp_size <= 1:
+            # Hybrid SWA still uses the CPU mirror to size both page tables.
+            self.needs_cpu_seq_lens = self.is_hybrid_swa
 
         # head num padding
         self.padding_size_list = [1, 2, 4, 8, 16, 32, 64, 128]
@@ -821,7 +862,10 @@ class AscendAttnBackend(AttentionBackend):
         metadata = self.graph_metadata[bs]
         if (
             self.needs_cpu_seq_lens
-            and metadata.attention_path is not _AttentionPath.CANN_FLASH_ATTN
+            and (
+                metadata.attention_path is not _AttentionPath.UNQUANTIZED_FLASH_ATTN
+                or self.is_hybrid_swa
+            )
         ):
             seq_lens_cpu = (
                 forward_batch.seq_lens.cpu()
@@ -928,6 +972,13 @@ class AscendAttnBackend(AttentionBackend):
             forward_batch.forward_mode
         )
         self.forward_metadata = metadata
+        if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
+            self.forward_metadata.swa_out_cache_loc = (
+                self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    forward_batch.out_cache_loc
+                )
+            )
+
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
@@ -941,8 +992,9 @@ class AscendAttnBackend(AttentionBackend):
         # For CANN FlashAttn prefill, seqused_kv bounds accesses to the page table.
         # Use its full width to avoid reading a device scalar for a Python slice.
         use_full_cann_block_table = (
-            metadata.attention_path is _AttentionPath.CANN_FLASH_ATTN
+            metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN
             and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not self.is_hybrid_swa
         )
         if (
             forward_batch.seq_lens_cpu is not None
@@ -1025,6 +1077,10 @@ class AscendAttnBackend(AttentionBackend):
             # Match the query extent before DP padding and skip FIA's host metadata.
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
             metadata.block_tables = metadata.block_tables[: seq_lens.shape[0]]
+            if metadata.block_tables_swa is not None:
+                metadata.block_tables_swa = metadata.block_tables_swa[
+                    : seq_lens.shape[0]
+                ]
             if forward_batch.forward_mode.is_decode_or_idle():
                 metadata.uniform_query_len = 1
             elif forward_batch.forward_mode.is_target_verify():
@@ -1260,13 +1316,6 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 )
 
-        if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
-            self.forward_metadata.swa_out_cache_loc = (
-                self.token_to_kv_pool.translate_loc_from_full_to_swa(
-                    forward_batch.out_cache_loc
-                )
-            )
-
         if metadata.attention_path is _AttentionPath.FLASH_MLA:
             self._prepare_flash_mla_metadata(
                 self.forward_metadata, forward_batch.seq_lens
@@ -1288,8 +1337,8 @@ class AscendAttnBackend(AttentionBackend):
             return _AttentionPath.PAGED_MTP
         if self.use_quant_flash_attn:
             return _AttentionPath.QUANT_FLASH_ATTN
-        if self.use_cann_flash_attn and self.attn_cp_size <= 1:
-            return _AttentionPath.CANN_FLASH_ATTN
+        if self.use_unquantized_flash_attn and self.attn_cp_size <= 1:
+            return _AttentionPath.UNQUANTIZED_FLASH_ATTN
         if self.use_flash_mla and (
             graph or forward_mode.is_target_verify() or forward_mode.is_idle()
         ):
@@ -1378,6 +1427,38 @@ class AscendAttnBackend(AttentionBackend):
         if metadata.fa_metadata is None:
             metadata.fa_metadata = torch.empty_like(schedule)
         metadata.fa_metadata.copy_(schedule)
+        if (
+            metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN
+            and self.flash_attn_swa_windows
+        ):
+            swa_args = dict(schedule_args, mask_mode=4)
+            eager_decode = forward_mode.is_decode_or_idle() and (
+                not self.graph_mode or self.enable_torch_compile
+            )
+            for window in self.flash_attn_swa_windows:
+                win_left = window
+                # Match the existing FIA eager-decode window normalization.
+                if eager_decode and (
+                    window != self.sliding_window_size
+                    or window + 1 != self.configured_sliding_window_size
+                ):
+                    win_left -= 1
+                if win_left < 0:
+                    raise ValueError("Invalid left window for CANN sliding attention")
+                swa_schedule = self.cann_flash_attn_metadata(
+                    self.cann_fa_num_heads,
+                    self.cann_fa_num_kv_heads,
+                    self.cann_fa_head_dim,
+                    win_left=win_left,
+                    win_right=0,
+                    **swa_args,
+                )
+                plan = metadata.fa_swa_plans.get(window)
+                if plan is None:
+                    plan = win_left, torch.empty_like(swa_schedule)
+                    metadata.fa_swa_plans[window] = plan
+                assert plan[0] == win_left
+                plan[1].copy_(swa_schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         if self.use_fused_sparse_kv:
@@ -1536,7 +1617,7 @@ class AscendAttnBackend(AttentionBackend):
         if (
             self.needs_cpu_seq_lens
             and not self.dense_mla_dcp_target
-            and metadata.attention_path is not _AttentionPath.CANN_FLASH_ATTN
+            and metadata.attention_path is not _AttentionPath.UNQUANTIZED_FLASH_ATTN
         ):
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if metadata.attention_path is not _AttentionPath.FIA:
@@ -2033,6 +2114,18 @@ class AscendAttnBackend(AttentionBackend):
                     **attn_args,
                 )
             else:
+                if self._is_swa_layer(layer):
+                    win_left, schedule = metadata.fa_swa_plans[
+                        layer.sliding_window_size
+                    ]
+                    attn_args.update(
+                        block_table=metadata.block_tables_swa,
+                        metadata=schedule,
+                        attn_mask=self.mix_mask,
+                        mask_mode=4,
+                        win_left=win_left,
+                        win_right=0,
+                    )
                 attn_output, _ = self.cann_flash_attn(query, key, value, **attn_args)
 
         attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
