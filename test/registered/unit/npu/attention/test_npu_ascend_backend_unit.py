@@ -1240,6 +1240,92 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
                     backend.quant_flash_attn_metadata.assert_not_called()
 
 
+class TestForwardPagedFlashAttn(CustomTestCase):
+    def test_query_padding_and_kernel_dispatch(self):
+        def kernel_output(query, *args, **kwargs):
+            return query.new_ones((query.shape[0], 2, 3)), None
+
+        q = torch.ones(4, 8, dtype=torch.bfloat16)
+        k = torch.ones(2, 4, 1, 4, dtype=q.dtype)
+        v = torch.ones(2, 4, 1, 3, dtype=q.dtype)
+        mask = torch.zeros(2, 2, dtype=torch.int8)
+        scale = torch.full((1,), 127, dtype=torch.uint8)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=2,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=4,
+            v_head_dim=3,
+            scaling=0.5,
+            scheme=SimpleNamespace(
+                prepare_query=lambda query, layout: (query, scale), p_scale=0.5
+            ),
+        )
+        for quant in (False, True):
+            with self.subTest(quant=quant):
+                metadata = _meta(
+                    block_tables=torch.zeros(4, 2, dtype=torch.int32),
+                    cu_seqlens_q=torch.arange(5, dtype=torch.int32),
+                    seq_lens=torch.tensor([6, 7, 9, 0], dtype=torch.int32),
+                    uniform_query_len=1,
+                    fa_layout_q_descale="N2TGD" if quant else None,
+                )
+                backend = _bare(
+                    page_size=4,
+                    forward_metadata=metadata,
+                    use_quant_flash_attn=quant,
+                    cann_flash_attn=MagicMock(side_effect=kernel_output),
+                    quant_flash_attn=MagicMock(side_effect=kernel_output),
+                    token_to_kv_pool=SimpleNamespace(
+                        get_kv_scale_buffer=lambda layer_id: (scale, scale)
+                    ),
+                )
+                active = backend.quant_flash_attn if quant else backend.cann_flash_attn
+                inactive = (
+                    backend.cann_flash_attn if quant else backend.quant_flash_attn
+                )
+
+                output = backend._forward_paged_flash_attn(
+                    q, k, v, layer, attn_mask=None, mask_mode=0
+                )
+                self.assertEqual(output.shape, (4, 6))
+                self.assertEqual(active.call_args.args[0].shape[0], 4)
+                self.assertIs(active.call_args.kwargs["seqused_kv"], metadata.seq_lens)
+
+                output = backend._forward_paged_flash_attn(
+                    q,
+                    k,
+                    v,
+                    layer,
+                    attn_mask=mask,
+                    mask_mode=3,
+                    num_query_tokens=3,
+                    pad_to_num_tokens=4,
+                )
+                self.assertEqual(active.call_args.args[0].shape[0], 3)
+                self.assertIs(active.call_args.kwargs["attn_mask"], mask)
+                self.assertEqual(active.call_args.kwargs["mask_mode"], 3)
+                self.assertTrue(torch.equal(output[:3], torch.ones_like(output[:3])))
+                self.assertTrue(torch.equal(output[3:], torch.zeros_like(output[3:])))
+
+                output = backend._forward_paged_flash_attn(
+                    q,
+                    k,
+                    v,
+                    layer,
+                    attn_mask=mask,
+                    mask_mode=3,
+                    num_query_tokens=0,
+                    pad_to_num_tokens=4,
+                )
+                self.assertEqual(output.dtype, torch.bfloat16)
+                self.assertEqual(output.shape, (4, 6))
+                self.assertEqual(torch.count_nonzero(output).item(), 0)
+                self.assertEqual(active.call_count, 2)
+                inactive.assert_not_called()
+
+
 class TestA5ZeroRope(CustomTestCase):
     def test_caches_tensor(self):
         backend = _bare()
