@@ -29,10 +29,6 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (  # noqa: 
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (  # noqa: E402
     NPUDecodeContextParallelMetadata,
 )
-from sglang.srt.layers.cp.zigzag import (  # noqa: E402
-    ZigzagContextParallelMetadata,
-    ZigzagCPStrategy,
-)
 from sglang.srt.layers.radix_attention import RadixAttention  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
@@ -261,86 +257,6 @@ class TestDoCpAttnFia(CustomTestCase):
         _, kwargs = kernel.call_args
         self.assertEqual(kwargs["actual_seq_lengths"], [2])
         self.assertEqual(kwargs["actual_seq_lengths_kv"], [2])
-
-
-class TestDoCpFlashAttn(CustomTestCase):
-    def test_uses_separate_causal_plans_and_restores_padding(self):
-        packed = torch.tensor([10, 20, 15, 25, 0, 2, 5, 0, 1, 3], dtype=torch.int32)
-        lengths_prev, lengths_next, offsets_prev, offsets_next = packed.split(
-            (2, 2, 3, 3)
-        )
-        cp = ZigzagContextParallelMetadata(
-            cu_seqlens_q_prev_tensor=offsets_prev,
-            cu_seqlens_q_next_tensor=offsets_next,
-            kv_len_prev_tensor=lengths_prev,
-            kv_len_next_tensor=lengths_next,
-            total_q_prev_tokens=5,
-            total_q_next_tokens=3,
-            max_seqlen_q_prev=3,
-            max_seqlen_q_next=2,
-        )
-        plans = [
-            torch.tensor([1], dtype=torch.int32),
-            torch.tensor([2], dtype=torch.int32),
-        ]
-        parent = ForwardMetadata(
-            block_tables=torch.zeros(2, 8, dtype=torch.int32),
-            attention_path=ab._AttentionPath.UNQUANTIZED_FLASH_ATTN_CP,
-        )
-        backend = _bare(
-            page_size=4,
-            device="cpu",
-            forward_metadata=parent,
-            is_hybrid_swa=False,
-            cann_fa_num_heads=2,
-            cann_fa_num_kv_heads=1,
-            cann_fa_head_dim=8,
-            mix_mask=torch.zeros(4, 4, dtype=torch.int8),
-            cann_flash_attn_metadata=MagicMock(side_effect=plans),
-            cann_flash_attn=MagicMock(
-                side_effect=lambda query, *args, **kwargs: (query, None)
-            ),
-        )
-        layer = SimpleNamespace(
-            tp_q_head_num=2,
-            tp_k_head_num=1,
-            tp_v_head_num=1,
-            qk_head_dim=8,
-            v_head_dim=8,
-            scaling=0.25,
-        )
-        q = torch.arange(9 * 16, dtype=torch.float32).reshape(9, 2, 8)
-        kv = torch.empty(16, 4, 1, 8)
-        with (
-            patch.object(ab, "get_cp_strategy", return_value=ZigzagCPStrategy(2)),
-            patch.object(
-                torch.Tensor, "cpu", side_effect=AssertionError("unexpected D2H")
-            ),
-            patch.object(
-                torch.Tensor,
-                "item",
-                side_effect=AssertionError("unexpected scalar sync"),
-            ),
-        ):
-            backend._prepare_cp_flash_attn_metadata(parent, cp)
-            result = backend._forward_cp_flash_attn(
-                q, kv, kv, layer, SimpleNamespace(attn_cp_metadata=cp)
-            )
-        torch.testing.assert_close(result[:8], q[:8].flatten(1))
-        torch.testing.assert_close(result[8], torch.zeros(16))
-        for index, (offsets, lengths) in enumerate(
-            [(offsets_prev, lengths_prev), (offsets_next, lengths_next)]
-        ):
-            plan_call = backend.cann_flash_attn_metadata.call_args_list[index]
-            attn_call = backend.cann_flash_attn.call_args_list[index]
-            for name, source in (("cu_seqlens_q", offsets), ("seqused_kv", lengths)):
-                compact = plan_call.kwargs[name]
-                torch.testing.assert_close(compact, source)
-                self.assertEqual(compact.storage_offset(), 0)
-                self.assertNotEqual(compact.data_ptr(), source.data_ptr())
-                self.assertIs(attn_call.kwargs[name], compact)
-            self.assertEqual(attn_call.kwargs["mask_mode"], 3)
-            torch.testing.assert_close(attn_call.kwargs["metadata"], plans[index])
 
 
 class TestForwardSparse(CustomTestCase):
@@ -1238,36 +1154,6 @@ class TestSelectAttentionPath(CustomTestCase):
         self.assertIs(
             backend._select_attention_path(ForwardMode.DECODE, graph=True),
             ab._AttentionPath.UNQUANTIZED_FLASH_ATTN,
-        )
-
-    def test_only_eager_zigzag_uses_cp_flash_attention(self):
-        backend = _bare(
-            use_paged_mtp=False,
-            use_quant_flash_attn=False,
-            use_unquantized_flash_attn=True,
-            use_flash_mla=False,
-            attn_cp_size=2,
-            is_hybrid_swa=False,
-            kv_cache_dtype=torch.bfloat16,
-        )
-        self.assertIs(
-            backend._select_attention_path(ForwardMode.EXTEND, zigzag_cp=True),
-            ab._AttentionPath.UNQUANTIZED_FLASH_ATTN_CP,
-        )
-        self.assertIs(
-            backend._select_attention_path(
-                ForwardMode.EXTEND, zigzag_cp=True, graph=True
-            ),
-            ab._AttentionPath.FIA,
-        )
-        self.assertIs(
-            backend._select_attention_path(ForwardMode.DECODE, zigzag_cp=True),
-            ab._AttentionPath.FIA,
-        )
-        backend.is_hybrid_swa = True
-        self.assertIs(
-            backend._select_attention_path(ForwardMode.EXTEND, zigzag_cp=True),
-            ab._AttentionPath.FIA,
         )
 
 

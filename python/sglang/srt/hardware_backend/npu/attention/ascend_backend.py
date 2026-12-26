@@ -72,7 +72,6 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
-from sglang.srt.layers.cp.zigzag import ZigzagContextParallelMetadata
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import (
     DcpPackedReadPlan,
@@ -147,7 +146,6 @@ class _AttentionPath(Enum):
     PAGED_MTP = auto()
     QUANT_FLASH_ATTN = auto()
     UNQUANTIZED_FLASH_ATTN = auto()
-    UNQUANTIZED_FLASH_ATTN_CP = auto()
     FLASH_MLA = auto()
 
 
@@ -192,8 +190,6 @@ class ForwardMetadata:
     uniform_query_len: Optional[int] = None
     # Flash attention scheduling plan.
     fa_metadata: Optional[torch.Tensor] = None
-    # Separate causal offsets and schedules for the two local zigzag chunks.
-    fa_cp_chunks: tuple[ForwardMetadata, ...] = ()
     # Per sliding layer window size: (CANN left bound, graph-bound schedule).
     fa_swa_plans: dict[int, tuple[int, torch.Tensor]] = field(default_factory=dict)
     # Q-scale layout shared by the scheduling plan and query quantization.
@@ -864,9 +860,12 @@ class AscendAttnBackend(AttentionBackend):
                 forward_batch.out_cache_loc,
             )
         metadata = self.graph_metadata[bs]
-        if self.needs_cpu_seq_lens and (
-            metadata.attention_path is not _AttentionPath.UNQUANTIZED_FLASH_ATTN
-            or self.is_hybrid_swa
+        if (
+            self.needs_cpu_seq_lens
+            and (
+                metadata.attention_path is not _AttentionPath.UNQUANTIZED_FLASH_ATTN
+                or self.is_hybrid_swa
+            )
         ):
             seq_lens_cpu = (
                 forward_batch.seq_lens.cpu()
@@ -969,10 +968,8 @@ class AscendAttnBackend(AttentionBackend):
             self.graph_mode = False
             return
         metadata = self._create_forward_metadata()
-        cp_metadata = getattr(forward_batch, "attn_cp_metadata", None)
         metadata.attention_path = self._select_attention_path(
-            forward_batch.forward_mode,
-            zigzag_cp=isinstance(cp_metadata, ZigzagContextParallelMetadata),
+            forward_batch.forward_mode
         )
         self.forward_metadata = metadata
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
@@ -995,12 +992,9 @@ class AscendAttnBackend(AttentionBackend):
         # For CANN FlashAttn prefill, seqused_kv bounds accesses to the page table.
         # Use its full width to avoid reading a device scalar for a Python slice.
         use_full_cann_block_table = (
-            metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN_CP
-            or (
-                metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN
-                and forward_batch.forward_mode == ForwardMode.EXTEND
-                and not self.is_hybrid_swa
-            )
+            metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not self.is_hybrid_swa
         )
         if (
             forward_batch.seq_lens_cpu is not None
@@ -1079,10 +1073,6 @@ class AscendAttnBackend(AttentionBackend):
                 int(forward_batch.spec_info.draft_token_num),
                 self.forward_metadata.block_tables.shape[1] * self.page_size,
             )
-        if metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN_CP:
-            self.graph_mode = False
-            self._prepare_cp_flash_attn_metadata(metadata, cp_metadata)
-            return
         if metadata.uses_paged_flash_attn:
             # Match the query extent before DP padding and skip FIA's host metadata.
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
@@ -1341,27 +1331,14 @@ class AscendAttnBackend(AttentionBackend):
         return ForwardMetadata()
 
     def _select_attention_path(
-        self,
-        forward_mode: ForwardMode,
-        *,
-        graph: bool = False,
-        zigzag_cp: bool = False,
+        self, forward_mode: ForwardMode, *, graph: bool = False
     ) -> _AttentionPath:
         if self.uses_paged_mtp(forward_mode):
             return _AttentionPath.PAGED_MTP
         if self.use_quant_flash_attn:
             return _AttentionPath.QUANT_FLASH_ATTN
-        if self.use_unquantized_flash_attn:
-            if self.attn_cp_size <= 1:
-                return _AttentionPath.UNQUANTIZED_FLASH_ATTN
-            if (
-                not graph
-                and zigzag_cp
-                and forward_mode.is_context_parallel_extend()
-                and not self.is_hybrid_swa
-                and self.kv_cache_dtype in (torch.bfloat16, torch.float16)
-            ):
-                return _AttentionPath.UNQUANTIZED_FLASH_ATTN_CP
+        if self.use_unquantized_flash_attn and self.attn_cp_size <= 1:
+            return _AttentionPath.UNQUANTIZED_FLASH_ATTN
         if self.use_flash_mla and (
             graph or forward_mode.is_target_verify() or forward_mode.is_idle()
         ):
@@ -1420,44 +1397,10 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 out=metadata.cu_seqlens_q[1:],
             )
-        self._prepare_flash_attn_schedule(metadata, forward_mode)
-
-    def _prepare_cp_flash_attn_metadata(
-        self, metadata: ForwardMetadata, cp_metadata: ZigzagContextParallelMetadata
-    ):
-        chunks = []
-        for cu_seqlens_q, kv_lens, num_queries in (
-            (
-                cp_metadata.cu_seqlens_q_prev_tensor,
-                cp_metadata.kv_len_prev_tensor,
-                cp_metadata.total_q_prev_tokens,
-            ),
-            (
-                cp_metadata.cu_seqlens_q_next_tensor,
-                cp_metadata.kv_len_next_tensor,
-                cp_metadata.total_q_next_tokens,
-            ),
-        ):
-            # CANN FlashAttnMetadata requires zero-offset length tensors. Zigzag
-            # packs its lengths into views of a shared device buffer.
-            chunk = ForwardMetadata(
-                block_tables=metadata.block_tables[: kv_lens.shape[0]],
-                cu_seqlens_q=cu_seqlens_q.clone() if num_queries else None,
-                seq_lens=kv_lens.clone() if num_queries else None,
-                attention_path=_AttentionPath.UNQUANTIZED_FLASH_ATTN_CP,
-            )
-            if num_queries:
-                self._prepare_flash_attn_schedule(chunk, ForwardMode.EXTEND)
-            chunks.append(chunk)
-        metadata.fa_cp_chunks = tuple(chunks)
-
-    def _prepare_flash_attn_schedule(
-        self, metadata: ForwardMetadata, forward_mode: ForwardMode
-    ):
         schedule_args = dict(
             cu_seqlens_q=metadata.cu_seqlens_q,
             seqused_kv=metadata.seq_lens,
-            max_seqlen_q=metadata.uniform_query_len or -1,
+            max_seqlen_q=query_len or -1,
             mask_mode=0 if forward_mode.is_decode_or_idle() else 3,
             layout_q="TND",
             layout_kv="PA_BBND",
@@ -2121,10 +2064,8 @@ class AscendAttnBackend(AttentionBackend):
         mask_mode: int,
         num_query_tokens: Optional[int] = None,
         pad_to_num_tokens: Optional[int] = None,
-        metadata: Optional[ForwardMetadata] = None,
     ) -> torch.Tensor:
-        if metadata is None:
-            metadata = self.forward_metadata
+        metadata = self.forward_metadata
         query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
         if num_query_tokens is not None:
             query = query[:num_query_tokens]
@@ -2736,40 +2677,6 @@ class AscendAttnBackend(AttentionBackend):
             rope_head_dim=self.qk_rope_head_dim,
         )
 
-    def _forward_cp_flash_attn(
-        self,
-        q: torch.Tensor,
-        k_cache: torch.Tensor,
-        v_cache: torch.Tensor,
-        layer: RadixAttention,
-        forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
-        prev, next_ = self.forward_metadata.fa_cp_chunks
-        cp_metadata = forward_batch.attn_cp_metadata
-
-        def attend_chunk(q_chunk, cu_seqlens_q, _kv_lens, _max_seqlen_q):
-            if q_chunk.shape[0] == 0:
-                return q_chunk.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
-            if cu_seqlens_q is cp_metadata.cu_seqlens_q_prev_tensor:
-                chunk = prev
-            else:
-                assert cu_seqlens_q is cp_metadata.cu_seqlens_q_next_tensor
-                chunk = next_
-            return self._forward_paged_flash_attn(
-                q_chunk.contiguous(),
-                k_cache,
-                v_cache,
-                layer,
-                attn_mask=self.mix_mask,
-                mask_mode=3,
-                metadata=chunk,
-            )
-
-        strategy = get_cp_strategy()
-        assert strategy is not None
-        query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
-        return strategy.run_attention(query, forward_batch, self.device, attend_chunk)
-
     def do_cp_attn_fia(
         self,
         q: torch.Tensor,
@@ -3194,13 +3101,6 @@ class AscendAttnBackend(AttentionBackend):
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
-            if (
-                self.forward_metadata.attention_path
-                is _AttentionPath.UNQUANTIZED_FLASH_ATTN_CP
-            ):
-                return self._forward_cp_flash_attn(
-                    q, k_cache, v_cache, layer, forward_batch
-                )
             if self.forward_metadata.uses_paged_flash_attn:
                 return self._forward_paged_flash_attn(
                     q,
